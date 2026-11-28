@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {readFile, mkdtemp, rm} from 'node:fs/promises';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import os from 'node:os';
+import path from 'node:path';
+import {createSticker,conservativeCrop} from '../utilities/sticker.mjs';
+import {createBrat} from '../utilities/brat.mjs';
+import {editMedia} from '../utilities/media-edit.mjs';
+const exec=promisify(execFile);
+const fixture=new URL('../../backend/testdata/studio-animated.webp',import.meta.url);
+test('recorte conservador',()=>{assert.equal(conservativeCrop('crop=320:180:0:30',320,240),'crop=320:180:0:30');assert.equal(conservativeCrop('crop=2:2:10:10',320,240),'');assert.equal(conservativeCrop('crop=320:240:0:0',320,240),'');});
+test('primer fotograma WebP a sticker y PNG',async()=>{const data=await readFile(fixture);const sticker=await createSticker(data,{caption:'Prueba %',rotation:90});assert.equal(sticker.animated,false);assert.ok(sticker.data.length<=102400);const png=await editMedia(data,{kind:'image',format:'png'});assert.equal(png.mime,'image/png');assert.equal(png.data.toString('hex',0,8),'89504e470d0a1a0a');});
+test('BRAT animado y audio',async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),'idkchat-test-'));try{for(const color of ['green','blue'])await exec('ffmpeg',['-v','error','-f','lavfi','-i',`color=${color}:s=512x512`,'-frames:v','1','-threads','1',path.join(dir,color+'.png')]);const frames=await Promise.all(['green','blue'].map(c=>readFile(path.join(dir,c+'.png'))));const r=await createBrat(frames);assert.equal(r.animated,true);assert.ok(r.data.length<=1000000);await exec('ffmpeg',['-v','error','-f','lavfi','-i','sine=frequency=500:duration=2',path.join(dir,'audio.wav')]);const audio=await readFile(path.join(dir,'audio.wav'));for(const format of ['mp3','ogg']){const out=await editMedia(audio,{kind:'audio',format,duration:1});assert.equal(out.name,'audio.'+format);assert.ok(out.data.length>0);}}finally{await rm(dir,{recursive:true,force:true})}});

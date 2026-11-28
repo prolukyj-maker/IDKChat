@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=IDKChat
+Comment=Cliente de mensajería de escritorio
+Exec="/home/leo/idkproyect/IDKChat-v0.1/desktop/node_modules/electron/dist/electron" "/home/leo/idkproyect/IDKChat-v0.1/desktop"
+Icon=/home/leo/idkproyect/IDKChat-v0.1/desktop/tray.png
+Terminal=false
+Categories=Network;InstantMessaging;

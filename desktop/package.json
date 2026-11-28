@@ -1,0 +1,12 @@
+{
+  "name": "idkchat-desktop",
+  "version": "0.28.4",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^33.4.11"
+  }
+}

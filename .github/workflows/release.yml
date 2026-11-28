@@ -1,0 +1,32 @@
+name: Publicar IDKChat
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg libgtk-3-0 libasound2 libnss3 libgbm1 libxss1 libxtst6
+      - run: npm ci --prefix desktop
+      - run: node --test desktop/tests/updates.test.cjs
+      - run: ./packaging/build.sh
+        env:
+          IDKCHAT_REPOSITORY: ${{ github.repository }}
+          IDKCHAT_PUBLIC_KEY: ${{ vars.IDKCHAT_PUBLIC_KEY }}
+      - run: node packaging/release.cjs sign
+        env:
+          IDKCHAT_SIGNING_KEY: ${{ secrets.IDKCHAT_SIGNING_KEY }}
+          IDKCHAT_PUBLIC_KEY: ${{ vars.IDKCHAT_PUBLIC_KEY }}
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

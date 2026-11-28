@@ -1,0 +1,11 @@
+/dist/
+/desktop/node_modules/
+/backend/idkchat-server
+/backend/idkchat-server.exe
+/.aws/
+/.codex/
+/.agents/
+*.db
+*.db-wal
+*.db-shm
+*.pem
