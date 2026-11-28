@@ -4,11 +4,19 @@ Basado en v0.5. Vinculación únicamente por código. Conserva el motor Rich y l
 
 ## Instaladores para PC de 64 bits
 
+En Linux x86-64, desde la release v0.28.5 puedes instalar IDKChat para tu usuario con una línea:
+
+```sh
+curl -fsSL https://github.com/prolukyj-maker/IDKChat/releases/latest/download/install.sh | sh
+```
+
+El instalador necesita curl y OpenSSL 3, verifica la firma del portátil y crea un acceso en el menú de aplicaciones. El ejecutable queda en `~/.local/bin/idkchat` y recibe las mismas actualizaciones que la descarga manual.
+
 Los instaladores están en `dist/`. Cierra IDKChat antes de actualizar.
 
-- **Linux portátil x86-64**. Descarga `IDKChat-0.28.4-linux-x86_64`, dale permiso con `chmod +x IDKChat-0.28.4-linux-x86_64` y ábrelo con `./IDKChat-0.28.4-linux-x86_64`. Incluye Electron, el motor de Go, FFmpeg y FFprobe con sus bibliotecas y una copia de las bibliotecas enlazadas de Electron para equipos donde falten. En el primer arranque extrae la aplicación dentro de `${XDG_CACHE_HOME:-~/.cache}/idkchat-portable/`. Las siguientes aperturas reutilizan esa copia. Requiere un escritorio Linux con glibc compatible, controladores gráficos y soporte para el sandbox de Chromium mediante espacios de nombres de usuario. El portátil usa sus propias herramientas de conversión. Para quitar esta edición, elimina el ejecutable y su carpeta de caché.
-- **Debian y Ubuntu**. Desde la carpeta del paquete, ejecuta `sudo apt install ./idkchat_0.28.4_amd64.deb`. Después abre IDKChat desde el menú de aplicaciones. Para quitarlo, usa `sudo apt remove idkchat`.
-- **Windows x64**. Ejecuta `IDKChat-Setup-0.28.4-x64.exe`. Requiere Internet para descargar Electron y comprueba su SHA-256 antes de instalarlo. Abre IDKChat desde Inicio. Las conversiones multimedia requieren FFmpeg en el PATH. Para desinstalar, cierra IDKChat desde la bandeja y elimina `%LOCALAPPDATA%\Programs\IDKChat` y su acceso directo del menú Inicio.
+- **Linux portátil x86-64**. Descarga `IDKChat-0.28.5-linux-x86_64`, dale permiso con `chmod +x IDKChat-0.28.5-linux-x86_64` y ábrelo con `./IDKChat-0.28.5-linux-x86_64`. Incluye Electron, el motor de Go, FFmpeg y FFprobe con sus bibliotecas y una copia de las bibliotecas enlazadas de Electron para equipos donde falten. En el primer arranque extrae la aplicación dentro de `${XDG_CACHE_HOME:-~/.cache}/idkchat-portable/`. Las siguientes aperturas reutilizan esa copia. Requiere un escritorio Linux con glibc compatible, controladores gráficos y soporte para el sandbox de Chromium mediante espacios de nombres de usuario. El portátil usa sus propias herramientas de conversión. Para quitar esta edición, elimina el ejecutable y su carpeta de caché.
+- **Debian y Ubuntu**. Desde la carpeta del paquete, ejecuta `sudo apt install ./idkchat_0.28.5_amd64.deb`. Después abre IDKChat desde el menú de aplicaciones. Para quitarlo, usa `sudo apt remove idkchat`.
+- **Windows x64**. Ejecuta `IDKChat-Setup-0.28.5-x64.exe`. Requiere Internet para descargar Electron y comprueba su SHA-256 antes de instalarlo. Abre IDKChat desde Inicio. Las conversiones multimedia requieren FFmpeg en el PATH. Para desinstalar, cierra IDKChat desde la bandeja y elimina `%LOCALAPPDATA%\Programs\IDKChat` y su acceso directo del menú Inicio.
 
 Para regenerar los tres archivos desde Linux x86-64, instala Go (versión indicada en `backend/go.mod`), Node.js, npm, zip, GNU tar, ar, FFmpeg y FFprobe con soporte para los filtros y códecs del estudio multimedia. Ejecuta `npm ci --prefix desktop` y después `./packaging/build.sh` desde la raíz del proyecto.
 
@@ -24,7 +32,7 @@ openssl pkey -in idkchat-release.pem -pubout -out idkchat-public.pem
 
 Guarda el PEM privado como secreto `IDKCHAT_SIGNING_KEY` y el PEM público como variable `IDKCHAT_PUBLIC_KEY`. Conserva una copia privada de la clave de firma para futuras versiones.
 
-Para publicar, sube el código, comprueba que `desktop/package.json` contiene la versión deseada y envía su etiqueta, por ejemplo `git tag v0.28.4` y `git push origin v0.28.4`. Actions compila los tres paquetes, firma el índice de descargas y crea la release. En las siguientes entregas incrementa la versión y actualiza el lockfile (`npm version patch --no-git-tag-version` desde `desktop/` actualiza ambos).
+Para publicar, sube el código, comprueba que `desktop/package.json` contiene la versión deseada y envía su etiqueta, por ejemplo `git tag v0.28.5` y `git push origin v0.28.5`. Actions compila los tres paquetes, firma el índice de descargas y crea la release. En las siguientes entregas incrementa la versión y actualiza el lockfile (`npm version patch --no-git-tag-version` desde `desktop/` actualiza ambos).
 
 Instala manualmente la primera versión desde esa release. A partir de entonces IDKChat consulta la última versión al abrirse. También puedes pulsar **Ctrl+K → Buscar actualizaciones**. El portátil Linux y Windows ofrecen actualizar y reiniciar. El paquete Debian se descarga verificado y se abre su ubicación para instalarlo con permisos del sistema. En Linux portátil se guarda una copia del ejecutable anterior con el sufijo `.previous`.
 

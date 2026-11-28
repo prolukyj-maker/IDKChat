@@ -28,6 +28,16 @@ async function main() {
     for await (const chunk of fs.createReadStream(path.join(dir,name))) hash.update(chunk);
     files[name] = hash.digest('hex');
   }
+  const repository = process.env.GITHUB_REPOSITORY || process.env.IDKCHAT_REPOSITORY || '';
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) throw Error('Falta el repositorio de la release');
+  const linuxHash = files[assetName(version,'linux',true)];
+  const fields = {
+    REPOSITORY:repository, VERSION:version,
+    PUBLIC_KEY:publicKey.export({type:'spki',format:'pem'}).trim(),
+    SIGNATURE:crypto.sign(null,Buffer.from(linuxHash),key).toString('base64')
+  };
+  const template = fs.readFileSync(path.join(__dirname,'linux/install.sh.in'),'utf8');
+  fs.writeFileSync(path.join(dir,'install.sh'),template.replace(/@(REPOSITORY|VERSION|PUBLIC_KEY|SIGNATURE)@/g,(_,name)=>fields[name]));
   const manifest = Buffer.from(JSON.stringify({version,files},null,2)+'\n');
   fs.writeFileSync(path.join(dir,'updates.json'),manifest);
   fs.writeFileSync(path.join(dir,'updates.sig'),crypto.sign(null,manifest,key));

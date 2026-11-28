@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+install_idkchat() {
+    if [ "$(uname -sm)" != "Linux x86_64" ]; then
+        echo 'Esta edición requiere Linux x86-64.' >&2
+        return 1
+    fi
+    for tool in curl openssl sha256sum; do
+        command -v "$tool" >/dev/null || { echo "Falta $tool." >&2; return 1; }
+    done
+    bin="$HOME/.local/bin"
+    apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    mkdir -p "$bin" "$apps"
+    stage=$(mktemp -d "$bin/.idkchat-install.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    trap 'exit 1' HUP INT TERM
+    cat > "$stage/key.pem" <<'KEY'
+@PUBLIC_KEY@
+KEY
+    printf '%s' '@SIGNATURE@' | openssl base64 -d -A > "$stage/signature"
+    printf '%s\n' 'Descargando IDKChat @VERSION@…'
+    curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' --retry 2 \
+        'https://github.com/@REPOSITORY@/releases/download/v@VERSION@/IDKChat-@VERSION@-linux-x86_64' -o "$stage/idkchat"
+    digest=$(sha256sum < "$stage/idkchat")
+    printf '%s' "${digest%% *}" > "$stage/hash"
+    openssl pkeyutl -verify -rawin -pubin -inkey "$stage/key.pem" -sigfile "$stage/signature" -in "$stage/hash" >/dev/null || {
+        echo 'No se pudo verificar la firma de IDKChat.' >&2
+        return 1
+    }
+    chmod 755 "$stage/idkchat"
+    mv -fT "$stage/idkchat" "$bin/idkchat"
+    # Escape quoted Exec arguments and the desktop entry's string escapes.
+    exec_path=$(printf '%s' "$bin/idkchat" | sed 's/[%]/%%/g; s/["`$\\]/\\&/g; s/\\/\\\\/g')
+    entry=$(mktemp "$apps/.idkchat-XXXXXXXX")
+    printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=IDKChat' "Exec=\"$exec_path\"" \
+        'Icon=internet-chat' 'Terminal=false' 'Categories=Network;InstantMessaging;' > "$entry"
+    chmod 644 "$entry"
+    mv -fT "$entry" "$apps/idkchat-portable.desktop"
+    echo "IDKChat instalado. Ábrelo desde el menú de aplicaciones o ejecuta $bin/idkchat"
+}
+install_idkchat
