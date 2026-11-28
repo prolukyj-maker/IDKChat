@@ -28,7 +28,7 @@ function displayName(jid) {
  return '+' + user;
 }
 function showWelcome(show){
- const w = $('welcome'); if(w) w.hidden = !show;const pair=$('pair').closest('.pair');if(pair)pair.hidden=!!currentStatus?.linked;if(w&&currentStatus?.linked){w.querySelector('h2').textContent='Selecciona una conversación';w.querySelector('p').textContent='Busca un chat o pulsa Ctrl+N para iniciar uno nuevo.';}else if(w){w.querySelector('h2').textContent='Vincula tu WhatsApp';w.querySelector('p').textContent='Introduce tu número para obtener el código de vinculación.';}
+ const w = $('welcome'); if(w) w.hidden = !show;const pair=$('pair').closest('.pair');if(pair)pair.hidden=!!currentStatus?.linked;if(w&&currentStatus?.linked){w.querySelector('h2').textContent='Selecciona una conversación';w.querySelector('p').textContent='Busca una conversación o usa el botón de nuevo chat.';}else if(w){w.querySelector('h2').textContent='Vincula tu WhatsApp';w.querySelector('p').textContent='Introduce tu número para obtener el código de vinculación.';}
  const feed = $('feed'); feed.classList.toggle('show-welcome',show);
 }
 function statusText(st) {
@@ -115,6 +115,23 @@ function updateChatMessages(chat, messages) {
  current = next;
 }
 
+function richPreview(html){
+ const template=document.createElement('template');
+ template.innerHTML=html;
+ const fragment=template.content;
+ const line=selector=>fragment.querySelector(selector)?.textContent.replace(/\s+/g,' ').trim()||'';
+ const title=line('h1')||line('title')||line('h2')||'Contenido interactivo';
+ const summary=line('p');
+ const heading=document.createElement('strong');
+ heading.className='rich-heading';heading.textContent=title.slice(0,120);
+ const preview=[heading];
+ if(summary&&summary!==title){
+  const description=document.createElement('p');description.className='rich-summary';
+  description.textContent=summary.slice(0,240);preview.push(description);
+ }
+ return preview;
+}
+
 function renderMessages(){
  const feed=$('feed');
  updateHeader();
@@ -160,6 +177,7 @@ function renderMessages(){
    if(adv.interactive){const flag=document.createElement('small');flag.className='advanced-note';flag.textContent=adv.interactive.title || 'Respuesta interactiva';bubble.append(flag)}
    if(m.reactions){const react=document.createElement('div');react.className='reaction-counts';react.textContent=Object.entries(m.reactions).map(([emoji,count])=>emoji+' '+count).join('  ');bubble.append(react)}
    if(!specialChat()&&!m.advanced?.ephemeral&&(m.rich||m.richNative||m.hasRich)){
+    if(!m.text)body.hidden=true;
     const box=document.createElement('div');box.className='rich-content';box.setAttribute('aria-label','Contenido Rich');bubble.append(box);
     const button=document.createElement('button');button.type='button';button.textContent='Cargando contenido Rich…';button.disabled=true;box.append(button);
     let richResult=null,richLoading=null,opening=false;
@@ -174,7 +192,7 @@ function renderMessages(){
       if(html)richResult={html};else if(parsed)richResult={text:richPlainText(parsed)||m.text||'Contenido Rich'};
       else throw new Error('El contenido Rich no está disponible');
       if(box.isConnected){
-       if(richResult.html){const launch=document.createElement('button');launch.type='button';launch.textContent=screen?'Abrir pantalla interactiva':'Abrir Rich interactivo';launch.onclick=()=>void box.openContent();box.replaceChildren(launch);}
+       if(richResult.html){const launch=document.createElement('button');launch.type='button';launch.textContent=screen?'Abrir pantalla interactiva':'Abrir Rich interactivo';launch.onclick=()=>void box.openContent();box.replaceChildren(...richPreview(richResult.html),launch);}
        else {const content=document.createElement('div');content.className='rich-native';content.textContent=richResult.text;box.replaceChildren(content);}
       }return richResult;
      }catch(e){if(box.isConnected){button.disabled=false;button.textContent='No se pudo cargar · Reintentar';button.title=e.message}return null;}finally{richLoading=null;}})();

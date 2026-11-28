@@ -242,7 +242,117 @@
   updateComposer=function(){oldComposer();updateCompact();resizeComposer();};
   list.addEventListener('focusin',e=>{const b=e.target.closest('.chat');if(b){chatFocus=b.dataset.chatId;updateCompact();}});
   feed.addEventListener('focusin',e=>{const b=e.target.closest('.bubble');if(b){messageFocus=b.dataset.messageKey;rememberMessage(messageFocus);}});
-  const command=(label,run,shortcut='',allowed=true)=>({label,run,shortcut,allowed});
+  function readPreference(key, fallback){
+    try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
+    catch { return fallback; }
+  }
+  const shortcutLabels = new Map([
+    ['Ctrl+K','Paleta de comandos'], ['Ctrl+L','Buscar conversaciones'],
+    ['Ctrl+N','Nuevo chat'], ['Ctrl+F','Buscar mensajes'], ['Ctrl+O','Adjuntar archivo'],
+    ['Ctrl+Shift+E','Emojis'], ['Ctrl+Shift+A','Adjuntos y herramientas'],
+    ['Ctrl+Shift+S','Stickers'], ['Ctrl+Shift+R','Nota de voz'],
+    ['Ctrl+Shift+Q','Respuestas rápidas']
+  ]);
+  let shortcuts = readPreference('idkchat-shortcuts', {});
+  const binding = key => shortcuts?.[key] || key;
+  function refreshShortcutHints(){
+    const menu=$('desktop-app-menu');
+    menu.querySelector('kbd').textContent=binding('Ctrl+K');
+    for(const [id,label,key] of [['desktop-app-menu','Comandos','Ctrl+K'],['new-chat','Nuevo chat','Ctrl+N'],['desktop-compose-menu','Adjuntos y herramientas','Ctrl+Shift+A']]){
+      $(id).title=label+' ('+binding(key)+')';
+      $(id).setAttribute('aria-keyshortcuts',binding(key).replace('Ctrl','Control'));
+    }
+  }
+  refreshShortcutHints();
+  function editShortcuts(){
+    dialogSetup('Personalizar atajos');
+    const hint=document.createElement('p');
+    hint.setAttribute('role','status');
+    hint.textContent='Elige una acción y pulsa Ctrl con una letra. También puedes añadir Shift.';
+    $('action-extra').append(hint);
+    let cancelCapture;
+    for(const [key,label] of shortcutLabels){
+      const button=option(label+' · '+binding(key),()=>{
+        cancelCapture?.();
+        cancelCapture=finish;
+        button.textContent=label+' · Pulsa la combinación';
+        button.focus();
+        const capture=e=>{
+          if(e.key==='Tab')return;
+          e.preventDefault();e.stopImmediatePropagation();
+          if(e.isComposing||e.repeat||['Control','Shift','Alt','Meta'].includes(e.key))return;
+          if(e.key==='Escape'){finish();return;}
+          const chord='Ctrl+'+(e.shiftKey?'Shift+':'')+e.key.toUpperCase();
+          if(!e.ctrlKey||e.altKey||e.metaKey||!/^[a-z]$/i.test(e.key)||/^Ctrl\+(?:[ACMVRWXZYT]|Shift\+[CVTZ])$/.test(chord)){
+            hint.textContent='Elige otra combinación con Ctrl. Las teclas de edición y navegación están reservadas.';return;
+          }
+          const conflict=[...shortcutLabels].find(([other])=>other!==key && binding(other)===chord);
+          if(conflict){hint.textContent='Ese atajo ya abre «'+conflict[1]+'».';return;}
+          const next={...shortcuts,[key]:chord};
+          localStorage.setItem('idkchat-shortcuts',JSON.stringify(next));shortcuts=next;
+          hint.textContent='Atajo guardado.';refreshShortcutHints();finish();
+        };
+        function finish(){
+          cancelCapture=null;
+          window.removeEventListener('keydown',capture,true);
+          button.removeEventListener('blur',finish);
+          button.textContent=label+' · '+binding(key);
+        }
+        button.addEventListener('blur',finish);
+        window.addEventListener('keydown',capture,true);
+      });
+    }
+    option('Restablecer todos los atajos',()=>{
+      localStorage.removeItem('idkchat-shortcuts');shortcuts={};refreshShortcutHints();editShortcuts();
+    });
+  }
+
+  const repliesKey='idkchat-quick-replies';
+  const savedReplies=readPreference(repliesKey,[]);
+  let quickReplies=Array.isArray(savedReplies)?savedReplies.filter(r=>r&&typeof r.alias==='string'&&typeof r.text==='string'):[];
+  function storeReplies(next){
+    localStorage.setItem(repliesKey,JSON.stringify(next));quickReplies=next;
+  }
+  function insertQuickReply(text,start=composer.selectionStart,end=composer.selectionEnd){
+    if(composer.disabled)return;
+    composer.setRangeText(text,start,end,'end');
+    composer.focus();composer.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  function editQuickReply(previous){
+    dialogSetup(previous?'Editar respuesta rápida':'Crear respuesta rápida',showQuickReplies);
+    const alias=inputField('Nombre corto (por ejemplo, llego)','text',previous?.alias||'');
+    alias.maxLength=32;
+    const label=document.createElement('label'),text=document.createElement('textarea');
+    label.textContent='Texto de la respuesta';text.rows=4;text.maxLength=4000;text.value=previous?.text||'';
+    label.append(text);$('action-extra').append(label);
+    const error=document.createElement('p');error.setAttribute('role','status');$('action-extra').append(error);
+    newButton('Guardar',()=>{
+      const name=alias.value.trim().replace(/^\//,'').toLowerCase();
+      if(!/^[\p{L}\p{N}_-]{1,32}$/u.test(name)||!text.value.trim()){error.textContent='Escribe un nombre sin espacios y un mensaje.';return;}
+      if(quickReplies.some(r=>r!==previous&&r.alias===name)){error.textContent='Ese nombre ya está en uso.';return;}
+      storeReplies([...quickReplies.filter(r=>r!==previous),{alias:name,text:text.value}]);
+      backDialog();
+    });
+    if(previous)newButton('Eliminar respuesta',()=>{
+      if(confirm('¿Eliminar /'+previous.alias+'?')){storeReplies(quickReplies.filter(r=>r!==previous));backDialog();}
+    });
+    alias.focus();
+  }
+  function showQuickReplies(){
+    dialogSetup('Respuestas rápidas');
+    option('Crear respuesta rápida',()=>editQuickReply());
+    const area=$('action-extra'),tip=document.createElement('p');
+    tip.textContent='Escribe /nombre y pulsa Tab para insertar la respuesta en tu borrador.';
+    area.append(tip);
+    for(const reply of quickReplies){
+      const row=document.createElement('div');row.className='quick-reply-row';
+      const snippet=document.createElement('p');snippet.textContent=reply.text;
+      const insert=newButton('/'+reply.alias,()=>{dlg.close();insertQuickReply(reply.text);},row);
+      insert.title='Insertar en el borrador';insert.disabled=composer.disabled;
+      newButton('Editar',()=>editQuickReply(reply),row);row.append(snippet);area.append(row);
+    }
+  }
+  const command=(label,run,shortcut='',allowed=true)=>({label,run,shortcut:binding(shortcut),allowed});
   const buttonCommand=(label,id,shortcut='')=>command(label,()=>activate(id),shortcut,usable(id));
   const sectionCommands=()=>sectionsOrder.map((s,i)=>command(['Chats','Archivados','Estados','Canales','Comunidades'][i],()=>{if(section!==s){changeSection(s);}focusList();},'Ctrl+'+(i+1)));
   function composeCommands(){return [buttonCommand('Adjuntar archivo','attach','Ctrl+O'),buttonCommand('Stickers guardados','sticker-picker','Ctrl+Shift+S'),buttonCommand('Emojis','emoji-picker','Ctrl+Shift+E'),buttonCommand('Grabar nota de voz','voice','Ctrl+Shift+R'),buttonCommand('Crear encuesta','create-poll'),buttonCommand('GIF, estudio de stickers, contactos, ubicación y edición multimedia','media-extra')];}
@@ -253,8 +363,8 @@
       ...group('Navegación',[...sectionCommands(),command('Buscar conversaciones',()=>{focus($('chat-search'),false);$('chat-search').select();},'Ctrl+L')]),
       ...group('Crear y gestionar',[buttonCommand('Nuevo chat','new-chat','Ctrl+N'),command('Crear grupo',()=>activate('new-group'),'',connected()),command('Crear comunidad',createCommunity,'',connected()),buttonCommand('Publicar estado','publish-status'),buttonCommand('Sincronizar estados','sync-statuses'),buttonCommand('Seguir o crear canal','find-channel'),command('Actualizar secciones',()=>activate('refresh-sections'),'',connected()&&usable('refresh-sections'))]),
       ...group('Conversación',chatCommands()),
-      ...group('Mensaje',composeCommands()),
-      ...group('Aplicación',[command('Buscar actualizaciones',()=>window.idkchat.checkUpdates()),command('Diagnóstico de conexión',connectionDiagnostics),buttonCommand('Ajustes y cuenta','client-settings'),command('Ver atajos de teclado',showShortcuts,'F1')])
+      ...group('Mensaje',[...composeCommands(),command('Respuestas rápidas',showQuickReplies,'Ctrl+Shift+Q')]),
+      ...group('Aplicación',[command('Personalizar atajos',editShortcuts),command('Buscar actualizaciones',()=>window.idkchat.checkUpdates()),command('Diagnóstico de conexión',connectionDiagnostics),buttonCommand('Ajustes y cuenta','client-settings'),command('Ver atajos de teclado',showShortcuts,'F1')])
     ];
   }
   function showPalette(title,commands){if(dlg.open||viewer.open)return;origin=document.activeElement;entries=commands.filter(x=>x.allowed);cursor=0;$('desktop-palette-title').textContent=title;query.value='';if(!palette.open)palette.showModal();draw();query.focus();}
@@ -272,7 +382,7 @@
   palette.addEventListener('keydown',e=>{if(e.isComposing)return;if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const n=filtered().length;cursor=Math.max(0,Math.min(n-1,cursor+(e.key==='ArrowDown'?1:-1)));if(document.activeElement!==query)results.querySelectorAll('button')[cursor]?.focus();highlight();}else if(e.key==='ArrowLeft'&&document.activeElement!==query){e.preventDefault();focus(query);}else if(e.key==='ArrowRight'&&document.activeElement.classList.contains('palette-entry')){e.preventDefault();if(!e.repeat)run(filtered()[cursor]);}else if(e.key==='Enter'&&document.activeElement===query){e.preventDefault();if(!e.repeat)run(filtered()[cursor]);}});
   palette.addEventListener('close',()=>{if(dlg.open||viewer.open)return;if(document.activeElement!==document.body&&document.activeElement!==palette&&document.activeElement!==query&&document.activeElement!==origin)return;if(origin?.isConnected&&visible(origin))focus(origin,false);else if(origin?.closest('.bubble'))focusFeed();else if(origin?.closest('.chat'))focusList();});
   $('desktop-app-menu').onclick=()=>showPalette('Comandos de IDKChat',allCommands());$('desktop-chat-menu').onclick=()=>showPalette('Conversación',chatCommands());$('desktop-compose-menu').onclick=()=>showPalette('Adjuntos y herramientas',composeCommands());
-  function showShortcuts(){dialogSetup('Atajos de teclado');const table=document.createElement('dl');table.className='shortcut-list';for(const [key,label] of [['Ctrl+Tab / Ctrl+Shift+Tab','Chat siguiente / anterior en la lista visible'],['Ctrl+O','Adjuntar archivo'],['Ctrl+Shift+E','Abrir emojis'],['Ctrl+K','Paleta de comandos'],['Ctrl+1…5','Cambiar sección'],['Ctrl+L','Buscar conversaciones'],['Ctrl+F','Buscar mensajes del chat'],['Ctrl+N','Nuevo chat'],['Ctrl+Alt+↑ / ↓','Abrir chat anterior / siguiente'],['F6 / Shift+F6','Cambiar entre todas las zonas; también en ventanas'],['F2','Modo navegación: flechas recorren campos; Enter vuelve a editar'],['Alt+flechas','Mover foco incluso desde campos y reproductores'],['Re Pág / Av Pág','Saltar una pantalla de chats o mensajes'],['Tab / Shift+Tab','Recorrer controles; en ventanas no sale de ellas'],['Flechas en botones','Mover foco según su posición visual'],['Av Pág / Re Pág','Siguiente / anterior archivo en el visor'],['↑ / ↓','Recorrer chats, mensajes y acciones'],['→','Entrar al chat o abrir acciones del mensaje'],['←','Volver a chats o retroceder desde acciones'],['↓ al final / ↑ al escribir vacío','Pasar entre historial y escritura'],['Ctrl+M','Abrir herramientas del mensaje enfocado'],['Inicio / Fin','Primer / último elemento de la lista enfocada'],['Enter','Abrir chat, Rich o visor; texto: acciones'],['Alt+R','Responder al mensaje enfocado'],['Alt+E','Editar un texto propio'],['Alt+F','Reenviar (elegir destino y confirmar)'],['Alt+S','Guardar sticker en mi colección'],['Alt+G','Elegir reacción'],['Alt+M','Abrir en estudio multimedia'],['Escribir','Ir al campo de mensaje (o buscar en la lista)'],['Shift+Enter','Nueva línea sin enviar'],['Espacio','Seleccionar o deseleccionar mensaje enfocado'],['Shift+F10','Menú contextual del elemento enfocado'],['Ctrl+Shift+A','Adjuntos y herramientas'],['Ctrl+Shift+S','Stickers guardados'],['Ctrl+Shift+R','Notas de voz (abre el diálogo, no activa el micrófono)'],['Esc','Retroceder un submenú, cerrar o cancelar selección'],['F1','Esta ayuda']]){const dt=document.createElement('dt');dt.textContent=key;const dd=document.createElement('dd');dd.textContent=label;table.append(dt,dd);}$('action-extra').append(table);}
+  function showShortcuts(){dialogSetup('Atajos de teclado');option('Personalizar atajos',editShortcuts);const table=document.createElement('dl');table.className='shortcut-list';for(const [key,label] of [['Ctrl+Tab / Ctrl+Shift+Tab','Chat siguiente / anterior en la lista visible'],['Ctrl+O','Adjuntar archivo'],['Ctrl+Shift+Q','Respuestas rápidas'],['Ctrl+Shift+E','Abrir emojis'],['Ctrl+K','Paleta de comandos'],['Ctrl+1…5','Cambiar sección'],['Ctrl+L','Buscar conversaciones'],['Ctrl+F','Buscar mensajes del chat'],['Ctrl+N','Nuevo chat'],['Ctrl+Alt+↑ / ↓','Abrir chat anterior / siguiente'],['F6 / Shift+F6','Cambiar entre todas las zonas; también en ventanas'],['F2','Modo navegación: flechas recorren campos; Enter vuelve a editar'],['Alt+flechas','Mover foco incluso desde campos y reproductores'],['Re Pág / Av Pág','Saltar una pantalla de chats o mensajes'],['Tab / Shift+Tab','Recorrer controles; en ventanas no sale de ellas'],['Flechas en botones','Mover foco según su posición visual'],['Av Pág / Re Pág','Siguiente / anterior archivo en el visor'],['↑ / ↓','Recorrer chats, mensajes y acciones'],['→','Entrar al chat o abrir acciones del mensaje'],['←','Volver a chats o retroceder desde acciones'],['↓ al final / ↑ al escribir vacío','Pasar entre historial y escritura'],['Ctrl+M','Abrir herramientas del mensaje enfocado'],['Inicio / Fin','Primer / último elemento de la lista enfocada'],['Enter','Abrir chat, Rich o visor; texto: acciones'],['Alt+R','Responder al mensaje enfocado'],['Alt+E','Editar un texto propio'],['Alt+F','Reenviar (elegir destino y confirmar)'],['Alt+S','Guardar sticker en mi colección'],['Alt+G','Elegir reacción'],['Alt+M','Abrir en estudio multimedia'],['Escribir','Ir al campo de mensaje (o buscar en la lista)'],['Shift+Enter','Nueva línea sin enviar'],['Espacio','Seleccionar o deseleccionar mensaje enfocado'],['Shift+F10','Menú contextual del elemento enfocado'],['Ctrl+Shift+A','Adjuntos y herramientas'],['Ctrl+Shift+S','Stickers guardados'],['Ctrl+Shift+R','Notas de voz (abre el diálogo, no activa el micrófono)'],['Esc','Retroceder un submenú, cerrar o cancelar selección'],['F1','Esta ayuda']]){const dt=document.createElement('dt');dt.textContent=binding(key);const dd=document.createElement('dd');dd.textContent=label;table.append(dt,dd);}$('action-extra').append(table);}
   const mediaActionLabel = b => {
     const text=b.textContent.trim();
     return ['Abrir visor','Guardar imagen','Guardar archivo','☆ Guardar sticker','✓ Guardado','Votar / cambiar voto','✦ Abrir HTML Rich'].includes(text)?text:'';
@@ -413,20 +523,27 @@
     if(e.isComposing||palette.open||dlg.open||viewer.open)return;
     const target=e.target,key=e.key.toLowerCase(),ctrl=e.ctrlKey&&!e.metaKey&&!e.altKey,plain=!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.shiftKey;
     const handle=fn=>{e.preventDefault();e.stopPropagation();if(!e.repeat)fn();};
+    const chord=ctrl?'Ctrl+'+(e.shiftKey?'Shift+':'')+key.toUpperCase():'';
+    if(chord===binding('Ctrl+Shift+Q'))return handle(showQuickReplies);
+    if(plain&&e.key==='Tab'&&target===composer&&$('mention-list').hidden&&composer.selectionStart===composer.selectionEnd){
+      const end=composer.selectionEnd,match=composer.value.slice(0,end).match(/(?:^|\s)(\/[^\s/]+)$/u);
+      const reply=match&&quickReplies.find(r=>'/'+r.alias===match[1].toLowerCase());
+      if(reply)return handle(()=>insertQuickReply(reply.text,end-match[1].length,end));
+    }
     if(ctrl&&!e.shiftKey&&key==='c'&&target.classList?.contains('bubble')&&!window.getSelection()?.toString())return handle(()=>{copyMessage(selectedMessage(target)).catch(e=>notify(e.message));});
     if(ctrl&&key==='tab'&&['chats','archived'].includes(section))return handle(()=>cycleChat(e.shiftKey?-1:1));
-    if(ctrl&&!e.shiftKey&&key==='o'&&usable('attach'))return handle(()=>activate('attach'));
-    if(ctrl&&e.shiftKey&&key==='e'&&usable('emoji-picker'))return handle(()=>activate('emoji-picker'));
-    if(ctrl&&!e.shiftKey&&key==='k')return handle(()=>showPalette('Comandos de IDKChat',allCommands()));
+    if(chord===binding('Ctrl+O')&&usable('attach'))return handle(()=>activate('attach'));
+    if(chord===binding('Ctrl+Shift+E')&&usable('emoji-picker'))return handle(()=>activate('emoji-picker'));
+    if(chord===binding('Ctrl+K'))return handle(()=>showPalette('Comandos de IDKChat',allCommands()));
     if(ctrl&&!e.shiftKey&&/^[1-5]$/.test(key))return handle(()=>sectionCommands()[Number(key)-1].run());
-    if(ctrl&&!e.shiftKey&&key==='l')return handle(()=>{focus($('chat-search'),false);$('chat-search').select();});
-    if(ctrl&&!e.shiftKey&&key==='f'&&normalChat())return handle(()=>searchDialog(activeChat));
-    if(ctrl&&!e.shiftKey&&key==='n')return handle(()=>activate('new-chat'));
+    if(chord===binding('Ctrl+L'))return handle(()=>{focus($('chat-search'),false);$('chat-search').select();});
+    if(chord===binding('Ctrl+F')&&normalChat())return handle(()=>searchDialog(activeChat));
+    if(chord===binding('Ctrl+N'))return handle(()=>activate('new-chat'));
     if(ctrl&&!e.shiftKey&&key==='enter'&&!composer.disabled)return handle(focusComposer);
     if(ctrl&&!e.shiftKey&&key==='m'&&activeChat)return handle(()=>{const b=target.closest('.bubble')||find(bubbles(),'messageKey',messageFocus)||bubbles().at(-1);if(b){focus(b);messageMenu(b);}});
-    if(ctrl&&e.shiftKey&&key==='a'&&!composer.disabled)return handle(()=>showPalette('Adjuntos y herramientas',composeCommands()));
-    if(ctrl&&e.shiftKey&&key==='s')return handle(()=>activate('sticker-picker'));
-    if(ctrl&&e.shiftKey&&key==='r')return handle(()=>activate('voice'));
+    if(chord===binding('Ctrl+Shift+A')&&!composer.disabled)return handle(()=>showPalette('Adjuntos y herramientas',composeCommands()));
+    if(chord===binding('Ctrl+Shift+S'))return handle(()=>activate('sticker-picker'));
+    if(chord===binding('Ctrl+Shift+R'))return handle(()=>activate('voice'));
     if(e.key==='F1')return handle(showShortcuts);
     if(e.key==='F6'&&!e.altKey&&!e.ctrlKey&&!e.metaKey){return handle(()=>cycleZone(zones(),target,e.shiftKey?-1:1));}
     if(e.altKey&&e.ctrlKey&&!e.metaKey&&!e.shiftKey&&['ArrowUp','ArrowDown'].includes(e.key)){return handle(()=>{const items=rows();if(!items.length)return;const i=items.findIndex(b=>b.dataset.chatId===activeChat);const b=items[Math.max(0,Math.min(items.length-1,i<0?0:i+(e.key==='ArrowDown'?1:-1)))];focus(b);b.click();});}

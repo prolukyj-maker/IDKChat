@@ -74,7 +74,15 @@ ipcMain.handle('rich:open',(e,raw)=>{
  win.webContents.on('before-input-event',(event,input)=>{if(input.type==='keyDown'&&input.key==='Escape'&&!input.alt&&!input.control&&!input.meta&&!input.shift){event.preventDefault();win.close();}});
  win.webContents.setWindowOpenHandler(()=>({action:'deny'}));win.webContents.on('will-navigate',e=>e.preventDefault());win.webContents.on('will-frame-navigate',e=>e.preventDefault());win.webContents.on('will-redirect',e=>e.preventDefault());win.webContents.on('will-attach-webview',e=>e.preventDefault());win.webContents.setWebRTCIPHandlingPolicy?.('disable_non_proxied_udp');
  const policy=`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'`;
- const prepared=`<!doctype html><meta http-equiv="Content-Security-Policy" content="${policy}">${raw.replace(/^\s*<!doctype[^>]*>/i,'')}`;
+ const readerStyle=`<style>
+ :where(body){margin:clamp(16px,4vw,48px) auto;padding-inline:clamp(16px,4vw,44px);max-width:76ch;font:16px/1.6 system-ui,sans-serif;color:#242134;background:#faf9fc}
+ :where(h1,h2,h3){line-height:1.2;text-wrap:balance}
+ :where(img,video,canvas,svg){max-width:100%}
+ :where(pre){overflow:auto;padding:1em;background:#ecebf2;border-radius:8px}
+ :where(button,input,textarea,select){font:inherit}
+ :where(a){color:#59418c}
+ </style>`;
+ const prepared=`<!doctype html><meta http-equiv="Content-Security-Policy" content="${policy}">${/<style\b|\sstyle\s*=/i.test(raw)?'':readerStyle}${raw.replace(/^\s*<!doctype[^>]*>/i,'')}`;
  win.loadURL('data:text/html;charset=utf-8;base64,'+Buffer.from(prepared).toString('base64'));
  return true;
 });

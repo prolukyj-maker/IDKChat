@@ -145,5 +145,26 @@ with sync_playwright() as p:
  own.focus();page.keyboard.press('Control+Alt+e');assert page.evaluate('!dlg.open');page.evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'e',altKey:true,repeat:true,bubbles:true,cancelable:true}))");assert page.evaluate('!dlg.open')
  page.evaluate("navMsgs.find(m=>m.chat===activeChat&&m.mine).time=Math.floor(Date.now()/1000)-1000");page.evaluate('poll()');page.wait_for_function('current.some(m=>m.mine&&Date.now()/1000-m.time>900)');page.locator(f'.bubble[data-message-id="{own_id}"]').focus();page.keyboard.press('Alt+e');assert page.evaluate('!dlg.open')
  page.evaluate("navMsgs.find(m=>m.chat===activeChat&&m.kind==='sticker').advanced={viewOnce:true}");page.evaluate('poll()');page.wait_for_function("current.some(m=>m.kind==='sticker'&&m.advanced?.viewOnce)");page.locator(f'.bubble[data-message-id="{sticker_id}"]').focus();page.keyboard.press('Alt+s');page.keyboard.press('Alt+f');assert page.evaluate("!dlg.open && contextCalls.filter(x=>x.path==='/stickers'&&x.body.action==='save').length===1")
+ # Personalization: reject a conflicting chord, then use the replacement.
+ page.keyboard.press('F1')
+ page.get_by_role('button',name='Personalizar atajos',exact=True).click()
+ page.get_by_role('button',name='Respuestas rápidas · Ctrl+Shift+Q',exact=True).click()
+ page.keyboard.press('Control+k')
+ assert 'ya abre' in page.locator('#action-extra [role=status]').inner_text()
+ page.keyboard.press('Control+Shift+j')
+ page.evaluate('dlg.close()')
+ page.keyboard.press('Control+Shift+j')
+ page.get_by_role('button',name='Crear respuesta rápida',exact=True).click()
+ page.get_by_label('Nombre corto',exact=False).fill('llego')
+ page.get_by_label('Texto de la respuesta').fill('Llego en cinco minutos.')
+ page.get_by_role('button',name='Guardar',exact=True).click()
+ assert page.get_by_role('button',name='/llego',exact=True).count()==1
+ page.evaluate('dlg.close()')
+ count=page.evaluate('sentMessages.length')
+ page.locator('#message').fill('Hola. /llego')
+ page.keyboard.press('Tab')
+ assert page.locator('#message').input_value()=='Hola. Llego en cinco minutos.'
+ assert page.evaluate('sentMessages.length')==count
+ assert page.evaluate("""richPreview('<h1>Encuesta</h1><p>Elige tu horario</p>') .map(el=>el.textContent)""")==['Encuesta','Elige tu horario']
  print('errors',errors); assert not errors
  b.close()
