@@ -27,6 +27,8 @@ pub(super) enum Pagina {
     Persona(String, String),
     Agregar(String),
     Renombrar(String),
+    /// Los renglones de una lista de ese mensaje.
+    Lista { id: String, hoja: usize, boton: usize },
 }
 
 /// Lo que hace un renglón de la paleta.
@@ -43,6 +45,7 @@ pub(super) enum Haz {
     ChatDe(String),
     Pagina(Pagina),
     Pregunta(Pregunta),
+    Orden(Orden),
     Nada,
     /// Sobre el mensaje con ese identificador.
     Mensaje(String, Accion),
@@ -258,6 +261,13 @@ impl Ventana {
             Cosa::Abrir => match m.tipo {
                 Tipo::Voz | Tipo::Audio if m.archivo.is_some() => Some(Accion::Oir),
                 t if t.tiene_archivo() => Some(burbuja::al_tocar(m)),
+                // Si hay una sola cosa obvia, esa; si no, se enseñan todas.
+                _ if m.extra != Extra::Nada => match &m.extra {
+                    Extra::Lugar(l) => si(Accion::Enlace(l.enlace())),
+                    Extra::Html => si(Accion::Html),
+                    Extra::UnaVez { .. } => si(Accion::AbrirUnaVez),
+                    _ => None,
+                },
                 _ => {
                     let mut e = crate::formato::enlaces(&m.texto);
                     if e.len() == 1 { e.pop().map(|e| Accion::Enlace(e.1)) } else { None }
@@ -290,6 +300,11 @@ impl Ventana {
             let Some(i) = self.elegido() else { return };
             let m = self.charla.filas[i].m.clone();
             match (c, self.accion_de(&m, c)) {
+                (Cosa::Atrasar | Cosa::Adelantar, _) if matches!(&m.extra, Extra::Botones(b) if b.hojas.len() > 1) => {
+                    let Extra::Botones(b) = &m.extra else { return };
+                    let h = self.charla.filas[i].hoja;
+                    self.haz(ctx, i, Accion::Hoja(if c == Cosa::Atrasar { h.saturating_sub(1) } else { (h + 1).min(b.hojas.len() - 1) }));
+                }
                 (Cosa::Atrasar | Cosa::Adelantar, _) => {
                     let clave = format!("{}|{}", m.chat, m.id);
                     let d = if c == Cosa::Atrasar { -5.0 } else { 5.0 };
@@ -469,7 +484,10 @@ impl Ventana {
                 Accion::Ver => "Ver en grande",
                 Accion::Oir => "Oír o pausar",
                 Accion::Descargar => "Descargar",
+                Accion::Enlace(_) if m.extra != Extra::Nada => "Ver en el mapa",
                 Accion::Enlace(_) => "Abrir el enlace",
+                Accion::Html => "Abrir la página, aislada",
+                Accion::AbrirUnaVez => "Abrir, solo una vez",
                 _ => "Abrir",
             };
             pon(t.into(), a.clone());
@@ -659,6 +677,10 @@ impl Ventana {
             Haz::ChatDe(jid) => self.motor.manda(Orden::ChatDe { jid }),
             Haz::Pagina(p) => self.abre_pagina(p),
             Haz::Pregunta(p) => self.pregunta = Some(p),
+            Haz::Orden(o) => {
+                self.enfocar = self.zona == Zona::Escribir;
+                self.motor.manda(o);
+            }
             Haz::Nada => {}
         }
     }

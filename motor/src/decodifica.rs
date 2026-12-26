@@ -1,5 +1,10 @@
 //! De protobuf de WhatsApp a nuestro modelo. No usa la red ni la base.
 
+mod especial;
+
+pub use especial::{contesta, contesta_lista};
+
+use crate::especial::{Extra, UnaVez};
 use crate::modelo::{Cita, Medio, Tipo};
 use whatsapp_rust::prelude::*;
 
@@ -13,6 +18,8 @@ pub enum Decodificado {
     Edita { id: String, texto: String },
     /// Emoji vacío = quitó su reacción.
     Reacciona { id: String, emoji: String },
+    /// Un voto cifrado en una encuesta; `hora` en milisegundos.
+    Vota { id: String, carga: Vec<u8>, iv: Vec<u8>, hora: i64 },
     /// Alguien cambió cuánto duran los mensajes del chat (0 = para siempre).
     Temporal { segundos: u32 },
     /// Señal interna, sin nada que mostrar.
@@ -30,6 +37,11 @@ pub struct Contenido {
     pub crudo: Vec<u8>,
     /// Segundos que dura el mensaje si es temporal.
     pub expira: u32,
+    pub extra: Extra,
+    /// Lo que acompaña a `extra` y la ventana no recibe con el mensaje: el
+    /// secreto de una encuesta, una página HTML, o lo necesario para bajar
+    /// algo de una sola vista, que nunca llega a la base.
+    pub reserva: Vec<u8>,
 }
 
 fn limpio(t: Option<&str>) -> String {
@@ -63,14 +75,33 @@ pub fn decodifica(m: &wa::Message) -> Decodificado {
         };
     }
 
-    let mut c = contenido(b);
+    if let Some(p) = b.poll_update_message.as_option() {
+        let id = p.poll_creation_message_key.as_option().and_then(|k| k.id.clone());
+        let v = p.vote.as_option().and_then(|v| Some((v.enc_payload.clone()?, v.enc_iv.clone()?)));
+        return match (id, v) {
+            (Some(id), Some((carga, iv))) => Decodificado::Vota { id, carga, iv, hora: p.sender_timestamp_ms.unwrap_or(0) },
+            _ => Decodificado::Nada,
+        };
+    }
+
+    let mut c = especial::contenido(b, m).unwrap_or_else(|| contenido(b));
     if c.tipo == Tipo::Desconocido && !hay_algo(b) {
         return Decodificado::Nada;
     }
     c.expira = m.get_ephemeral_expiration().unwrap_or(0);
-    if m.is_view_once() || b.is_view_once() {
-        // Solo el aviso: ni archivo ni miniatura, como en el teléfono.
-        c = Contenido { tipo: Tipo::UnaVez, expira: c.expira, ..Default::default() };
+    // Los bots envuelven así sus botones, que se ven las veces que sea.
+    if c.tipo != Tipo::Interactivo && (m.is_view_once() || b.is_view_once()) {
+        // Solo el aviso: ni texto ni miniatura, como en el teléfono. Lo que
+        // permite abrirlo va en `reserva`, que se queda en memoria.
+        let extra = Extra::UnaVez { que: c.tipo, estado: UnaVez::Telefono };
+        // Sin la clave no hay nada que bajar: solo se sabe que llegó.
+        let clave = [
+            b.image_message.as_option().and_then(|x| x.media_key.as_ref()),
+            b.video_message.as_option().and_then(|x| x.media_key.as_ref()),
+            b.audio_message.as_option().and_then(|x| x.media_key.as_ref()),
+        ];
+        let reserva = if clave.iter().any(Option::is_some) { c.crudo } else { vec![] };
+        c = Contenido { tipo: Tipo::UnaVez, expira: c.expira, extra, reserva, ..Default::default() };
     }
     c.cita = m.context_info().and_then(cita);
     Decodificado::Contenido(Box::new(c))
@@ -198,49 +229,6 @@ fn contenido(b: &wa::Message) -> Contenido {
             x.jpeg_thumbnail = None;
         }
         c.crudo = m.encode_to_vec();
-    } else if let Some(x) = b.contact_message.as_option() {
-        c.tipo = Tipo::Contacto;
-        c.texto = limpio(x.display_name.as_deref());
-    } else if let Some(x) = b.contacts_array_message.as_option() {
-        c.tipo = Tipo::Contacto;
-        c.texto = x.contacts.iter().map(|k| limpio(k.display_name.as_deref())).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", ");
-    } else if let Some(x) = b.location_message.as_option() {
-        c.tipo = Tipo::Ubicacion;
-        let nombre = primero([x.name.as_deref(), x.address.as_deref()]);
-        let punto = format!("{:.6}, {:.6}", x.degrees_latitude.unwrap_or(0.0), x.degrees_longitude.unwrap_or(0.0));
-        c.texto = if nombre.is_empty() { punto } else { format!("{nombre}\n{punto}") };
-    } else if b.live_location_message.is_set() {
-        c.tipo = Tipo::Ubicacion;
-        c.texto = "Ubicación en tiempo real".into();
-    } else if let Some(p) = [
-        &b.poll_creation_message,
-        &b.poll_creation_message_v2,
-        &b.poll_creation_message_v3,
-        &b.poll_creation_message_v5,
-        &b.poll_creation_message_v6,
-    ]
-    .into_iter()
-    .find_map(|p| p.as_option())
-    {
-        c.tipo = Tipo::Encuesta;
-        c.texto = limpio(p.name.as_deref());
-        for o in &p.options {
-            c.texto.push_str("\n○ ");
-            c.texto.push_str(&limpio(o.option_name.as_deref()));
-        }
-    } else if let Some(x) = b.buttons_message.as_option() {
-        c.tipo = Tipo::Interactivo;
-        c.texto = primero([x.content_text.as_deref(), x.footer_text.as_deref()]);
-    } else if let Some(x) = b.list_message.as_option() {
-        c.tipo = Tipo::Interactivo;
-        c.texto = primero([x.description.as_deref(), x.title.as_deref()]);
-    } else if let Some(x) = b.interactive_message.as_option() {
-        c.tipo = Tipo::Interactivo;
-        c.texto = primero([
-            x.body.as_option().and_then(|t| t.text.as_deref()),
-            x.header.as_option().and_then(|t| t.title.as_deref()),
-            x.footer.as_option().and_then(|t| t.text.as_deref()),
-        ]);
     } else if let Some(x) = b.buttons_response_message.as_option() {
         c.tipo = Tipo::Texto;
         c.texto = primero([
@@ -256,9 +244,6 @@ fn contenido(b: &wa::Message) -> Contenido {
     } else if let Some(x) = b.template_button_reply_message.as_option() {
         c.tipo = Tipo::Texto;
         c.texto = primero([x.selected_display_text.as_deref(), x.selected_id.as_deref()]);
-    } else if b.rich_response_message.is_set() {
-        c.tipo = Tipo::Interactivo;
-        c.texto = "Mensaje HTML Rich".into();
     } else {
         c.tipo = Tipo::Desconocido;
     }
@@ -322,6 +307,8 @@ mod pruebas {
         let c = como(&m);
         assert_eq!(c.tipo, Tipo::UnaVez);
         assert!(c.crudo.is_empty() && c.mini.is_empty() && c.texto.is_empty());
+        assert_eq!(c.extra, Extra::UnaVez { que: Tipo::Imagen, estado: UnaVez::Telefono });
+        assert!(!c.reserva.is_empty(), "lo que permite abrirla va aparte");
     }
 
     #[test]

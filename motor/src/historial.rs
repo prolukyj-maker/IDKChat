@@ -2,8 +2,10 @@
 //! lee, para importarla, y nunca se modifica.
 
 use crate::decodifica::{self, Contenido, Decodificado, recorta};
+use crate::especial::{Extra, UnaVez};
 use crate::modelo::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use whatsapp_rust::prelude::protobuf_codec;
@@ -37,6 +39,17 @@ CREATE TABLE IF NOT EXISTS eliminados(chat TEXT NOT NULL, id TEXT NOT NULL, PRIM
 CREATE TABLE IF NOT EXISTS marcas(chat TEXT NOT NULL, que TEXT NOT NULL, PRIMARY KEY(chat,que)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS fotos(jid TEXT PRIMARY KEY, hora INTEGER NOT NULL, archivo TEXT) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS stickers(ruta TEXT PRIMARY KEY, usado INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS extras(chat TEXT NOT NULL, id TEXT NOT NULL, datos TEXT NOT NULL, reserva BLOB, PRIMARY KEY(chat,id));
+CREATE TABLE IF NOT EXISTS votos(
+  chat TEXT NOT NULL, id TEXT NOT NULL, quien TEXT NOT NULL, opciones TEXT NOT NULL, hora INTEGER NOT NULL,
+  PRIMARY KEY(chat,id,quien)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS extras_quita AFTER DELETE ON mensajes BEGIN
+  DELETE FROM extras WHERE chat=old.chat AND id=old.id; DELETE FROM votos WHERE chat=old.chat AND id=old.id; END;
+CREATE TRIGGER IF NOT EXISTS extras_elimina AFTER UPDATE OF tipo ON mensajes WHEN new.tipo='eliminado' BEGIN
+  DELETE FROM extras WHERE chat=old.chat AND id=old.id; DELETE FROM votos WHERE chat=old.chat AND id=old.id; END;
+CREATE TRIGGER IF NOT EXISTS extras_muda AFTER UPDATE OF chat ON mensajes BEGIN
+  UPDATE OR REPLACE extras SET chat=new.chat WHERE chat=old.chat AND id=old.id;
+  UPDATE OR REPLACE votos SET chat=new.chat WHERE chat=old.chat AND id=old.id; END;
 CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL) WITHOUT ROWID;
 ";
 
@@ -66,6 +79,8 @@ pub struct Historial {
     db: Connection,
     /// Mi JID, para saber qué reacción es la mía.
     pub yo: String,
+    /// Lo de una sola vista que falta abrir: cómo bajarlo. No toca el disco.
+    una_vez: RefCell<HashMap<(String, String), Vec<u8>>>,
 }
 
 /// Minúsculas y sin tildes, para buscar.
@@ -102,6 +117,12 @@ fn medio_de(j: &str) -> Option<Medio> {
         onda: v["onda"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x.min(100) as u8).collect()).unwrap_or_default(),
     })
 }
+fn abierta(x: &Extra) -> Extra {
+    match x {
+        Extra::UnaVez { que, .. } => Extra::UnaVez { que: *que, estado: UnaVez::Abierta },
+        x => x.clone(),
+    }
+}
 fn cita_json(c: &Cita) -> String {
     serde_json::json!({"id":c.id,"autor":c.autor,"texto":c.texto}).to_string()
 }
@@ -131,6 +152,7 @@ fn fila(r: &Row) -> Res<Mensaje> {
         archivo: r.get::<_, Option<String>>(13)?.map(PathBuf::from),
         reacciones: vec![],
         mi_reaccion: String::new(),
+        extra: Extra::Nada,
     })
 }
 
@@ -156,7 +178,7 @@ impl Historial {
         db.execute_batch(ESQUEMA)?;
         use rusqlite::functions::FunctionFlags as F;
         db.create_scalar_function("sin_tildes", 1, F::SQLITE_UTF8 | F::SQLITE_DETERMINISTIC, |c| Ok(sin_tildes(c.get_raw(0).as_str().unwrap_or(""))))?;
-        Ok(Historial { db, yo: String::new() })
+        Ok(Historial { db, yo: String::new(), una_vez: Default::default() })
     }
 
     /// Agrupa muchas escrituras en una sola: el historial inicial trae miles.
@@ -301,6 +323,7 @@ impl Historial {
             .collect::<Res<_>>()?;
         self.db.execute("DELETE FROM reacciones WHERE chat=?1 AND id IN (SELECT id FROM mensajes WHERE chat=?1 AND hora<=?2)", params![chat, hasta])?;
         self.db.execute("DELETE FROM mensajes WHERE chat=? AND hora<=?", params![chat, hasta])?;
+        self.olvida()?;
         let queda: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM mensajes WHERE chat=?)", [chat], |r| r.get(0))?;
         if !queda {
             self.pon_sin_leer(chat, 0)?;
@@ -346,8 +369,92 @@ impl Historial {
                 (!c.mini.is_empty()).then_some(&c.mini),
                 (!c.crudo.is_empty()).then_some(&c.crudo),
             ])?;
+        self.pon_extra(n, c)?;
         self.toca(&n.chat, n.hora)?;
         Ok(!habia)
+    }
+    fn pon_extra(&self, n: &Nuevo, c: &Contenido) -> Res<()> {
+        if c.extra == Extra::Nada {
+            return Ok(());
+        }
+        let una_vez = matches!(c.extra, Extra::UnaVez { .. });
+        let datos = serde_json::to_string(&c.extra).unwrap_or_default();
+        let reserva = (!una_vez && !c.reserva.is_empty()).then_some(&c.reserva);
+        self.db
+            .prepare_cached("INSERT INTO extras VALUES(?,?,?,?) ON CONFLICT(chat,id) DO UPDATE SET reserva=coalesce(reserva,excluded.reserva)")?
+            .execute(params![n.chat, n.id, datos, reserva])?;
+        if una_vez && !n.mio && !c.reserva.is_empty() && self.extra(&n.chat, &n.id)? != abierta(&c.extra) {
+            self.una_vez.borrow_mut().insert((n.chat.clone(), n.id.clone()), c.reserva.clone());
+        }
+        Ok(())
+    }
+    fn extra(&self, chat: &str, id: &str) -> Res<Extra> {
+        let t: Option<String> = self.db.prepare_cached("SELECT datos FROM extras WHERE chat=? AND id=?")?.query_row([chat, id], |r| r.get(0)).optional()?;
+        Ok(t.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
+    }
+    /// El secreto de una encuesta o la página de un mensaje Rich.
+    pub fn reserva(&self, chat: &str, id: &str) -> Res<Option<Vec<u8>>> {
+        Ok(self.db.prepare_cached("SELECT reserva FROM extras WHERE chat=? AND id=?")?.query_row([chat, id], |r| r.get(0)).optional()?.flatten())
+    }
+    pub fn por_abrir(&self, chat: &str, id: &str) -> Option<Vec<u8>> {
+        self.una_vez.borrow().get(&(chat.to_owned(), id.to_owned())).cloned()
+    }
+    /// Se abrió, aquí o en otro dispositivo: no se vuelve a abrir.
+    pub fn abierto(&self, chat: &str, id: &str) -> Res<bool> {
+        self.una_vez.borrow_mut().remove(&(chat.to_owned(), id.to_owned()));
+        let x = self.extra(chat, id)?;
+        let y = abierta(&x);
+        if !matches!(x, Extra::UnaVez { .. }) || x == y {
+            return Ok(false);
+        }
+        self.db.execute("UPDATE extras SET datos=?3 WHERE chat=?1 AND id=?2", params![chat, id, serde_json::to_string(&y).unwrap_or_default()]).map(|n| n > 0)
+    }
+    /// Un voto reemplaza al anterior de la misma persona, salvo que sea más
+    /// viejo. `huellas`: el SHA-256 de cada opción elegida.
+    pub fn vota(&self, chat: &str, id: &str, quien: &str, huellas: &[Vec<u8>], hora: i64) -> Res<bool> {
+        use sha2::{Digest, Sha256};
+        let Extra::Encuesta(e) = self.extra(chat, id)? else { return Ok(false) };
+        let v: Vec<usize> = e.opciones.iter().enumerate().filter(|(_, o)| huellas.iter().any(|h| h[..] == Sha256::digest(o.as_bytes())[..])).map(|x| x.0).collect();
+        self.pon_voto(chat, id, quien, &v, hora)
+    }
+    pub fn pon_voto(&self, chat: &str, id: &str, quien: &str, opciones: &[usize], hora: i64) -> Res<bool> {
+        // Vacío también se guarda: si no, un voto viejo que llega tarde volvería.
+        let v = serde_json::to_string(opciones).unwrap_or_default();
+        Ok(self
+            .db
+            .prepare_cached("INSERT INTO votos VALUES(?1,?2,?3,?4,?5) ON CONFLICT(chat,id,quien) DO UPDATE SET opciones=?4,hora=?5 WHERE hora<=?5")?
+            .execute(params![chat, id, quien, v, hora])?
+            > 0)
+    }
+    fn pon_extras(&self, v: &mut [Mensaje]) -> Res<()> {
+        let mut votos = self.db.prepare_cached("SELECT quien,opciones FROM votos WHERE chat=? AND id=? ORDER BY hora")?;
+        for m in v {
+            if !matches!(m.tipo, Tipo::Contacto | Tipo::Ubicacion | Tipo::Encuesta | Tipo::Interactivo | Tipo::UnaVez) {
+                continue;
+            }
+            m.extra = self.extra(&m.chat, &m.id)?;
+            match &mut m.extra {
+                Extra::Encuesta(e) => {
+                    e.votable = self.reserva(&m.chat, &m.id)?.is_some();
+                    e.votos = votos.query_map([&m.chat, &m.id], |r| Ok((r.get(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default())))?.collect::<Res<_>>()?;
+                    e.votos.retain(|x| !x.1.is_empty());
+                    e.mios = e.votos.iter().find(|x| x.0 == self.yo).map(|x| x.1.clone()).unwrap_or_default();
+                }
+                Extra::UnaVez { estado, .. } if *estado == UnaVez::Telefono && self.por_abrir(&m.chat, &m.id).is_some() => *estado = UnaVez::Aqui,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    /// Suelta lo de una sola vista cuyo mensaje ya no está.
+    fn olvida(&self) -> Res<()> {
+        let v: Vec<_> = self.una_vez.borrow().keys().cloned().collect();
+        for (chat, id) in v {
+            if !self.db.query_row("SELECT EXISTS(SELECT 1 FROM mensajes WHERE chat=? AND id=? AND tipo='una_vez')", [&chat, &id], |r| r.get(0))? {
+                self.una_vez.borrow_mut().remove(&(chat, id));
+            }
+        }
+        Ok(())
     }
     pub fn existe(&self, chat: &str, id: &str) -> Res<bool> {
         self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM mensajes WHERE chat=? AND id=?)")?.query_row([chat, id], |r| r.get(0))
@@ -440,13 +547,13 @@ impl Historial {
     fn pon_reacciones(&self, v: &mut [Mensaje]) -> Res<()> {
         let mut q = self.db.prepare_cached("SELECT emoji,count(*) FROM reacciones WHERE chat=? AND id=? GROUP BY emoji ORDER BY 2 DESC,1")?;
         let mut mia = self.db.prepare_cached("SELECT emoji FROM reacciones WHERE chat=? AND id=? AND autor=?")?;
-        for m in v {
+        for m in v.iter_mut() {
             m.reacciones = q.query_map([&m.chat, &m.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Res<_>>()?;
             if !m.reacciones.is_empty() {
                 m.mi_reaccion = mia.query_row([&m.chat, &m.id, &self.yo], |r| r.get(0)).optional()?.unwrap_or_default();
             }
         }
-        Ok(())
+        self.pon_extras(v)
     }
     pub fn edita(&self, chat: &str, id: &str, texto: &str) -> Res<bool> {
         Ok(self.db.execute("UPDATE mensajes SET texto=?3,editado=1 WHERE chat=?1 AND id=?2 AND tipo<>'eliminado'", [chat, id, texto])? > 0)
@@ -458,6 +565,7 @@ impl Historial {
         let archivo = self.db.query_row("SELECT archivo FROM mensajes WHERE chat=? AND id=?", [chat, id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten();
         self.db.execute("UPDATE mensajes SET tipo='eliminado',texto='',medio=NULL,cita=NULL,mini=NULL,crudo=NULL,archivo=NULL WHERE chat=? AND id=?", [chat, id])?;
         self.db.execute("DELETE FROM reacciones WHERE chat=? AND id=?", [chat, id])?;
+        self.olvida()?;
         Ok(archivo.map(PathBuf::from))
     }
     pub fn quita(&self, chat: &str, id: &str) -> Res<()> {
@@ -498,7 +606,11 @@ impl Historial {
     }
     /// Quita los temporales vencidos: (chat, id, archivo).
     pub fn vencidos(&self, ahora: i64) -> Res<Vec<(String, String, Option<String>)>> {
-        self.db.prepare_cached("DELETE FROM mensajes WHERE caduca>0 AND caduca<=? RETURNING chat,id,archivo")?.query_map([ahora], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
+        let v: Vec<_> = self.db.prepare_cached("DELETE FROM mensajes WHERE caduca>0 AND caduca<=? RETURNING chat,id,archivo")?.query_map([ahora], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Res<_>>()?;
+        if !v.is_empty() {
+            self.olvida()?;
+        }
+        Ok(v)
     }
 
     // ── Chats ────────────────────────────────────────────────────────────
@@ -788,6 +900,28 @@ mod pruebas {
             todos.splice(0..0, v.into_iter().map(|m| m.texto));
         }
         assert_eq!(todos, (0..150).map(|i| i.to_string()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn lo_especial_sigue_a_su_mensaje_y_se_va_con_el() {
+        use crate::especial::Encuesta;
+        let h = Historial::en_memoria().unwrap();
+        let mut n = msj(ANA_LID, "P", 5, "¿?");
+        n.contenido.tipo = Tipo::Encuesta;
+        n.contenido.extra = Extra::Encuesta(Encuesta { opciones: vec!["a".into(), "b".into()], ..Default::default() });
+        n.contenido.reserva = vec![1; 32];
+        h.guarda(&n).unwrap();
+        h.pon_voto(ANA_LID, "P", ANA, &[1], 1).unwrap();
+        h.une(ANA_LID, ANA).unwrap();
+        let Extra::Encuesta(e) = h.mensaje(ANA, "P").unwrap().unwrap().extra else { panic!("se perdió la encuesta") };
+        assert!(e.votable && e.cuenta(1) == 1);
+        let quedan = || h.db.query_row("SELECT (SELECT count(*) FROM extras)+(SELECT count(*) FROM votos)", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(quedan(), 2);
+        h.elimina(ANA, "P").unwrap();
+        assert_eq!(quedan(), 0, "eliminar no deja ni el secreto ni los votos");
+        h.guarda(&Nuevo { id: "Q".into(), chat: ANA.into(), ..n }).unwrap();
+        h.quita(ANA, "Q").unwrap();
+        assert_eq!(quedan(), 0);
     }
 
     #[test]

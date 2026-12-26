@@ -7,6 +7,7 @@
 mod conexion;
 mod decodifica;
 pub mod demo;
+pub mod especial;
 mod externo;
 pub mod historial;
 pub mod modelo;
@@ -46,6 +47,7 @@ pub(crate) fn huella(d: &[u8]) -> String {
 
 pub struct Motor {
     carpeta: PathBuf,
+    vistas: PathBuf,
     ordenes: cola::UnboundedSender<Orden>,
     eventos: Receiver<Evento>,
     despierta: Arc<Mutex<Option<Despierta>>>,
@@ -57,7 +59,8 @@ impl Motor {
     pub fn iniciar(carpeta: PathBuf) -> std::io::Result<Motor> {
         crear_privada(&carpeta)?;
         let c = carpeta.clone();
-        Ok(Self::con(c, move |tx, rx| {
+        let vistas = carpeta_vistas(&carpeta);
+        Ok(Self::con(c, vistas, move |tx, rx| {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("motor").enable_all().build().expect("no se pudo crear el entorno asíncrono");
             rt.block_on(conexion::corre(carpeta, tx, rx));
             rt.shutdown_timeout(Duration::from_secs(2));
@@ -72,16 +75,18 @@ impl Motor {
         let dir = std::env::temp_dir().join(format!("idkchat-demo-{}-{n}", std::process::id()));
         let _ = crear_privada(&dir);
         let d = dir.clone();
-        Self::con(dir, move |tx, rx| demo::corre(d, tx, rx))
+        let vistas = dir.join("vistas");
+        let _ = crear_privada(&vistas);
+        Self::con(dir, vistas, move |tx, rx| demo::corre(d, tx, rx))
     }
 
-    fn con(carpeta: PathBuf, f: impl FnOnce(Emisor, cola::UnboundedReceiver<Orden>) + Send + 'static) -> Motor {
+    fn con(carpeta: PathBuf, vistas: PathBuf, f: impl FnOnce(Emisor, cola::UnboundedReceiver<Orden>) + Send + 'static) -> Motor {
         let (ordenes, rx) = cola::unbounded_channel();
         let (tx, eventos) = channel();
         let despierta = Arc::new(Mutex::new(None));
         let emisor = Emisor { tx, despierta: despierta.clone() };
         let hilo = std::thread::Builder::new().name("motor".into()).spawn(move || f(emisor, rx)).expect("no se pudo crear el hilo del motor");
-        Motor { carpeta, ordenes, eventos, despierta, hilo: Some(hilo) }
+        Motor { carpeta, vistas, ordenes, eventos, despierta, hilo: Some(hilo) }
     }
 
     /// Dónde dejar capturas pegadas y grabaciones antes de enviarlas. Se
@@ -90,6 +95,12 @@ impl Motor {
         let c = self.carpeta.join("medios").join("enviados");
         let _ = crear_privada(&c);
         c
+    }
+    /// Deja una página donde el navegador la pueda leer. Se borra al salir.
+    pub fn deja_vista(&self, nombre: &str, datos: &[u8]) -> std::io::Result<PathBuf> {
+        let r = self.vistas.join(nombre);
+        std::fs::write(&r, datos)?;
+        Ok(r)
     }
     pub fn al_recibir(&self, f: Despierta) {
         *self.despierta.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
@@ -113,6 +124,13 @@ impl Drop for Motor {
             let _ = h.join();
         }
     }
+}
+
+/// Para lo que solo se mira y se borra: en memoria si el sistema lo ofrece.
+pub(crate) fn carpeta_vistas(datos: &std::path::Path) -> PathBuf {
+    let c = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()).map(|d| d.join("idkchat-vistas")).filter(|d| crear_privada(d).is_ok()).unwrap_or_else(|| datos.join("vistas"));
+    let _ = crear_privada(&c);
+    c
 }
 
 /// Crea la carpeta con acceso solo para el usuario.

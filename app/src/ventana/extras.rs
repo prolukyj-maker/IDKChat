@@ -54,6 +54,16 @@ pub(super) struct Visor {
     zoom: f32,
     corre: egui::Vec2,
     pub(super) pide: Pedido,
+    /// Es de una sola vista: no se guarda, y al cerrar se borra.
+    pub(super) una_vez: bool,
+}
+impl Drop for Visor {
+    fn drop(&mut self) {
+        if self.una_vez {
+            self.video = None;
+            let _ = std::fs::remove_file(&self.ruta);
+        }
+    }
 }
 /// Lo que se pidió con el teclado y se atiende al dibujar.
 #[derive(Default)]
@@ -63,7 +73,7 @@ pub(super) struct Pedido {
 }
 impl Visor {
     pub(super) fn foto(ruta: PathBuf) -> Self {
-        Visor { ruta, video: None, zoom: 1.0, corre: egui::Vec2::ZERO, pide: Pedido::default() }
+        Visor { ruta, video: None, zoom: 1.0, corre: egui::Vec2::ZERO, pide: Pedido::default(), una_vez: false }
     }
     pub(super) fn pausa(&mut self) {
         if let Some(x) = &mut self.video {
@@ -795,13 +805,31 @@ impl Ventana {
         }
     }
 
+    pub(super) fn ve_una_vez(&mut self, ruta: PathBuf, tipo: Tipo) {
+        self.ve(ruta.clone(), Some(tipo));
+        self.visor.as_mut().expect("recién puesto").una_vez = true;
+        if matches!(tipo, Tipo::Voz | Tipo::Audio) {
+            self.audio = None;
+            match Audio::nuevo("una vez".into(), ruta, 0.0, 1.0) {
+                Ok(a) => self.audio = Some(a),
+                Err(e) => self.avisa(e),
+            }
+        }
+    }
+
     pub(super) fn visor(&mut self, ui: &mut Ui, r: Rect) {
         let Some(mut v) = self.visor.take() else { return };
         let fondo = ui.interact(r, ui.scope_id().with("visor"), Sense::click_and_drag());
         ui.painter().rect_filled(r, 0, Color32::from_black_alpha(238));
         let zona = Rect::from_min_max(r.min + vec2(30.0, 58.0), r.max - vec2(30.0, if v.video.is_some() { 66.0 } else { 24.0 }));
+        let voz = v.una_vez && v.ruta.extension().is_some_and(|e| e == "ogg");
+        if voz {
+            let t = if self.audio.is_some() { "Suena una sola vez" } else { "Ya terminó" };
+            ui.painter().text(zona.center(), Align2::CENTER_CENTER, t, tema::titulo(22.0), Color32::WHITE);
+        }
         let foto = match &mut v.video {
             Some(x) => x.cuadro(),
+            None if voz => None,
             None => self.imagenes.archivo(&v.ruta, zona.width().max(zona.height()) * ui.ctx().pixels_per_point() * v.zoom.min(3.0)).map(|i| (i.cuadro(ui.ctx()), i.tam)),
         };
         let mut caja = Rect::NOTHING;
@@ -836,8 +864,16 @@ impl Ventana {
             ui.painter().text(b.center(), Align2::CENTER_CENTER, t, tema::normal(13.5), Color32::WHITE);
             rb.clicked()
         };
-        let (cerrar, guardar, abrir) = (boton(0.0, "Cerrar"), boton(1.0, "Guardar"), boton(2.0, "Abrir"));
-        let pide = std::mem::take(&mut v.pide);
+        let cerrar = boton(0.0, "Cerrar");
+        let (mut guardar, mut abrir) = (false, false);
+        let mut pide = std::mem::take(&mut v.pide);
+        if v.una_vez {
+            // Ni guardar ni sacarlo a otra app.
+            pide = Pedido::default();
+            ui.painter().text(r.min + vec2(30.0, 30.0), Align2::LEFT_CENTER, "De una sola vista: al cerrar, desaparece", tema::normal(13.5), Color32::WHITE);
+        } else {
+            (guardar, abrir) = (boton(1.0, "Guardar"), boton(2.0, "Abrir"));
+        }
         if guardar || pide.guardar {
             let n = format!("idkchat-{}.{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), v.ruta.extension().and_then(|e| e.to_str()).unwrap_or("jpg"));
             self.a_descargas(&v.ruta, &n);
@@ -856,11 +892,14 @@ impl Ventana {
         }
         let fuera = fondo.clicked() && !caja.contains(fondo.interact_pointer_pos().unwrap_or_default());
         if cerrar || fuera || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if voz {
+                self.audio = None;
+            }
             return;
         }
         // ← y → recorren las fotos y videos del chat.
         let paso = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight) as i32 - i.consume_key(Modifiers::NONE, Key::ArrowLeft) as i32);
-        if paso != 0 {
+        if paso != 0 && !v.una_vez {
             let todas: Vec<(PathBuf, Tipo)> = self.charla.filas.iter().filter(|f| matches!(f.m.tipo, Tipo::Imagen | Tipo::Video | Tipo::Gif)).filter_map(|f| f.m.archivo.clone().map(|a| (a, f.m.tipo))).collect();
             if let Some((a, t)) = todas.iter().position(|x| x.0 == v.ruta).and_then(|i| todas.get((i as i32 + paso).max(0) as usize)).filter(|x| x.0 != v.ruta) {
                 drop(v);

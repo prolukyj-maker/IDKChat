@@ -3,6 +3,7 @@
 
 use super::teclado::{Entrada, Haz, Pagina};
 use super::*;
+use idkchat_motor::especial::{Hace, Seccion};
 use idkchat_motor::{Cambio, CambioGrupo, Silencio};
 
 /// WhatsApp no deja fijar más.
@@ -130,7 +131,15 @@ impl Ventana {
             Pagina::Persona(g, q) => format!("Qué hacer con {}", self.persona(g, q).map(|p| p.nombre.clone()).unwrap_or_default()),
             Pagina::Agregar(_) => "A quién agregar".into(),
             Pagina::Renombrar(_) => "Nombre del grupo".into(),
+            Pagina::Lista { id, hoja, boton } => self.lista_de(id, *hoja, *boton).map(|x| format!("{}: elige una", x.0)).unwrap_or_default(),
         }
+    }
+
+    /// El nombre y los renglones de una lista de un mensaje.
+    fn lista_de(&self, id: &str, hoja: usize, boton: usize) -> Option<(&str, &[Seccion])> {
+        let Extra::Botones(b) = &self.charla.filas.iter().find(|f| f.m.id == id)?.m.extra else { return None };
+        let x = b.hojas.get(hoja)?.botones.get(boton)?;
+        if let Hace::Lista(s) = &x.hace { Some((&x.texto, s)) } else { None }
     }
 
     fn persona(&self, grupo: &str, q: &str) -> Option<&idkchat_motor::Persona> {
@@ -178,6 +187,19 @@ impl Ventana {
                     .iter()
                     .filter(|x| !hay.contains(x.0.as_str()))
                     .map(|(j, n)| Entrada { titulo: n.clone(), al_lado: if nombres.contains(n.as_str()) { "Parece que ya está".into() } else { String::new() }, haz: Haz::Grupo(chat.clone(), CambioGrupo::Agregar(vec![j.clone()])) })
+                    .collect()
+            }
+            Pagina::Lista { id, hoja, boton } => {
+                let s = self.lista_de(id, *hoja, *boton).map(|x| x.1).unwrap_or_default();
+                let varias = s.len() > 1;
+                s.iter()
+                    .enumerate()
+                    .flat_map(|(i, s)| s.filas.iter().enumerate().map(move |(j, f)| (i, j, &s.titulo, f)))
+                    .map(|(i, j, seccion, f)| Entrada {
+                        titulo: if varias && !seccion.is_empty() { format!("{seccion}: {}", f.titulo) } else { f.titulo.clone() },
+                        al_lado: f.nota.clone(),
+                        haz: Haz::Orden(Orden::Pulsar { chat: self.charla.jid.clone(), id: id.clone(), hoja: *hoja, boton: *boton, fila: Some((i, j)) }),
+                    })
                     .collect()
             }
             Pagina::Renombrar(chat) => {

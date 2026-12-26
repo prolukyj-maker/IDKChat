@@ -2,6 +2,7 @@
 //! ventana, medir y sacar capturas sin tocar ninguna cuenta.
 
 use crate::decodifica::Contenido;
+use crate::especial::*;
 use crate::historial::{Historial, Marca, Nuevo, Origen};
 use crate::*;
 use std::collections::VecDeque;
@@ -132,6 +133,7 @@ impl Demo {
             let id = self.archivo(&m, Some(&m), h + 230, Tipo::Video, "c.mp4", &vid, Medio { mime: "video/mp4".into(), ancho: 1280, alto: 720, segundos: 12, bytes: vid.len() as u64, ..Default::default() }, "Mira cómo quedó");
             let _ = self.h.reacciona(&m, &id, &m, "🎬");
         }
+        self.especiales(ya);
         let _ = self.h.usa_sticker(&self.dir.join("s.webp"), 1);
         let _ = self.h.marca(&m, Marca::Fijado, true);
         let _ = self.h.pon_sin_leer(&persona(2), 1);
@@ -148,6 +150,35 @@ impl Demo {
                 Ok(())
             });
         }
+    }
+
+    /// Un chat con uno de cada mensaje raro.
+    fn especiales(&mut self, ya: i64) {
+        let j = persona(8);
+        let r = |id: &str, t: &str, n: &str| Renglon { id: id.into(), titulo: t.into(), nota: n.into() };
+        let b = |t: &str, hace: Hace| Boton { texto: t.into(), hace };
+        let resp = |t: &str| b(t, Hace::Responde(t.to_lowercase()));
+        let mut t = ya - 9000;
+        let mut pon = |d: &mut Self, mio: bool, tipo: Tipo, texto: &str, extra: Extra, reserva: &[u8], mini: Vec<u8>| {
+            t += 60;
+            d.pon(&j, (!mio).then_some(j.as_str()), t, Contenido { tipo, texto: texto.into(), extra, reserva: reserva.to_vec(), mini, ..Default::default() })
+        };
+        let bot = |clase, hojas| Extra::Botones(Botonera { clase, hojas });
+        pon(self, false, Tipo::Interactivo, "Tu pedido *#1042* ya casi sale. ¿Lo confirmas?", bot(Clase::Botones, vec![Hoja { titulo: "Domicilios La 14".into(), pie: "Responde antes de las 8 p. m.".into(), botones: vec![resp("Confirmar"), resp("Cambiar la dirección"), b("Ver el pedido", Hace::Enlace("https://ejemplo.com/pedido/1042".into())), b("Copiar el código", Hace::Copia("LA14-1042".into())), b("Pagar", Hace::Telefono)], ..Default::default() }]), &[], vec![]);
+        pon(self, false, Tipo::Interactivo, "¿A qué hora te lo llevamos?", bot(Clase::Lista, vec![Hoja { botones: vec![b("Ver horas", Hace::Lista(vec![Seccion { titulo: "Hoy".into(), filas: vec![r("h6", "6 a 7 p. m.", "Quedan dos cupos"), r("h7", "7 a 8 p. m.", "")] }, Seccion { titulo: "Mañana".into(), filas: vec![r("m9", "9 a 10 a. m.", "Sin costo de envío")] }]))], ..Default::default() }]), &[], vec![]);
+        let hoja = |n: u32, titulo: &str, texto: &str| Hoja { titulo: titulo.into(), texto: texto.into(), pie: String::new(), foto: Self::paisaje(300, 160 + n * 7), botones: vec![b("Lo quiero", Hace::Responde(format!("p{n}"))), b("Ver más", Hace::Enlace(format!("https://ejemplo.com/{n}")))] };
+        pon(self, false, Tipo::Interactivo, "Lo más pedido esta semana", bot(Clase::Nativo, vec![hoja(1, "Bandeja paisa", "Con chicharrón y aguacate. $28.000"), hoja(2, "Ajiaco", "Para dos personas, con alcaparras y crema aparte. $34.000"), hoja(3, "Lechona", "Solo domingos. $22.000")]), &[], vec![]);
+        let e = pon(self, false, Tipo::Encuesta, "¿Qué día hacemos la entrega?\n○ Sábado\n○ Domingo\n○ El lunes festivo", Extra::Encuesta(Encuesta { pregunta: "¿Qué día hacemos la entrega?".into(), opciones: vec!["Sábado".into(), "Domingo".into(), "El lunes festivo".into()], hasta: 1, ..Default::default() }), &[1; 32], vec![]);
+        for (i, o) in [(1, 0), (3, 0), (4, 2)] {
+            let _ = self.h.pon_voto(&j, &e, &persona(i), &[o], 1);
+        }
+        pon(self, false, Tipo::Ubicacion, "Domicilios La 14\nCarrera 14 # 85-20, Bogotá\n4.669300, -74.052100", Extra::Lugar(Lugar { lat: 4.6693, lon: -74.0521, nombre: "Domicilios La 14".into(), direccion: "Carrera 14 # 85-20, Bogotá".into(), vivo: false }), &[], vec![]);
+        let tel = |v: &str, w: &str| Telefono { visto: v.into(), whatsapp: w.into() };
+        pon(self, false, Tipo::Contacto, "Nico, el del domicilio, Oficina", Extra::Personas(vec![Tarjeta { nombre: "Nico, el del domicilio".into(), telefonos: vec![tel("+57 300 000 0016", "573000000016")] }, Tarjeta { nombre: "Oficina".into(), telefonos: vec![tel("601 555 0101", "")] }]), &[], vec![]);
+        let html = include_str!("../recursos/rich.html");
+        pon(self, false, Tipo::Interactivo, "Calculadora de propina\nCuenta\nPropina\nTotal", Extra::Html, html.as_bytes(), vec![]);
+        pon(self, false, Tipo::UnaVez, "", Extra::UnaVez { que: Tipo::Imagen, estado: UnaVez::Telefono }, &[1], vec![]);
+        pon(self, false, Tipo::UnaVez, "", Extra::UnaVez { que: Tipo::Video, estado: UnaVez::Telefono }, &[], vec![]);
     }
 
     fn grupo(&mut self) {
@@ -368,6 +399,35 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 }
                 d.grupo();
                 d.chats();
+            }
+            Orden::Pulsar { chat, id, hoja, boton, fila } => {
+                let Some(m) = d.h.mensaje(&chat, &id).ok().flatten() else { continue };
+                let Extra::Botones(b) = &m.extra else { continue };
+                let texto = match (b.hojas.get(hoja).and_then(|h| h.botones.get(boton)), fila) {
+                    (Some(Boton { hace: Hace::Lista(s), .. }), Some((i, j))) => s[i].filas[j].titulo.clone(),
+                    (Some(b), None) => b.texto.clone(),
+                    _ => continue,
+                };
+                let cita = Some(Cita { id, autor: m.autor, texto: m.texto });
+                let id = d.pon(&chat, None, ahora(), Contenido { texto, cita, ..Default::default() });
+                d.mensaje(&chat, &id);
+            }
+            Orden::Votar { chat, id, opciones } => {
+                let _ = d.h.pon_voto(&chat, &id, YO, &opciones, ahora() * 1000);
+                d.mensaje(&chat, &id);
+            }
+            Orden::Html { chat, id } => {
+                if let Some(html) = d.h.reserva(&chat, &id).ok().flatten().and_then(|b| String::from_utf8(b).ok()) {
+                    tx.manda(Evento::Html { chat, id, html });
+                }
+            }
+            Orden::AbrirUnaVez { chat, id } => {
+                if d.h.abierto(&chat, &id) == Ok(true) {
+                    let archivo = dir.join("vistas").join(format!("{id}.jpg"));
+                    let _ = std::fs::write(&archivo, Demo::paisaje(800, 1000));
+                    d.mensaje(&chat, &id);
+                    tx.manda(Evento::UnaVez { chat, id, tipo: Tipo::Imagen, archivo });
+                }
             }
             Orden::ChatDe { jid } => tx.manda(Evento::ChatListo { jid }),
             Orden::NuevoChat { numero } => tx.manda(Evento::ChatListo { jid: format!("{numero}@s.whatsapp.net") }),

@@ -1,9 +1,10 @@
 //! Lo que comparten el motor y la ventana. Aquí no hay ningún tipo de
 //! whatsapp-rust: la ventana no sabe qué librería hay debajo.
 
+use crate::especial::Extra;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Tipo {
     #[default]
     Texto,
@@ -17,7 +18,7 @@ pub enum Tipo {
     Contacto,
     Ubicacion,
     Encuesta,
-    /// Botones, listas, HTML Rich y otros que todavía solo muestran su texto.
+    /// Botones, listas, carruseles y HTML Rich.
     Interactivo,
     UnaVez,
     Eliminado,
@@ -161,6 +162,7 @@ pub struct Mensaje {
     pub reacciones: Vec<(String, u32)>,
     /// El que puse yo; vacío si ninguno.
     pub mi_reaccion: String,
+    pub extra: Extra,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -322,6 +324,14 @@ pub enum Orden {
     CambiaGrupo { chat: String, cambio: CambioGrupo },
     /// El chat de una persona que puede venir como @lid; responde `ChatListo`.
     ChatDe { jid: String },
+    /// Tocar un botón de un mensaje. En una lista, además, (sección, renglón).
+    Pulsar { chat: String, id: String, hoja: usize, boton: usize, fila: Option<(usize, usize)> },
+    /// Mi voto completo: reemplaza al anterior, y vacío lo quita.
+    Votar { chat: String, id: String, opciones: Vec<usize> },
+    /// La página de un mensaje Rich; responde `Evento::Html`.
+    Html { chat: String, id: String },
+    /// Abre algo de una sola vista y le avisa a quien lo mandó.
+    AbrirUnaVez { chat: String, id: String },
     /// La ventana ganó o perdió el foco.
     Foco(bool),
     Desvincular,
@@ -365,6 +375,9 @@ pub enum Evento {
     DescargaFallida { chat: String, id: String, motivo: String },
     Foto { jid: String, archivo: PathBuf },
     Escribiendo { chat: String, autor: String, si: bool },
+    Html { chat: String, id: String, html: String },
+    /// Listo para verse una vez. Quien lo recibe borra el archivo.
+    UnaVez { chat: String, id: String, tipo: Tipo, archivo: PathBuf },
     /// Avance de la sincronización inicial, de 0 a 100.
     Sincronizando(Option<u32>),
     /// Llegaron mensajes viejos que se le pidieron al teléfono.

@@ -55,6 +55,12 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   y eliminan. Lo que borra pregunta antes, y vale también en el teléfono.
 - **Grupos:** toca su nombre o pulsa Ctrl+I para ver quién está, agregar o sacar
   gente, nombrar administradores, cambiar nombre y foto, copiar el enlace o salir.
+- **Mensajes especiales:** botones, listas y carruseles se pueden usar; en las
+  encuestas se vota y se ve quién eligió qué; las ubicaciones se abren en el mapa
+  y a los contactos se les escribe. Las páginas HTML se abren en el navegador,
+  aisladas: sin archivos, sin cuenta y sin Internet.
+- **Una sola vista:** si WhatsApp lo entrega aquí, se abre una vez, le avisa a
+  quien lo mandó y no se guarda. Si no, dice que lo veas en el teléfono.
 - **Segundo plano:** al cerrar la ventana sigue recibiendo, con su icono en la
   bandeja. Abrirlo otra vez muestra el que ya estaba. En el menú se cambia eso y
   se elige si inicia con el sistema. Ctrl+Q lo cierra del todo.
@@ -68,9 +74,8 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 
 ## Qué falta
 
-Estados, canales, comunidades, votar en encuestas, HTML Rich, estudio
-de stickers y administrar grupos. Tampoco se pueden seleccionar trozos de un
-mensaje: se copia entero.
+Estados, canales, comunidades y estudio de stickers. Tampoco se pueden
+seleccionar trozos de un mensaje: se copia entero.
 
 ## Teclas
 

@@ -433,3 +433,107 @@ fn administrar_un_grupo_con_el_teclado() {
     let v = h.state().entradas_chat(GRUPO);
     assert!(v.iter().any(|e| e.titulo.starts_with("Eliminar")) && !v.iter().any(|e| e.titulo.starts_with("Salir")));
 }
+
+const RAROS: &str = "573000000008@s.whatsapp.net";
+
+fn extra(v: &Ventana, f: impl Fn(&Extra) -> bool) -> Option<&Mensaje> {
+    v.charla.filas.iter().map(|x| &x.m).find(|m| f(&m.extra))
+}
+
+#[test]
+fn botones_listas_y_carruseles_sin_raton() {
+    let mut h = abre([1080.0, 860.0], Modo::Tinta);
+    con_chat(&mut h, RAROS);
+    elige(&mut h, |m| m.texto.contains("#1042"));
+    captura(&mut h, "botones-tinta");
+    // Enter enseña lo que se puede hacer, empezando por sus botones.
+    t(&mut h, Key::Enter);
+    let p = h.state().comandos.as_ref().unwrap();
+    let v: Vec<String> = h.state().entradas(p).into_iter().map(|e| e.titulo).collect();
+    assert_eq!(v[..3], ["Confirmar", "Cambiar la dirección", "Ver el pedido"]);
+    assert!(!v.iter().any(|t| t == "Pagar"), "lo que solo hace el teléfono no se ofrece");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "contesta", |v| v.charla.filas.iter().any(|f| f.m.mio && f.m.texto == "Confirmar" && f.m.cita.is_some()));
+
+    elige(&mut h, |m| m.texto.contains("te lo llevamos"));
+    t(&mut h, Key::Enter);
+    t(&mut h, Key::Enter);
+    assert!(matches!(h.state().comandos.as_ref().unwrap().pagina, Pagina::Lista { .. }));
+    captura(&mut h, "renglones-tinta");
+    escribe(&mut h, "manana");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "elige la hora", |v| v.charla.filas.iter().any(|f| f.m.mio && f.m.texto == "9 a 10 a. m."));
+
+    elige(&mut h, |m| m.texto.contains("más pedido"));
+    let i = h.state().elegido().unwrap();
+    for (k, hoja) in [(Key::ArrowRight, 1), (Key::ArrowRight, 2), (Key::ArrowRight, 2), (Key::ArrowLeft, 1)] {
+        t(&mut h, k);
+        assert_eq!(h.state().charla.filas[i].hoja, hoja);
+    }
+    captura(&mut h, "carrusel-tinta");
+}
+
+#[test]
+fn votar_con_el_raton_y_con_teclas() {
+    let mut h = abre([1080.0, 860.0], Modo::Papel);
+    con_chat(&mut h, RAROS);
+    let mios = |v: &Ventana| match &extra(v, |x| matches!(x, Extra::Encuesta(_))).unwrap().extra {
+        Extra::Encuesta(e) => (e.mios.clone(), e.votos.len()),
+        _ => unreachable!(),
+    };
+    elige(&mut h, |m| m.texto.contains("#1042"));
+    captura(&mut h, "botones-papel");
+    elige(&mut h, |m| m.tipo == Tipo::Encuesta);
+    t(&mut h, Key::Enter);
+    escribe(&mut h, "domingo");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "vota", |v| mios(v) == (vec![1], 4));
+    let i = h.state().elegido().unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().haz(&ctx, i, Accion::Votar(2));
+    hasta(&mut h, "cambia el voto", |v| mios(v) == (vec![2], 4));
+    captura(&mut h, "encuesta-papel");
+    h.state_mut().haz(&ctx, i, Accion::Votar(2));
+    hasta(&mut h, "lo quita", |v| mios(v) == (vec![], 3));
+}
+
+#[test]
+fn una_sola_vista_pregunta_se_ve_y_desaparece() {
+    let mut h = abre([1080.0, 860.0], Modo::Papel);
+    con_chat(&mut h, RAROS);
+    captura(&mut h, "una-vez-papel");
+    elige(&mut h, |m| m.tipo == Tipo::UnaVez && matches!(m.extra, Extra::UnaVez { estado: idkchat_motor::especial::UnaVez::Aqui, .. }));
+    t(&mut h, Key::Enter);
+    assert!(h.state().pregunta.is_some(), "abrirla no se deshace: se pregunta");
+    captura(&mut h, "una-vez-pregunta-papel");
+    // El foco está en «Cancelar»: con Mayús+Tab se llega a «Abrir».
+    tecla(&mut h, Modifiers::SHIFT, Key::Tab);
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "se ve", |v| v.visor.is_some());
+    let r = h.state().visor.as_ref().unwrap().ruta.clone();
+    assert!(r.exists());
+    captura(&mut h, "una-vez-abierta-papel");
+    // Guardarla o sacarla a otra app no hace nada.
+    let n = h.state().avisos.len();
+    h.state_mut().visor.as_mut().unwrap().pide = super::extras::Pedido { guardar: true, abrir: true };
+    h.run_steps(3);
+    assert_eq!(h.state().avisos.len(), n);
+    t(&mut h, Key::Escape);
+    assert!(h.state().visor.is_none() && !r.exists());
+    assert!(!h.state().charla.filas.iter().any(|f| matches!(f.m.extra, Extra::UnaVez { estado: idkchat_motor::especial::UnaVez::Aqui, .. })));
+}
+
+#[test]
+fn lugares_personas_y_paginas() {
+    let mut h = abre([1080.0, 860.0], Modo::Tinta);
+    con_chat(&mut h, RAROS);
+    elige(&mut h, |m| m.tipo == Tipo::Contacto);
+    captura(&mut h, "lugar-persona-tinta");
+    elige(&mut h, |m| m.extra == Extra::Html);
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "abre la página", |v| v.avisos.iter().any(|a| a.0.contains("navegador")));
+    elige(&mut h, |m| m.tipo == Tipo::Contacto);
+    t(&mut h, Key::Enter);
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "abre el chat de esa persona", |v| v.charla.jid.starts_with("573000000016"));
+}

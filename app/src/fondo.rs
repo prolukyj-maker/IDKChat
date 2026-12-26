@@ -181,6 +181,10 @@ impl Memoria {
             }
             // Se respondió desde un aviso y no hay ventana donde verlo.
             Evento::Mensaje(m) if m.mio && m.entrega == Entrega::Fallo => self.notifica.dice("Tu mensaje no se envió", "Abre IDKChat para volver a intentarlo."),
+            // Se cerró la ventana antes de que llegara: nadie la va a ver.
+            Evento::UnaVez { archivo, .. } => {
+                let _ = std::fs::remove_file(archivo);
+            }
             Evento::Contactos(v) => self.contactos = v,
             Evento::Stickers(v) => self.stickers = v,
             Evento::Nombres(v) => self.nombres.extend(v),

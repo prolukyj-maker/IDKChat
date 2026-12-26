@@ -12,6 +12,7 @@ use crate::portapapeles::{Pegado, Portapapeles};
 use crate::sonido::{Audio, Grabacion, Video};
 use crate::tema::{self, Modo, Paleta};
 use eframe::egui::{self, Align2, Color32, Key, Modifiers, Rect, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
+use idkchat_motor::especial::Extra;
 use idkchat_motor::historial::sin_tildes;
 use idkchat_motor::{Chat, Conexion, Evento, Mensaje, Motor, Orden, Tipo};
 use std::collections::{HashMap, HashSet};
@@ -29,7 +30,7 @@ mod teclado;
 #[cfg(test)]
 pub(crate) use pruebas_teclado::captura_de;
 use extras::{EnChat, Panel, Reenvio, Visor};
-use teclado::{Comandos, Pregunta, Teclado, Zona, a_la_vista, botones, marco, mueve};
+use teclado::{Comandos, Pagina, Pregunta, Teclado, Zona, a_la_vista, botones, marco, mueve};
 
 const ANCHO_LISTA: f32 = 336.0;
 const ALTO_CHAT: f32 = 68.0;
@@ -173,6 +174,13 @@ fn abre_fuera(que: &std::ffi::OsStr) {
     if let Ok(mut h) = r {
         // Alguien tiene que recoger el proceso cuando termine.
         std::thread::spawn(move || h.wait());
+    }
+}
+
+/// En las pruebas no se abre el navegador de nadie.
+fn abre_pagina_web(que: &std::ffi::OsStr) {
+    if !cfg!(test) {
+        abre_fuera(que);
     }
 }
 
@@ -407,6 +415,17 @@ impl Ventana {
                     self.charla.filas.retain(|f| f.m.id != id);
                     self.ordena();
                 }
+                Evento::Html { id, html, .. } => {
+                    let n: String = id.chars().filter(char::is_ascii_alphanumeric).take(60).collect();
+                    match self.motor.deja_vista(&format!("pagina-{n}.html"), crate::rich::envuelve(&html).as_bytes()) {
+                        Ok(r) => {
+                            abre_pagina_web(r.as_os_str());
+                            self.avisa("La página se abre en tu navegador");
+                        }
+                        Err(e) => self.avisa(format!("No se pudo abrir la página: {e}")),
+                    }
+                }
+                Evento::UnaVez { tipo, archivo, .. } => self.ve_una_vez(archivo, tipo),
                 Evento::Descargado { chat, id, archivo } => {
                     let k = (chat, id);
                     self.bajando.remove(&k);
@@ -1248,6 +1267,28 @@ impl Ventana {
                     }
                     self.motor.manda(Orden::Descargar { chat, id });
                 }
+            }
+            Accion::Pulsar(hoja, boton) => self.motor.manda(Orden::Pulsar { chat, id, hoja, boton, fila: None }),
+            Accion::Lista(hoja, boton) => self.abre_pagina(Pagina::Lista { id, hoja, boton }),
+            Accion::Votar(o) => {
+                if let Extra::Encuesta(e) = &m.extra {
+                    let opciones = e.al_tocar(o);
+                    if e.vale(&opciones) {
+                        self.motor.manda(Orden::Votar { chat, id, opciones });
+                    } else {
+                        self.avisa(format!("Solo se pueden elegir {}. Quita una primero.", e.hasta));
+                    }
+                }
+            }
+            Accion::Html => self.motor.manda(Orden::Html { chat, id }),
+            Accion::AbrirUnaVez => {
+                self.pregunta = Some(Pregunta { titulo: "¿Abrirlo ahora?".into(), texto: "Solo se puede ver una vez. A quien lo mandó le aparecerá que lo abriste, y no se guarda.".into(), boton: "Abrir", orden: Orden::AbrirUnaVez { chat, id } });
+            }
+            Accion::Escribirle(numero) => self.motor.manda(Orden::NuevoChat { numero }),
+            Accion::Hoja(h) => {
+                let f = &mut self.charla.filas[i];
+                f.hoja = h;
+                f.cambia();
             }
             Accion::Enlace(u) => abre_fuera(std::ffi::OsStr::new(&u)),
             Accion::Oir => self.oye(&m),

@@ -2,6 +2,7 @@
 //! se pinta solo si está a la vista: por eso una conversación enorme cuesta
 //! lo mismo que una corta.
 
+use crate::especial::{self, Partes};
 use crate::formato;
 use crate::imagenes::{Fuente, Imagenes};
 use crate::tema::{self, Paleta};
@@ -35,6 +36,8 @@ pub struct Sitio {
 pub struct Fila {
     pub m: Mensaje,
     pub sitio: Sitio,
+    /// La tarjeta a la vista de un carrusel.
+    pub hoja: usize,
     medida: Option<Medida>,
 }
 
@@ -54,6 +57,7 @@ struct Medida {
     /// La hora cabe al lado del último renglón.
     hora_al_lado: bool,
     reacciones: Option<Arc<Galley>>,
+    partes: Partes,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +84,18 @@ pub enum Accion {
     /// Mover el audio a esa parte, de 0 a 1.
     Saltar(f32),
     Velocidad,
+    /// Un botón del mensaje: (hoja, botón).
+    Pulsar(usize, usize),
+    /// Ver los renglones de una lista.
+    Lista(usize, usize),
+    Votar(usize),
+    /// Abrir la página que trae, aislada.
+    Html,
+    AbrirUnaVez,
+    /// A un número con WhatsApp.
+    Escribirle(String),
+    /// Pasar a esa tarjeta de un carrusel.
+    Hoja(usize),
 }
 
 /// Nombres conocidos, por JID.
@@ -192,7 +208,7 @@ fn solo_emojis(t: &str) -> bool {
 
 impl Fila {
     pub fn nueva(m: Mensaje) -> Fila {
-        Fila { m, sitio: Sitio::default(), medida: None }
+        Fila { m, sitio: Sitio::default(), hoja: 0, medida: None }
     }
     pub fn cambia(&mut self) {
         self.medida = None;
@@ -254,6 +270,7 @@ impl Fila {
         }
 
         let cuerpo = match m.tipo {
+            _ if m.extra != Default::default() && especial::cuerpo(m).is_some() => especial::cuerpo(m).unwrap_or_default(),
             Tipo::Eliminado => if m.mio { "Eliminaste este mensaje".to_owned() } else { "Se eliminó este mensaje".to_owned() },
             Tipo::UnaVez => "Mensaje de una sola vista. Ábrelo en tu teléfono.".to_owned(),
             Tipo::Desconocido => "Mensaje no compatible todavía".to_owned(),
@@ -309,6 +326,7 @@ impl Fila {
             ui.fonts_mut(|f| f.layout_job(j))
         });
 
+        let partes = especial::mide(ui, m, util, texto.as_ref().map(|t| t.size().x).unwrap_or(0.0), self.hoja, &|j| nombres.de(j));
         let cita = m.cita.as_ref().map(|c| {
             let quien = una_linea(ui, &nombres.de(&c.autor), tema::fuerte(12.0), util - 22.0, 1);
             let que = una_linea(ui, &if c.texto.is_empty() { "Mensaje".to_owned() } else { nombres.plano(&c.texto) }, tema::normal(12.5), util - 22.0, 3);
@@ -334,6 +352,12 @@ impl Fila {
             });
             h += x.y;
         }
+        for c in [&partes.arriba, &partes.abajo].into_iter().flatten() {
+            w = w.max(c.tam.x);
+        }
+        if let Some(a) = &partes.arriba {
+            h += a.tam.y + 7.0;
+        }
         let mut hora_al_lado = false;
         match &texto {
             Some(t) => {
@@ -343,7 +367,9 @@ impl Fila {
                 w = w.max(t.size().x);
                 let ultima = t.rows.last().map(|r| r.rect().width()).unwrap_or(0.0);
                 h += t.size().y;
-                if ultima + 12.0 + ancho_hora <= w.max((ultima + 12.0 + ancho_hora).min(util)) {
+                if let Some(a) = &partes.abajo {
+                    h += a.tam.y + 7.0 + 18.0;
+                } else if ultima + 12.0 + ancho_hora <= w.max((ultima + 12.0 + ancho_hora).min(util)) {
                     w = w.max(ultima + 12.0 + ancho_hora);
                     hora_al_lado = true;
                 } else {
@@ -352,7 +378,7 @@ impl Fila {
             }
             // Una foto sin texto lleva la hora encima.
             None if medio.is_some() && detalle.is_none() => hora_al_lado = true,
-            None => h += 15.0,
+            None => h += 15.0 + partes.abajo.as_ref().map(|a| a.tam.y + 3.0).unwrap_or(0.0),
         }
         w = w.max(ancho_hora);
         let globo = if sticker { vec2(148.0, h + if cita.is_some() { 6.0 } else { 0.0 }) } else { vec2(w, h) + RELLENO * 2.0 };
@@ -362,7 +388,7 @@ impl Fila {
             ui.fonts_mut(|f| f.layout_no_wrap(t, tema::normal(13.0), Color32::PLACEHOLDER))
         });
         let alto = globo.y + if self.sitio.primero { 10.0 } else { 3.0 } + if dia.is_some() { 44.0 } else { 0.0 } + if reacciones.is_some() { 19.0 } else { 0.0 };
-        Medida { ancho_dado: ancho, alto, globo, dia, autor, cita, medio, detalle, texto, enlaces: enl, hora, hora_al_lado, reacciones }
+        Medida { ancho_dado: ancho, alto, globo, dia, autor, cita, medio, detalle, texto, enlaces: enl, hora, hora_al_lado, reacciones, partes }
     }
 
     /// Pinta la fila dentro de `r` y devuelve lo que la persona pidió.
@@ -442,6 +468,11 @@ impl Fila {
             menu(&rm, m, &mut del_menu);
             c.y += t.y;
         }
+        if let Some(a) = &x.partes.arriba {
+            let t = a.pinta(ui, &p, c, m, cx, tinta, suave, id.with("arriba"), &mut |r| menu(r, m, &mut del_menu));
+            acc = acc.or(t);
+            c.y += a.tam.y + 7.0;
+        }
         if let Some(t) = &x.texto {
             if x.medio.is_some() {
                 c.y += 7.0;
@@ -460,6 +491,11 @@ impl Fila {
                     }
                 }
             }
+            c.y += t.size().y + 7.0;
+        }
+        if let Some(a) = &x.partes.abajo {
+            let t = a.pinta(ui, &p, c, m, cx, tinta, suave, id.with("abajo"), &mut |r| menu(r, m, &mut del_menu));
+            acc = acc.or(t);
         }
 
         // Hora y marcas de entrega.
@@ -657,7 +693,7 @@ pub const RAPIDAS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🔥"
 
 /// Lo que se puede hacer con un mensaje ahora mismo, en orden.
 pub fn opciones(m: &Mensaje) -> Vec<(String, Accion)> {
-    let mut v = vec![];
+    let mut v = especial::opciones(m);
     let mut op = |si: bool, t: &str, a: Accion| {
         if si {
             v.push((t.to_owned(), a));
