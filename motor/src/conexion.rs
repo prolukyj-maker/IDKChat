@@ -6,6 +6,7 @@
 
 use crate::decodifica::{Decodificado, contesta, contesta_lista, decodifica, recorta};
 use crate::especial::{Extra, Hace, UnaVez};
+use crate::fotos::Cola;
 use crate::historial::{FUERA, Historial, Marca, NO_LEIDO, Nuevo, Origen};
 use crate::modelo::*;
 use std::cell::RefCell;
@@ -21,20 +22,24 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::LazyHistorySync;
 use whatsapp_rust::wacore;
 use whatsapp_rust::wacore_binary::JidExt as _;
-use whatsapp_rust::{PresencePolicy, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, UploadOptions};
+use whatsapp_rust::{ContactError, IqError, PresencePolicy, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, UploadOptions};
 
 /// Tope de los archivos que se bajan o se envían.
 const TOPE_ARCHIVO: u64 = 64 * 1024 * 1024;
 const PAGINA: usize = 60;
 /// Una foto de perfil se vuelve a consultar pasado este tiempo.
 const FOTO_VIGENTE: i64 = 3 * 24 * 3600;
+/// Que alguien no tenga foto, o no la deje ver, se confirma antes.
+const SIN_FOTO_VIGENTE: i64 = 24 * 3600;
+/// Cuántas se buscan por detrás al conectar.
+const FOTOS_DE_FONDO: usize = 300;
 
 /// Resultado de una tarea que corrió fuera del bucle.
 enum Interno {
     Lote(Box<Lote>),
     Enviado { chat: String, id: String, res: Result<Option<Vec<u8>>, String> },
     Descargado { chat: String, id: String, res: Result<PathBuf, String> },
-    Foto { jid: String, grande: bool, res: Result<Option<PathBuf>, String> },
+    Foto { jid: String, grande: bool, res: Result<Option<PathBuf>, SinFoto> },
     Grupo(Box<GrupoCrudo>),
     /// Ya se hizo algo en un grupo: hay que volver a mirarlo.
     GrupoCambiado { chat: String, foto: bool, nota: Option<String> },
@@ -215,6 +220,7 @@ async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiv
         preguntados: Default::default(),
         turno: Arc::new(Semaphore::new(1)),
         proximo: None,
+        cola: Cola::nueva(tokio::time::Instant::now()),
     };
     n.reconoce()?;
     tx.manda(Evento::Conexion(if n.h.is_some() { Conexion::Conectando } else { Conexion::SinVincular { qr: None } }));
@@ -247,6 +253,7 @@ async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiv
             _ = limpieza.tick() => n.limpia(),
             // Duerme hasta el siguiente programado, sin mirar el reloj antes.
             _ = tokio::time::sleep(Duration::from_secs(n.proximo.map_or(0, |p| (p - ahora()).max(0)) as u64)), if n.proximo.is_some() => n.programados(false),
+            _ = tokio::time::sleep_until(n.cola.proxima().unwrap_or_else(tokio::time::Instant::now)), if n.cola.proxima().is_some() && *n.conectado.borrow() => n.foto_de_fondo(),
         };
         if let Err(e) = r {
             log::error!("base de datos: {e}");
@@ -579,32 +586,65 @@ async fn guarda_archivo(destino: &Path, datos: &[u8]) -> Result<(), String> {
     tokio::fs::rename(&tmp, destino).await.map_err(e)
 }
 
+/// Por qué no llegó una foto. `freno`: WhatsApp pidió esperar estos segundos.
+struct SinFoto {
+    motivo: String,
+    freno: Option<u64>,
+}
+impl From<String> for SinFoto {
+    fn from(motivo: String) -> Self {
+        SinFoto { motivo, freno: None }
+    }
+}
+
+/// No se sabe si tiene, ya pasó un tiempo o el archivo desapareció.
+fn le_falta_foto(h: &Historial, jid: &str) -> Db<bool> {
+    Ok(h.foto(jid)?.is_none_or(|(hora, a)| match a {
+        Some(a) => hora < ahora() - FOTO_VIGENTE || !a.is_file(),
+        None => hora < ahora() - SIN_FOTO_VIGENTE,
+    }))
+}
+
 /// Prueba cada dirección conocida de la persona: unas fotos solo aparecen
-/// preguntando por el teléfono y otras por su @lid.
-async fn trae_foto(cli: Arc<Client>, jids: Vec<Jid>, destino: PathBuf, grande: bool) -> Result<Option<PathBuf>, String> {
+/// preguntando por el teléfono y otras por su @lid. Hay quien solo la deja ver
+/// a sus contactos o a quien comparte un grupo: por eso se dice cuál.
+async fn trae_foto(cli: Arc<Client>, jids: Vec<Jid>, grupo: Option<Jid>, destino: PathBuf, grande: bool) -> Result<Option<PathBuf>, SinFoto> {
+    let tams = if grande { [ProfilePictureType::Full, ProfilePictureType::Preview] } else { [ProfilePictureType::Preview, ProfilePictureType::Full] };
+    let mut pasos = vec![];
+    if let Some(g) = &grupo {
+        // En los grupos la persona suele estar con su @lid.
+        pasos.extend(jids.iter().rev().filter(|j| !j.is_group()).map(|j| (j, Some(g), tams[0])));
+    }
+    pasos.extend(jids.iter().flat_map(|j| tams.map(|t| (j, None, t))));
     let mut fallo = None;
     let mut url = None;
-    'busca: for jid in &jids {
-        for tam in if grande { [ProfilePictureType::Full, ProfilePictureType::Preview] } else { [ProfilePictureType::Preview, ProfilePictureType::Full] } {
-            let objetivo = if jid.is_group() { ProfilePictureTarget::Group(jid) } else { ProfilePictureTarget::Contact(jid) };
-            match cli.pictures().lookup(ProfilePictureRequest::new(objetivo, tam)).await {
-                Ok(r) => {
-                    if let Some(p) = r.found() {
-                        url = Some(p.url.clone());
-                        break 'busca;
-                    }
+    for (jid, g, tam) in pasos {
+        let objetivo = if jid.is_group() { ProfilePictureTarget::Group(jid) } else { ProfilePictureTarget::Contact(jid) };
+        match cli.pictures().lookup(ProfilePictureRequest::new(objetivo, tam).common_gid(g).timeout(Some(Duration::from_secs(15)))).await {
+            Ok(r) => {
+                if let Some(p) = r.found() {
+                    url = Some(p.url.clone());
+                    break;
                 }
-                Err(e) => fallo = Some(e.to_string()),
             }
+            Err(ContactError::Iq(IqError::ServerError { code: 429, backoff, .. })) => {
+                return Err(SinFoto { motivo: "WhatsApp pidió ir más despacio".into(), freno: Some(backoff.map_or(300, u64::from)) });
+            }
+            // Preguntar con el grupo es un extra: si no lo acepta, sigue lo normal.
+            Err(e) if g.is_some() => log::debug!("foto con grupo: {e}"),
+            Err(e) => fallo = Some(e.to_string()),
         }
     }
-    let Some(url) = url else { return fallo.map_or(Ok(None), Err) };
+    let Some(url) = url else { return fallo.map_or(Ok(None), |e| Err(e.into())) };
     let datos = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
         let agente: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into();
         agente.get(&url).call().map_err(|e| e.to_string())?.body_mut().with_config().limit(4 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())??;
+    if image::guess_format(&datos).is_err() {
+        return Err("lo que llegó no es una imagen".to_owned().into());
+    }
     guarda_archivo(&destino, &datos).await?;
     Ok(Some(destino))
 }
@@ -752,6 +792,8 @@ struct Nucleo {
     turno: Arc<Semaphore>,
     /// Cuándo volver a mirar los mensajes programados.
     proximo: Option<i64>,
+    /// Las fotos de perfil que faltan.
+    cola: Cola,
 }
 
 /// Lo que se espera antes de preguntarle a WhatsApp por la gente de un grupo.
@@ -850,7 +892,8 @@ impl Nucleo {
                 let v = h.pagina(&chat, None, PAGINA)?;
                 self.manda_nombres(&v)?;
                 self.tx.manda(Evento::Pagina { chat: chat.clone(), hay_mas: v.len() == PAGINA, mensajes: v, anteriores: false });
-                self.abierto = chat;
+                self.abierto = chat.clone();
+                self.busca_fotos(&chat)?;
             }
             Orden::Anteriores { chat, antes_de } => {
                 let v = h.pagina(&chat, Some((antes_de.0, &antes_de.1)), PAGINA)?;
@@ -1302,12 +1345,16 @@ impl Nucleo {
                 self.tx.manda(Evento::FotoGrande { jid, archivo: a });
                 return Ok(());
             }
-        } else if let Some((hora, archivo)) = h.foto(&jid)? {
-            let hay = archivo.as_ref().is_some_and(|a| a.is_file());
-            if let Some(a) = archivo.filter(|_| hay) {
-                self.tx.manda(Evento::Foto { jid: jid.clone(), archivo: a });
+        } else {
+            if let Some(a) = h.foto(&jid)?.and_then(|f| f.1).filter(|a| a.is_file()) {
+                self.dice_foto(&jid, a)?;
             }
-            if hora >= ahora() - FOTO_VIGENTE && (hay || hora > 0) {
+            if !le_falta_foto(h, &jid)? {
+                return Ok(());
+            }
+            // Queda para cuando se pueda, sin que haya que pedirla otra vez.
+            if !*self.conectado.borrow() || self.cola.frenada(tokio::time::Instant::now()) {
+                self.cola.pon(&jid, tokio::time::Instant::now());
                 return Ok(());
             }
         }
@@ -1315,6 +1362,7 @@ impl Nucleo {
         if !*self.conectado.borrow() || !self.en_curso.insert(clave) {
             return Ok(());
         }
+        let grupo = self.cola.grupo.get(&jid).and_then(|g| g.parse::<Jid>().ok());
         let mut jids: Vec<Jid> = vec![];
         for j in [Some(jid.clone()), h.lid_de(&jid)?, Some(h.envio(&jid)?)].into_iter().flatten() {
             if let Ok(j) = j.parse::<Jid>()
@@ -1328,11 +1376,65 @@ impl Nucleo {
         tokio::spawn(async move {
             // De a pocas y con pausa: pedir cientos de golpe molesta a WhatsApp.
             let _t = turno.acquire().await;
-            let res = tokio::time::timeout(Duration::from_secs(25), trae_foto(cli, jids, destino, grande)).await.unwrap_or_else(|_| Err("tardó demasiado".into()));
+            let res = tokio::time::timeout(Duration::from_secs(60), trae_foto(cli, jids, grupo, destino, grande)).await.unwrap_or_else(|_| Err("tardó demasiado".to_owned().into()));
             let _ = itx.send(Interno::Foto { jid, grande, res });
             tokio::time::sleep(Duration::from_millis(200)).await;
         });
         Ok(())
+    }
+
+    /// Con sus dos identidades: en un grupo la misma persona puede salir con
+    /// el @lid en un mensaje y con el teléfono en otro.
+    fn dice_foto(&self, jid: &str, archivo: PathBuf) -> Db {
+        if let Some(l) = self.h.as_ref().map(|h| h.lid_de(jid)).transpose()?.flatten() {
+            self.tx.manda(Evento::Foto { jid: l, archivo: archivo.clone() });
+        }
+        self.tx.manda(Evento::Foto { jid: jid.to_owned(), archivo });
+        Ok(())
+    }
+    /// Pone en la cola a quien le falte la foto. `grupo`: donde está.
+    fn encola_fotos(&mut self, v: Vec<String>, grupo: Option<&str>) -> Db {
+        let Some(h) = &self.h else { return Ok(()) };
+        for j in v {
+            let j = h.canonico(&j)?;
+            if j == self.yo {
+                continue;
+            }
+            if let Some(g) = grupo {
+                self.cola.grupo.insert(j.clone(), g.to_owned());
+            }
+            if le_falta_foto(h, &j)? && !self.en_curso.contains(&format!("foto|false|{j}")) {
+                self.cola.pon(&j, tokio::time::Instant::now());
+            }
+        }
+        Ok(())
+    }
+    /// Las de quienes escriben en un grupo.
+    fn busca_fotos(&mut self, chat: &str) -> Db {
+        let Some(h) = self.h.as_ref().filter(|_| chat.ends_with("@g.us")) else { return Ok(()) };
+        let v = h.autores(chat)?;
+        self.encola_fotos(v, Some(chat))
+    }
+    /// Al conectar: los chats recientes y la gente de sus grupos.
+    fn repasa_fotos(&mut self) -> Db {
+        let Some(h) = &self.h else { return Ok(()) };
+        self.cola.de_nuevo(tokio::time::Instant::now());
+        h.revisa_sin_foto()?;
+        let v: Vec<String> = h.chats()?.into_iter().filter(|c| !c.archivado).take(60).map(|c| c.jid).collect();
+        self.encola_fotos(v.clone(), None)?;
+        for g in v.iter().filter(|c| c.ends_with("@g.us")) {
+            if self.cola.cuantas() >= FOTOS_DE_FONDO {
+                break;
+            }
+            self.busca_fotos(g)?;
+        }
+        Ok(())
+    }
+    fn foto_de_fondo(&mut self) -> Db {
+        match self.cola.toma(tokio::time::Instant::now()) {
+            Some(j) => self.pide_foto(j, false),
+            None => Ok(()),
+        }
     }
 
     /// `avisa`: alguien está esperando verlo, así que un fallo se cuenta.
@@ -1781,6 +1883,7 @@ impl Nucleo {
                     self.leido(c)?;
                 }
                 self.programados(true)?;
+                self.repasa_fotos()?;
                 self.chats_sucios = true;
             }
             Event::Disconnected(_) => {
@@ -2187,7 +2290,13 @@ impl Nucleo {
                 let soy_admin = soy.is_some_and(|p| p.admin);
                 let mut m: Vec<_> = v.iter().filter(|p| !p.yo).map(|p| (p.jid.clone(), p.nombre.clone())).collect();
                 m.sort_by_key(|x| crate::historial::sin_tildes(&x.1));
+                // La gente del grupo abierto, sin pasarse en los enormes.
+                let caras: Vec<String> = if chat == self.abierto { m.iter().take(150).map(|p| p.0.clone()).collect() } else { vec![] };
+                for (j, _) in &m {
+                    self.cola.grupo.insert(h.canonico(j)?, chat.clone());
+                }
                 self.tx.manda(Evento::Miembros { chat: chat.clone(), quienes: m });
+                self.encola_fotos(caras, Some(&chat))?;
                 self.chats_sucios |= self.resuelve()?;
                 let Some(h) = &self.h else { return Ok(()) };
                 self.tx.manda(Evento::Grupo(Box::new(Grupo {
@@ -2249,18 +2358,27 @@ impl Nucleo {
             }
             Interno::Foto { jid, grande, res } => {
                 self.en_curso.remove(&format!("foto|{grande}|{jid}"));
+                let con_red = *self.conectado.borrow();
                 let Some(h) = &self.h else { return Ok(()) };
+                if let Err(SinFoto { freno: Some(s), .. }) = &res {
+                    self.cola.frena(*s, tokio::time::Instant::now());
+                }
                 match res {
                     Ok(Some(archivo)) if grande => self.tx.manda(Evento::FotoGrande { jid, archivo }),
                     Ok(None) if grande => self.tx.manda(Evento::Aviso("No tiene foto o no deja verla".into())),
-                    Err(e) if grande => self.tx.manda(Evento::Aviso(format!("No se pudo traer la foto: {e}"))),
+                    Err(e) if grande => self.tx.manda(Evento::Aviso(format!("No se pudo traer la foto: {}", e.motivo))),
                     Ok(a) => {
                         h.pon_foto(&jid, ahora(), a.as_deref())?;
+                        self.cola.lista(&jid);
                         if let Some(archivo) = a {
-                            self.tx.manda(Evento::Foto { jid, archivo });
+                            self.dice_foto(&jid, archivo)?;
                         }
                     }
-                    Err(e) => log::debug!("foto de perfil: {e}"),
+                    Err(e) => {
+                        log::debug!("foto de perfil: {}", e.motivo);
+                        // Si fue la conexión o WhatsApp pidió calma, no es culpa de esta.
+                        if con_red && e.freno.is_none() { self.cola.falla(&jid, tokio::time::Instant::now()) } else { self.cola.pon(&jid, tokio::time::Instant::now()) }
+                    }
                 }
             }
             Interno::Asuntos(v) => {
@@ -2509,6 +2627,7 @@ mod pruebas {
             preguntados: Default::default(),
             turno: Arc::new(Semaphore::new(1)),
             proximo: None,
+            cola: Cola::nueva(tokio::time::Instant::now()),
         };
         (n, rx, irx, erx)
     }
@@ -3017,6 +3136,52 @@ mod pruebas {
         n.conectado.send_replace(true);
         n.orden(Orden::Foto { jid: ANA.into() }).unwrap();
         assert_eq!(n.en_curso.len(), 1, "vieja: se muestra y se vuelve a pedir");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn las_fotos_de_un_grupo_llegan_con_las_dos_identidades_y_se_reintentan() {
+        const LUIS: &str = "888@lid";
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, _e) = nucleo(d.path()).await;
+        let f = d.path().join("ana.jpg");
+        std::fs::write(&f, "x").unwrap();
+        n.conectado.send_replace(false);
+        for (id, de) in [("1", ANA_LID), ("2", LUIS), ("3", ANA_LID)] {
+            let mut m = wa::Message::default();
+            m.conversation = Some("hola".into());
+            n.recibe(&llega(GRUPO, de, None, false, id, m)).await.unwrap();
+        }
+        n.h.as_ref().unwrap().une(ANA_LID, ANA).unwrap();
+        // Sin red no se pierde el pedido: queda en la cola.
+        n.orden(Orden::Abrir { chat: GRUPO.into() }).unwrap();
+        n.orden(Orden::Foto { jid: ANA_LID.into() }).unwrap();
+        assert!(n.cola.cuantas() == 2 && n.en_curso.is_empty());
+        assert_eq!(n.cola.grupo.get(ANA).map(String::as_str), Some(GRUPO));
+        // La ventana la busca con la identidad del mensaje; el chat, con la otra.
+        rx.try_iter().for_each(drop);
+        n.interno(Interno::Foto { jid: ANA.into(), grande: false, res: Ok(Some(f.clone())) }).unwrap();
+        let mut v: Vec<String> = rx.try_iter().filter_map(|e| if let Evento::Foto { jid, archivo } = e { (archivo == f).then_some(jid) } else { None }).collect();
+        v.sort();
+        assert_eq!(v, [ANA, ANA_LID]);
+        assert_eq!(n.cola.cuantas(), 1);
+        n.conectado.send_replace(true);
+        // Una que falla vuelve sola a la cola; con freno tampoco se pierde.
+        n.foto_de_fondo().unwrap();
+        assert!(n.en_curso.contains(&format!("foto|false|{LUIS}")) && n.cola.proxima().is_none());
+        n.interno(Interno::Foto { jid: LUIS.into(), grande: false, res: Err("se cortó".to_owned().into()) }).unwrap();
+        assert!(n.en_curso.is_empty() && n.cola.cuantas() == 1);
+        n.interno(Interno::Foto { jid: LUIS.into(), grande: false, res: Err(SinFoto { motivo: String::new(), freno: Some(90) }) }).unwrap();
+        n.orden(Orden::Foto { jid: LUIS.into() }).unwrap();
+        assert!(n.en_curso.is_empty() && n.cola.frenada(tokio::time::Instant::now()) && n.cola.cuantas() == 1);
+        // «No tiene» se recuerda un día; lo anotado por versiones de antes se repasa una vez.
+        n.interno(Interno::Foto { jid: LUIS.into(), grande: false, res: Ok(None) }).unwrap();
+        let h = n.h.as_ref().unwrap();
+        assert!(!le_falta_foto(h, LUIS).unwrap() && n.cola.proxima().is_none());
+        n.repasa_fotos().unwrap();
+        assert!(n.cola.cuantas() > 0 && le_falta_foto(n.h.as_ref().unwrap(), LUIS).unwrap());
+        // Si borraron el archivo, hace falta otra vez.
+        std::fs::remove_file(&f).unwrap();
+        assert!(le_falta_foto(n.h.as_ref().unwrap(), ANA).unwrap());
     }
 
     #[test]

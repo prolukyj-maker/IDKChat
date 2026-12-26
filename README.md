@@ -43,7 +43,8 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 - **Audio y video:** se oyen y se ven aquí. Notas de voz: el micrófono aparece
   cuando no hay nada escrito.
 - **Fotos de perfil:** guardadas en el equipo; se muestran al instante y se
-  consultan de nuevo cada tres días.
+  consultan de nuevo cada tres días. Las de la gente de los grupos se traen por
+  detrás, de a una y con pausa; si una falla, se vuelve a intentar sola.
 - **Buscar:** arriba a la izquierda, en chats, contactos y mensajes; Ctrl+F
   dentro de un chat. Escribe un número con código de país para un chat nuevo.
 - **Stickers:** clic derecho en uno para guardarlo.

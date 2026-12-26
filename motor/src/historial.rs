@@ -965,6 +965,22 @@ impl Historial {
     }
 
     // ── Fotos de perfil ──────────────────────────────────────────────────
+    /// Quiénes escribieron hace poco en un chat, del más reciente al más viejo.
+    pub fn autores(&self, chat: &str) -> Res<Vec<String>> {
+        self.db
+            .prepare_cached("SELECT autor FROM (SELECT autor,hora FROM mensajes WHERE chat=? AND NOT mio AND autor<>'' ORDER BY hora DESC,id DESC LIMIT 200) GROUP BY autor ORDER BY max(hora) DESC,autor")?
+            .query_map([chat], |r| r.get(0))?
+            .collect()
+    }
+    /// Las versiones de antes anotaban «no tiene foto» sin haber dicho qué
+    /// grupo se comparte. Se vuelve a preguntar, una sola vez.
+    pub fn revisa_sin_foto(&self) -> Res<()> {
+        if self.ajuste("fotos_con_grupo")?.is_none() {
+            self.db.execute("DELETE FROM fotos WHERE archivo IS NULL", [])?;
+            self.pon_ajuste("fotos_con_grupo", "1")?;
+        }
+        Ok(())
+    }
     /// Lo último que se supo: (cuándo, archivo). Sin archivo: no tiene foto.
     pub fn foto(&self, jid: &str) -> Res<Option<(i64, Option<PathBuf>)>> {
         self.db.prepare_cached("SELECT hora,archivo FROM fotos WHERE jid=?")?.query_row([jid], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.map(PathBuf::from)))).optional()

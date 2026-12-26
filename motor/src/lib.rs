@@ -9,6 +9,7 @@ mod decodifica;
 pub mod demo;
 pub mod especial;
 mod externo;
+mod fotos;
 pub mod historial;
 pub mod modelo;
 
