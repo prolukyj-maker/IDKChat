@@ -23,6 +23,11 @@ fn persona(i: u32) -> String {
 }
 const GRUPO: &str = "1200000000000001@g.us";
 const PANAS: &str = "1200000000000002@g.us";
+const COMUNIDAD: &str = "1200000000000010@g.us";
+const AVISOS: &str = "1200000000000011@g.us";
+const MASCOTAS: &str = "1200000000000012@g.us";
+const PARQUEO: &str = "1200000000000013@g.us";
+const ADMIN: &str = "573000000900@s.whatsapp.net";
 /// De un grupo donde casi nadie se conoce: nombrada con su `@lid`.
 fn lid(i: u32) -> String {
     format!("4874801308{i:04}@lid")
@@ -54,9 +59,20 @@ impl Demo {
     }
     /// Un archivo que hace FFmpeg; sin él, la demostración sigue sin eso.
     fn hecho(&self, nombre: &str, args: &[&str]) -> Vec<u8> {
+        // En las pruebas, que abren muchas demostraciones, se hace una vez.
+        let guardado = std::env::var_os("IDKCHAT_DEMO_HECHO").map(|d| PathBuf::from(d).join(nombre));
+        if let Some(d) = guardado.as_ref().and_then(|g| std::fs::read(g).ok()) {
+            return d;
+        }
         let r = self.dir.join(nombre);
         let _ = std::process::Command::new("ffmpeg").args(["-v", "quiet", "-nostdin", "-y"]).args(args).arg(&r).status();
-        std::fs::read(r).unwrap_or_default()
+        let d = std::fs::read(&r).unwrap_or_default();
+        if let Some(g) = guardado.filter(|_| !d.is_empty()) {
+            // Entero o nada: otra prueba puede estar leyéndolo.
+            let a_medias = g.with_extension(format!("{:?}", std::thread::current().id()));
+            let _ = std::fs::write(&a_medias, &d).and_then(|_| std::fs::rename(&a_medias, &g));
+        }
+        d
     }
     /// Caras de mentira: un círculo con trama, distinto para cada quien.
     fn cara(i: u32) -> Vec<u8> {
@@ -117,6 +133,7 @@ impl Demo {
         let _ = self.h.pon_sin_leer(GRUPO, 3);
 
         self.panas(ya - 1400 * 30 * 30);
+        self.vecinos(ya - 1400 * 18 * 18);
 
         let m = persona(0);
         let d = ya - 86400;
@@ -185,6 +202,24 @@ impl Demo {
         pon(self, "El pedido es el @48748013080099, ese no es nadie", &[]);
         let id = pon(self, "{} ¿llevas el balón? Pregúntale a {}", &[0, 5]);
         let _ = self.h.reacciona(PANAS, &id, &a, "⚽");
+    }
+
+    /// Una comunidad con sus avisos y dos grupos, y alguien que administra
+    /// uno de ellos y con quien nunca se habló.
+    fn vecinos(&mut self, t: i64) {
+        let _ = self.h.nombra(COMUNIDAD, "Vecinos del 14", Origen::Guardado);
+        let _ = self.h.nombra(AVISOS, "Vecinos del 14", Origen::Guardado);
+        let _ = self.h.nombra(MASCOTAS, "Mascotas del edificio", Origen::Guardado);
+        let _ = self.h.nombra(PARQUEO, "Parqueaderos", Origen::Guardado);
+        let _ = self.h.nombra(ADMIN, "Administración", Origen::Perfil);
+        let de = || COMUNIDAD.to_owned();
+        let _ = self.h.pon_comunidades(&[(COMUNIDAD.into(), Puesto::Padre), (AVISOS.into(), Puesto::Avisos { de: de() }), (MASCOTAS.into(), Puesto::Grupo { de: de() }), (PARQUEO.into(), Puesto::Grupo { de: de() })]);
+        for j in [COMUNIDAD, ADMIN] {
+            let _ = self.h.toca(j, t);
+        }
+        self.texto(AVISOS, Some(ADMIN), t, "Mañana cortan el agua de 8 a. m. a 12 m.");
+        self.texto(MASCOTAS, Some(&persona(11)), t - 5000, "¿Alguien vio a un gato gris con collar?");
+        self.texto(PARQUEO, Some(&persona(18)), t - 90000, "El del Renault dejó las luces prendidas");
     }
 
     /// Un chat con uno de cada mensaje raro.

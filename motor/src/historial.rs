@@ -15,6 +15,8 @@ pub type Res<T> = rusqlite::Result<T>;
 /// Señales de `marcas`.
 pub const NO_LEIDO: &str = "no_leido";
 pub const FUERA: &str = "fuera";
+/// Aquí hubo mensajes: se queda en la lista aunque se vacíe.
+const HUBO: &str = "hubo";
 const SOLO_MENCIONES: &str = "solo_menciones";
 const SIN_AVISOS: &str = "sin_avisos";
 
@@ -65,8 +67,14 @@ CREATE TRIGGER IF NOT EXISTS anotados_muda AFTER UPDATE OF chat ON mensajes BEGI
 CREATE TABLE IF NOT EXISTS programados(
   n INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, texto TEXT NOT NULL, menciones TEXT NOT NULL,
   cita TEXT, hora INTEGER NOT NULL, tarde INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS comunidades(chat TEXT PRIMARY KEY, padre TEXT NOT NULL, que TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL) WITHOUT ROWID;
 ";
+
+/// El grupo de avisos se llama igual que su comunidad: así se distinguen.
+fn avisos_de(comunidad: &str) -> String {
+    format!("Avisos de {comunidad}")
+}
 
 /// Con las dos señales (al unir dos chats), gana la que menos calla.
 fn interes_de(menciones: bool, nada: bool) -> Interes {
@@ -297,6 +305,11 @@ impl Historial {
             > 0)
     }
     pub fn nombre(&self, jid: &str) -> Res<String> {
+        if jid.ends_with("@g.us")
+            && let Some(c) = self.comunidad(jid)?.filter(|c| c.avisos && !c.nombre.is_empty())
+        {
+            return Ok(avisos_de(&c.nombre));
+        }
         match self.nombre_conocido(jid)? {
             Some(n) => Ok(n),
             None => Ok(nombre_de_jid(&self.canonico(jid)?)),
@@ -473,11 +486,14 @@ impl Historial {
             .query_map(params![chat, hasta], |r| r.get::<_, String>(0).map(PathBuf::from))?
             .collect::<Res<_>>()?;
         self.db.execute("DELETE FROM reacciones WHERE chat=?1 AND id IN (SELECT id FROM mensajes WHERE chat=?1 AND hora<=?2)", params![chat, hasta])?;
-        self.db.execute("DELETE FROM mensajes WHERE chat=? AND hora<=?", params![chat, hasta])?;
+        let habia = self.db.execute("DELETE FROM mensajes WHERE chat=? AND hora<=?", params![chat, hasta])? > 0;
         self.olvida()?;
         let queda: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM mensajes WHERE chat=?)", [chat], |r| r.get(0))?;
         if !queda {
             self.pon_sin_leer(chat, 0)?;
+            if habia || eliminar {
+                self.pon_marca(chat, HUBO, !eliminar)?;
+            }
             if eliminar {
                 // Sin hora no sale en la lista; vuelve si llega algo nuevo.
                 self.db.execute("UPDATE chats SET hora=0,fijado=0,archivado=0 WHERE jid=?", [chat])?;
@@ -852,23 +868,64 @@ impl Historial {
     }
     /// Quita los temporales vencidos: (chat, id, archivo).
     pub fn vencidos(&self, ahora: i64) -> Res<Vec<(String, String, Option<String>)>> {
-        let v: Vec<_> = self.db.prepare_cached("DELETE FROM mensajes WHERE caduca>0 AND caduca<=? RETURNING chat,id,archivo")?.query_map([ahora], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Res<_>>()?;
+        let v: Vec<(String, String, Option<String>)> = self.db.prepare_cached("DELETE FROM mensajes WHERE caduca>0 AND caduca<=? RETURNING chat,id,archivo")?.query_map([ahora], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Res<_>>()?;
         if !v.is_empty() {
             self.olvida()?;
+            let chats: std::collections::BTreeSet<&str> = v.iter().map(|x| x.0.as_str()).collect();
+            for c in chats {
+                self.pon_marca(c, HUBO, true)?;
+            }
         }
         Ok(v)
     }
 
+    // ── Comunidades ──────────────────────────────────────────────────────
+    /// Todas de una vez: lo que ya no esté aquí dejó de ser de una comunidad.
+    /// Devuelve si algo cambió.
+    pub fn pon_comunidades(&self, v: &[(String, Puesto)]) -> Res<bool> {
+        let mut nuevas: Vec<(String, String, String)> = v
+            .iter()
+            .map(|(chat, l)| match l {
+                Puesto::Padre => (chat.clone(), String::new(), "padre".into()),
+                Puesto::Avisos { de } => (chat.clone(), de.clone(), "avisos".into()),
+                Puesto::Grupo { de } => (chat.clone(), de.clone(), "grupo".into()),
+            })
+            .collect();
+        nuevas.sort();
+        nuevas.dedup_by(|a, b| a.0 == b.0);
+        let habia: Vec<(String, String, String)> = self.db.prepare_cached("SELECT chat,padre,que FROM comunidades ORDER BY chat")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Res<_>>()?;
+        if habia == nuevas {
+            return Ok(false);
+        }
+        let t = self.db.unchecked_transaction()?;
+        t.execute("DELETE FROM comunidades", [])?;
+        for (chat, padre, que) in &nuevas {
+            t.execute("INSERT INTO comunidades VALUES(?,?,?)", [chat, padre, que])?;
+        }
+        t.commit().map(|_| true)
+    }
+    pub fn comunidad(&self, chat: &str) -> Res<Option<Comunidad>> {
+        self.db
+            .prepare_cached("SELECT k.padre,coalesce(n.nombre,''),k.que='avisos' FROM comunidades k LEFT JOIN nombres n ON n.jid=k.padre WHERE k.chat=? AND k.padre<>''")?
+            .query_row([chat], |r| Ok(Comunidad { jid: r.get(0)?, nombre: r.get(1)?, avisos: r.get(2)? }))
+            .optional()
+    }
+
     // ── Chats ────────────────────────────────────────────────────────────
+    /// Los que van en la lista. WhatsApp manda también «conversaciones» de
+    /// gente a la que solo se conoce por un grupo, sin un solo mensaje: esas
+    /// no son chats. Tampoco lo es una comunidad, sino sus grupos.
     pub fn chats(&self) -> Res<Vec<Chat>> {
         let mut q = self.db.prepare_cached(
             "SELECT c.jid,c.hora,c.sin_leer,c.fijado,c.silenciado=1 OR c.silenciado>unixepoch(),c.archivado,n.nombre,m.texto,m.tipo,m.mio,m.entrega,m.autor,
                EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='no_leido'), EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='fuera'), m.id,
                EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='solo_menciones'), EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='sin_avisos'),
-               (SELECT substr(que,7) FROM marcas WHERE chat=c.jid AND que>='fondo:' AND que<'fondo;' LIMIT 1)
-             FROM chats c LEFT JOIN nombres n ON n.jid=c.jid
+               (SELECT substr(que,7) FROM marcas WHERE chat=c.jid AND que>='fondo:' AND que<'fondo;' LIMIT 1),k.padre,p.nombre,k.que='avisos'
+             FROM chats c LEFT JOIN nombres n ON n.jid=c.jid LEFT JOIN comunidades k ON k.chat=c.jid LEFT JOIN nombres p ON p.jid=k.padre
              LEFT JOIN mensajes m ON m.chat=c.jid AND m.id=(SELECT id FROM mensajes WHERE chat=c.jid ORDER BY hora DESC,id DESC LIMIT 1)
-             WHERE c.hora>0 ORDER BY c.fijado DESC,c.hora DESC,c.jid",
+             WHERE c.hora>0 AND (m.id IS NOT NULL OR (c.jid LIKE '%@g.us' AND ifnull(k.que,'')<>'padre') OR c.fijado OR c.sin_leer>0
+               OR EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que IN ('no_leido','hubo')))
+             ORDER BY c.fijado DESC,c.hora DESC,c.jid",
         )?;
         let filas: Vec<(Chat, Option<String>, Option<String>)> = q
             .query_map([], |r| {
@@ -895,6 +952,11 @@ impl Historial {
                         fuera: r.get(13)?,
                         interes: interes_de(r.get(15)?, r.get(16)?),
                         fondo: r.get(17)?,
+                        comunidad: r
+                            .get::<_, Option<String>>(18)?
+                            .filter(|p| !p.is_empty())
+                            .map(|jid| Ok::<_, rusqlite::Error>(Comunidad { jid, nombre: r.get::<_, Option<String>>(19)?.unwrap_or_default(), avisos: r.get(20)? }))
+                            .transpose()?,
                         resumen,
                         de: String::new(),
                         nombra: vec![],
@@ -910,6 +972,9 @@ impl Historial {
         filas
             .into_iter()
             .map(|(mut c, autor, id)| {
+                if let Some(k) = c.comunidad.as_ref().filter(|k| k.avisos && !k.nombre.is_empty()) {
+                    c.nombre = avisos_de(&k.nombre);
+                }
                 if c.nombre.is_empty() {
                     c.nombre = self.nombre(&c.jid)?;
                 }
@@ -1391,6 +1456,58 @@ mod pruebas {
         assert!(h.chats().unwrap().is_empty());
         h.guarda(&msj(ANA, "d", 40, "volví")).unwrap();
         assert_eq!(h.chats().unwrap().len(), 1);
+    }
+    #[test]
+    fn quien_nunca_escribio_no_es_un_chat() {
+        let h = Historial::en_memoria().unwrap();
+        let ver = |h: &Historial| h.chats().unwrap().into_iter().map(|c| c.jid).collect::<Vec<_>>();
+        const G: &str = "120363000000000001@g.us";
+        // Como llegan al vincular: con hora, y sin ningún mensaje.
+        h.toca(ANA, 50).unwrap();
+        h.toca(G, 40).unwrap();
+        assert_eq!(ver(&h), [G], "un grupo callado sí es un chat");
+        // Señalarlo o fijarlo es querer verlo.
+        h.marca(ANA, Marca::Fijado, true).unwrap();
+        assert_eq!(ver(&h).len(), 2);
+        h.marca(ANA, Marca::Fijado, false).unwrap();
+        h.pon_marca(ANA, NO_LEIDO, true).unwrap();
+        assert_eq!(ver(&h).len(), 2);
+        h.pon_sin_leer(ANA, 0).unwrap();
+        assert_eq!(ver(&h), [G]);
+        // Vaciar uno donde no había nada no lo trae.
+        h.aplica(ANA, &Cambio::Vaciar { hasta: 60 }).unwrap();
+        assert_eq!(ver(&h), [G]);
+        // Con un mensaje aparece, y se queda aunque ese mensaje caduque.
+        let mut m = msj(ANA, "a", 70, "hola");
+        m.contenido.expira = 10;
+        h.guarda(&m).unwrap();
+        assert_eq!(ver(&h), [ANA, G]);
+        assert_eq!(h.vencidos(100).unwrap().len(), 1);
+        assert_eq!(ver(&h), [ANA, G]);
+        h.aplica(ANA, &Cambio::Eliminar { hasta: 100 }).unwrap();
+        h.toca(ANA, 110).unwrap();
+        assert_eq!(ver(&h), [G], "eliminado no vuelve porque WhatsApp lo mencione");
+    }
+    #[test]
+    fn las_comunidades_ordenan_sus_grupos() {
+        let h = Historial::en_memoria().unwrap();
+        let g = |i: u32| format!("12036300000000000{i}@g.us");
+        for i in 0..4 {
+            h.toca(&g(i), 10 + i64::from(i)).unwrap();
+        }
+        h.nombra(&g(0), "El barrio", Origen::Guardado).unwrap();
+        h.nombra(&g(1), "El barrio", Origen::Guardado).unwrap();
+        h.nombra(&g(2), "Mascotas", Origen::Guardado).unwrap();
+        let v = [(g(0), Puesto::Padre), (g(1), Puesto::Avisos { de: g(0) }), (g(2), Puesto::Grupo { de: g(0) })];
+        assert!(h.pon_comunidades(&v).unwrap() && !h.pon_comunidades(&v).unwrap());
+        let c = h.chats().unwrap();
+        assert_eq!(c.iter().map(|c| c.nombre.as_str()).collect::<Vec<_>>(), ["Grupo", "Mascotas", "Avisos de El barrio"], "la comunidad misma no es un chat");
+        assert_eq!(c[1].comunidad, Some(Comunidad { jid: g(0), nombre: "El barrio".into(), avisos: false }));
+        assert!(c[0].comunidad.is_none() && c[2].comunidad.as_ref().unwrap().avisos);
+        assert_eq!(h.nombre(&g(1)).unwrap(), "Avisos de El barrio");
+        // Dejó de ser de la comunidad.
+        assert!(h.pon_comunidades(&v[..2]).unwrap());
+        assert!(h.chats().unwrap()[1].comunidad.is_none());
     }
     #[test]
     fn destacar_y_transcribir() {

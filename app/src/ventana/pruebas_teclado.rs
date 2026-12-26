@@ -536,6 +536,27 @@ fn administrar_un_grupo_con_el_teclado() {
     assert!(v.iter().any(|e| e.titulo.starts_with("Eliminar")) && !v.iter().any(|e| e.titulo.starts_with("Salir")));
 }
 
+#[test]
+fn los_grupos_van_por_comunidad() {
+    let mut h = abre([1080.0, 720.0], Modo::Papel);
+    // Quien administra un grupo y nunca ha escrito no es un chat.
+    assert!(!h.state().chats.iter().any(|c| c.nombre == "Administración" || c.nombre == "Vecinos del 14"));
+    tecla(&mut h, CTRL, Key::Num3);
+    let v = h.state();
+    let ver = v.visibles();
+    let nombres: Vec<&str> = ver.iter().map(|i| v.chats[*i].nombre.as_str()).collect();
+    assert_eq!(nombres, ["Proyecto final 🎬", "Los Panas", "Avisos de Vecinos del 14", "Mascotas del edificio", "Parqueaderos"]);
+    assert_eq!(v.titulos(&ver), [(2, "Vecinos del 14".to_owned())]);
+    // Con las flechas se recorren en ese orden.
+    t(&mut h, Key::Home);
+    t(&mut h, Key::End);
+    captura(&mut h, "grupos-papel");
+    t(&mut h, Key::ArrowUp);
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "se abre", |v| v.charla.jid == "1200000000000012@g.us" && !v.charla.filas.is_empty());
+    captura(&mut h, "comunidad-papel");
+}
+
 const RAROS: &str = "573000000008@s.whatsapp.net";
 
 fn extra(v: &Ventana, f: impl Fn(&Extra) -> bool) -> Option<&Mensaje> {

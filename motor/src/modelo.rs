@@ -241,6 +241,25 @@ pub struct Chat {
     pub interes: Interes,
     /// Su propio fondo, como lo escribió la ventana: aquí no se interpreta.
     pub fondo: Option<String>,
+    pub comunidad: Option<Comunidad>,
+}
+
+/// La comunidad a la que pertenece un grupo.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Comunidad {
+    pub jid: String,
+    pub nombre: String,
+    /// Este es su grupo de avisos.
+    pub avisos: bool,
+}
+
+/// Qué es un grupo dentro de su comunidad.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Puesto {
+    /// La comunidad misma: no es un chat.
+    Padre,
+    Avisos { de: String },
+    Grupo { de: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]

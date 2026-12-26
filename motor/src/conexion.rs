@@ -52,7 +52,8 @@ enum Interno {
     Editado { chat: String, id: String, texto: String, menciones: Vec<String> },
     /// Lo que la librería sabía de unas identidades: (lid, teléfono).
     Parejas { pares: Vec<(String, String)>, chats: Vec<String> },
-    Asuntos(Vec<(String, String)>),
+    /// Mis grupos: (JID, nombre, su lugar en una comunidad).
+    Asuntos(Vec<(String, Option<String>, Option<Puesto>)>),
     Aviso(String),
     ReaccionFallida { chat: String, id: String },
     /// WhatsApp aceptó mi voto.
@@ -2030,7 +2031,7 @@ impl Nucleo {
         tokio::spawn(async move {
             match cli.groups().list_participating().await {
                 Ok(v) => {
-                    let v = v.into_iter().filter_map(|g| Some((g.id.to_non_ad_string(), g.subject?))).collect();
+                    let v = v.into_iter().map(|g| (g.id.to_non_ad_string(), g.subject, puesto(&g.hierarchy))).collect();
                     let _ = itx.send(Interno::Asuntos(v));
                 }
                 Err(e) => log::warn!("lista de grupos: {e}"),
@@ -2383,9 +2384,14 @@ impl Nucleo {
             }
             Interno::Asuntos(v) => {
                 let Some(h) = &self.h else { return Ok(()) };
-                for (j, n) in v {
-                    self.chats_sucios |= h.nombra(&j, &n, Origen::Guardado)?;
+                let mut lugares = vec![];
+                for (j, n, l) in v {
+                    if let Some(n) = n {
+                        self.chats_sucios |= h.nombra(&j, &n, Origen::Guardado)?;
+                    }
+                    lugares.extend(l.map(|l| (j, l)));
                 }
+                self.chats_sucios |= h.pon_comunidades(&lugares)?;
             }
             Interno::Cambiado { chat, cambio } => {
                 self.aplica(chat, cambio)?;
@@ -2449,6 +2455,16 @@ impl Nucleo {
             self.tx.manda(Evento::Sincronizando((p < 100).then_some(p)));
         }
         Ok(())
+    }
+}
+
+fn puesto(h: &whatsapp_rust::GroupHierarchy) -> Option<Puesto> {
+    use whatsapp_rust::{GroupHierarchy as H, SubgroupKind};
+    match h {
+        H::Community => Some(Puesto::Padre),
+        H::Subgroup { parent, kind: SubgroupKind::Announcement } => Some(Puesto::Avisos { de: parent.to_non_ad_string() }),
+        H::Subgroup { parent, .. } => Some(Puesto::Grupo { de: parent.to_non_ad_string() }),
+        _ => None,
     }
 }
 

@@ -929,19 +929,43 @@ impl Ventana {
         let mut area = egui::ScrollArea::vertical().auto_shrink(false);
         let desplazada = egui::Id::unique("desplazamiento de la lista");
         let alto = ui.available_height();
+        // En los grupos, cada comunidad lleva encima su nombre: (antes de cuál,
+        // cómo se llama).
+        let titulos = if filtro == Filtro::Grupos { self.titulos(&ver) } else { vec![] };
+        const TITULO: f32 = 38.0;
+        let paso = self.aj.aspecto.alto_chat();
+        let arriba = |i: usize| i as f32 * paso + titulos.partition_point(|t| t.0 <= i) as f32 * TITULO;
         if std::mem::take(&mut self.lista_mira)
             && let Some(i) = self.chat_elegido.as_ref().and_then(|j| ver.iter().position(|i| self.chats[*i].jid == *j))
         {
-            let y = i as f32 * self.aj.aspecto.alto_chat();
-            area = area.vertical_scroll_offset(a_la_vista(ui.data(|d| d.get_temp(desplazada)).unwrap_or(0.0), alto, y, y + self.aj.aspecto.alto_chat()));
+            let y = arriba(i);
+            // Con el primero de una comunidad se ve también cómo se llama.
+            let desde = if titulos.iter().any(|t| t.0 == i) { y - TITULO } else { y };
+            area = area.vertical_scroll_offset(a_la_vista(ui.data(|d| d.get_temp(desplazada)).unwrap_or(0.0), alto, desde, y + paso));
         }
-        let s = area.show_rows(ui, self.aj.aspecto.alto_chat(), ver.len(), |ui, rango| {
-            for i in rango {
-                let c = self.chats[ver[i]].clone();
-                let marcado = self.zona == Zona::Lista && self.chat_elegido.as_ref() == Some(&c.jid);
-                if self.un_chat(ui, &c, "", marcado) {
-                    abre = Some(c.jid);
+        let s = area.show_viewport(ui, |ui, vista| {
+            let origen = ui.max_rect().min;
+            let ancho = ui.available_width();
+            ui.set_height(ver.len() as f32 * paso + titulos.len() as f32 * TITULO);
+            let mut i = ((vista.min.y - titulos.len() as f32 * TITULO) / paso).max(0.0) as usize;
+            while i < ver.len() && arriba(i) - TITULO < vista.max.y {
+                let y = arriba(i);
+                if let Ok(k) = titulos.binary_search_by_key(&i, |t| t.0) {
+                    let r = Rect::from_min_size(origen + vec2(0.0, y - TITULO), vec2(ancho, TITULO));
+                    let mut j = egui::text::LayoutJob::simple_singleline(titulos[k].1.clone(), tema::fuerte(12.5), pal.tenue);
+                    j.wrap = egui::text::TextWrapping::truncate_at_width(ancho - 8.0);
+                    let g = ui.fonts_mut(|f| f.layout_job(j));
+                    ui.painter().galley(r.left_bottom() + vec2(2.0, -7.0 - g.size().y), g, pal.tenue);
                 }
+                if y + paso >= vista.min.y {
+                    let c = self.chats[ver[i]].clone();
+                    let marcado = self.zona == Zona::Lista && self.chat_elegido.as_ref() == Some(&c.jid);
+                    let r = Rect::from_min_size(origen + vec2(0.0, y), vec2(ancho, paso));
+                    if ui.scope_builder(UiBuilder::new().max_rect(r), |ui| self.un_chat(ui, &c, "", marcado)).inner {
+                        abre = Some(c.jid);
+                    }
+                }
+                i += 1;
             }
         });
         ui.data_mut(|d| d.insert_temp(desplazada, s.state.clamped_offset().y));
@@ -950,9 +974,20 @@ impl Ventana {
         }
     }
 
+    /// Dónde empieza cada comunidad entre los grupos a la vista.
+    fn titulos(&self, ver: &[usize]) -> Vec<(usize, String)> {
+        let de = |i: usize| self.chats[ver[i]].comunidad.as_ref();
+        (0..ver.len())
+            .filter_map(|i| {
+                let c = de(i)?;
+                (i == 0 || de(i - 1).is_none_or(|a| a.jid != c.jid)).then(|| (i, if c.nombre.is_empty() { "Comunidad".into() } else { c.nombre.clone() }))
+            })
+            .collect()
+    }
+
     /// Los chats de la lista con el filtro puesto, por su posición.
     fn visibles(&self) -> Vec<usize> {
-        (0..self.chats.len())
+        let mut v: Vec<usize> = (0..self.chats.len())
             .filter(|i| {
                 let c = &self.chats[*i];
                 match self.filtro {
@@ -962,7 +997,19 @@ impl Ventana {
                     Filtro::Archivados => c.archivado,
                 }
             })
-            .collect()
+            .collect();
+        if self.filtro == Filtro::Grupos {
+            // Primero los sueltos; luego cada comunidad, la más activa antes y
+            // con sus avisos a la cabeza. Dentro, el orden de siempre.
+            let mut orden: Vec<&str> = vec![];
+            for c in v.iter().filter_map(|i| self.chats[*i].comunidad.as_ref()) {
+                if !orden.contains(&c.jid.as_str()) {
+                    orden.push(&c.jid);
+                }
+            }
+            v.sort_by_key(|i| self.chats[*i].comunidad.as_ref().map(|c| (orden.iter().position(|j| *j == c.jid), !c.avisos)));
+        }
+        v
     }
 
     fn un_chat(&mut self, ui: &mut Ui, c: &Chat, sal: &str, marcado: bool) -> bool {
