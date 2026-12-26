@@ -66,6 +66,8 @@ jobs:
       - name: Pruebas
         run: cargo test --locked --workspace --profile entrega
       - name: Avisos de verdad
+        # Aunque falle una prueba: así se sabe todo lo que falla de una vez.
+        if: ${{ !cancelled() }}
         # Wine no los tiene: solo se pueden probar en un Windows.
         run: cargo test --locked --profile entrega -p idkchat un_aviso_se_pone -- --ignored
       - name: Compilar
