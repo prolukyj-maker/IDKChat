@@ -404,6 +404,23 @@ fn aligera(datos: Vec<u8>) -> (Vec<u8>, bool) {
     }
 }
 
+/// Un archivo de paso: se borra solo, también si el envío falla o se corta.
+struct DePaso(PathBuf);
+
+impl DePaso {
+    fn mp4() -> Self {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(std::env::temp_dir().join(format!("idkchat-video-{}-{n}.mp4", std::process::id())))
+    }
+}
+
+impl Drop for DePaso {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 async fn sube(cli: &Arc<Client>, ruta: &Path, texto: &str, como: Como) -> Result<wa::Message, String> {
     let leer = |e: std::io::Error| format!("No se pudo leer el archivo: {e}");
     let mut tipo = match como {
@@ -414,13 +431,17 @@ async fn sube(cli: &Arc<Client>, ruta: &Path, texto: &str, como: Como) -> Result
     let mut mime = mime_de(ruta).to_owned();
     let nombre = ruta.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut ruta = ruta.to_owned();
+    let paso = DePaso::mp4();
     if tipo == Tipo::Gif {
-        let d = std::env::temp_dir().join(format!("idkchat-gif-{}-{}.mp4", std::process::id(), huella(&nombre)));
-        if externo::gif_a_video(&ruta, &d).await {
-            (ruta, mime) = (d, "video/mp4".into());
+        if externo::gif_a_video(&ruta, &paso.0).await {
+            (ruta, mime) = (paso.0.clone(), "video/mp4".into());
         } else {
             tipo = Tipo::Documento;
         }
+    }
+    // Si no se puede convertir, va como está: en algunos equipos sí se verá.
+    if tipo == Tipo::Video && externo::video_dudoso(&ruta).await && externo::video_compatible(&ruta, &paso.0).await {
+        ruta = paso.0.clone();
     }
     if tokio::fs::metadata(&ruta).await.map_err(leer)?.len() > TOPE_ARCHIVO {
         return Err("El archivo pasa de 64 MB".into());
@@ -431,9 +452,7 @@ async fn sube(cli: &Arc<Client>, ruta: &Path, texto: &str, como: Como) -> Result
     };
     let mini_video = if matches!(tipo, Tipo::Video | Tipo::Gif) { externo::miniatura_de_video(&ruta).await } else { None };
     let mut datos = tokio::fs::read(&ruta).await.map_err(leer)?;
-    if tipo == Tipo::Gif {
-        let _ = tokio::fs::remove_file(&ruta).await;
-    }
+    drop(paso);
     let mut mini = None;
     if tipo == Tipo::Imagen {
         let ligera;

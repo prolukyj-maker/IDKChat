@@ -77,6 +77,8 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 
 - **Adjuntar:** arrastra archivos o capturas a la ventana, pégalos con Ctrl+V
   o usa el `+`. Varios a la vez, hasta 64 MB cada uno.
+  Si un video no lo abriría un teléfono (pasa con grabaciones de pantalla), se
+  convierte solo al enviarlo; los normales van tal cual. Necesita FFmpeg.
 - **Audio y video:** se oyen y se ven aquí. Notas de voz: el micrófono aparece
   cuando no hay nada escrito.
 - **Fotos de perfil:** guardadas en el equipo; se muestran al instante y se
