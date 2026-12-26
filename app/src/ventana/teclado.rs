@@ -33,6 +33,13 @@ pub(super) enum Pagina {
     Avisos,
     Pausa,
     Horario,
+    Respuestas,
+    Destacados,
+    Programados,
+    Programado(i64),
+    /// Elegir la hora de lo escrito o, con número, cambiársela a uno.
+    Programar(Option<i64>),
+    Dictado,
     /// Los renglones de una lista de ese mensaje.
     Lista { id: String, hoja: usize, boton: usize },
 }
@@ -55,6 +62,17 @@ pub(super) enum Haz {
     Pausa(u32),
     Horario(Option<(u16, u16)>),
     Orden(Orden),
+    /// Escribir una respuesta rápida nueva o corregir esa.
+    Respuesta(Option<String>),
+    /// Ir a ese mensaje: (chat, identificador).
+    IrA(String, String),
+    Programar(Option<i64>, i64),
+    Programado(i64, idkchat_motor::ConProgramado),
+    /// Quitarlo de la lista y volver a escribirlo.
+    Retoma(i64),
+    /// Elegir el modelo, o si no el programa.
+    Dictado(bool),
+    SinDictado,
     Nada,
     /// Sobre el mensaje con ese identificador.
     Mensaje(String, Accion),
@@ -156,7 +174,7 @@ impl Comandos {
 impl Ventana {
     /// Hay algo encima que se queda con las teclas.
     pub(super) fn tapado(&self) -> bool {
-        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.llave.formulario.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.panel.is_some() || self.grabacion.is_some()
+        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.llave.formulario.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.panel.is_some() || self.grabacion.is_some() || self.comodo.respuesta.is_some() || self.atrasado().is_some()
     }
 
     pub(super) fn a_zona(&mut self, ctx: &egui::Context, z: Zona) {
@@ -209,7 +227,7 @@ impl Ventana {
         }
         // Con una ventanita encima, los atajos de siempre esperan. La paleta y
         // la ayuda sí se cierran con la misma tecla que las abre.
-        if self.pregunta.is_some() || self.llave.formulario.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.grabacion.is_some() || self.habia_menu {
+        if self.pregunta.is_some() || self.llave.formulario.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.grabacion.is_some() || self.habia_menu || self.comodo.respuesta.is_some() || self.atrasado().is_some() {
             return;
         }
         if let Some(c) = self.aj.atajos.pulsado(ctx, &Grupo::SIEMPRE) {
@@ -285,6 +303,8 @@ impl Ventana {
             Cosa::Responder => si(Accion::Responder),
             Cosa::Reaccionar => (m.tipo != Tipo::Eliminado).then_some(Accion::MasReacciones),
             Cosa::Editar => si(Accion::Editar),
+            Cosa::Destacar => si(Accion::Destacar(!m.destacado)),
+            Cosa::Transcribir => si(Accion::Transcribir),
             Cosa::Reenviar => si(Accion::Reenviar),
             Cosa::Copiar => hay.iter().find(|a| matches!(a, Accion::Copiar(_))).cloned().or_else(|| si(Accion::CopiarImagen)),
             Cosa::Guardar => si(Accion::GuardarComo),
@@ -441,6 +461,10 @@ impl Ventana {
             Cosa::Bloquear => self.bloquea(),
             Cosa::Clave => self.llave.formulario = Some(crate::puerta::Formulario::nuevo(&self.cerrojo)),
             Cosa::Avisos => self.abre_pagina(Pagina::Avisos),
+            Cosa::Respuestas => self.abre_pagina(Pagina::Respuestas),
+            Cosa::Destacados => self.abre_pagina(Pagina::Destacados),
+            Cosa::Programados => self.abre_pagina(Pagina::Programados),
+            Cosa::Dictado => self.abre_pagina(Pagina::Dictado),
             Cosa::Callar => {
                 if !self.aj.avisar {
                     return self.avisa("Las notificaciones ya están apagadas");
@@ -489,6 +513,7 @@ impl Ventana {
                     self.panel = Some(Panel::escribir());
                 }
             }
+            Cosa::Programar => self.pide_programar(),
             Cosa::Grabar => self.graba(ctx),
             _ => {}
         }
@@ -573,7 +598,7 @@ impl Ventana {
     pub(super) fn entradas(&self, p: &Comandos) -> Vec<Entrada> {
         let q = sin_tildes(p.buscar.trim());
         if let Some(mut v) = self.entradas_pagina(p) {
-            if !matches!(p.pagina, Pagina::Renombrar(_) | Pagina::Horario) {
+            if !matches!(p.pagina, Pagina::Renombrar(_) | Pagina::Horario | Pagina::Programar(_)) {
                 v.retain(|e| coincide(&e.titulo, &q));
             }
             return v;
@@ -652,7 +677,8 @@ impl Ventana {
             ui.spacing_mut().item_spacing.y = 0.0;
             if v.is_empty() {
                 ui.add_space(20.0);
-                let t = match p.pagina {
+                let t = match &p.pagina {
+                    q if Self::vacia_comoda(q, !p.buscar.trim().is_empty()).is_some() => Self::vacia_comoda(q, !p.buscar.trim().is_empty()).unwrap_or_default(),
                     Pagina::Renombrar(_) => "Escribe el nombre nuevo",
                     Pagina::Horario => "No se entiende. Prueba con «22:30 a 7»",
                     _ => "Nada con ese nombre",
@@ -750,6 +776,7 @@ impl Ventana {
                 self.motor.manda(o);
             }
             Haz::Nada => {}
+            h => self.haz_comodo(ctx, h),
         }
     }
 

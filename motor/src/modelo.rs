@@ -192,6 +192,30 @@ pub struct Mensaje {
     pub nombra: Vec<Nombrado>,
     /// Nombra a todo el grupo.
     pub a_todos: bool,
+    pub destacado: bool,
+    /// Lo que dice una nota de voz, si se transcribió.
+    pub transcrito: String,
+}
+
+/// Un mensaje que saldrá más tarde.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Programado {
+    pub n: i64,
+    pub chat: String,
+    pub texto: String,
+    pub menciones: Vec<String>,
+    pub cita: Option<String>,
+    /// Segundos Unix.
+    pub hora: i64,
+    /// Se le pasó la hora: ya no sale sin preguntar.
+    pub tarde: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ConProgramado {
+    EnviaYa,
+    Mueve(i64),
+    Cancela,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -377,6 +401,16 @@ pub enum Orden {
     Chat { chat: String, cambio: Cambio },
     /// De qué avisa ese chat en este equipo.
     Interes { chat: String, interes: Interes },
+    /// Destacar es de este equipo: WhatsApp no se entera.
+    Destacar { chat: String, id: String, si: bool },
+    /// Responde `Evento::Destacados`.
+    Destacados,
+    /// Guarda lo que dice una nota de voz.
+    Transcrito { chat: String, id: String, texto: String },
+    Programar { chat: String, texto: String, cita: Option<String>, menciones: Vec<String>, hora: i64 },
+    Programado { n: i64, que: ConProgramado },
+    /// Responde `Evento::Programados`.
+    Programados,
     /// El fondo de un solo chat; sin nada, el de todos.
     Fondo { chat: String, fondo: Option<String> },
     /// Pide lo que se sabe de un grupo; responde `Evento::Grupo`.
@@ -419,6 +453,12 @@ pub enum Evento {
     PaginaEn { chat: String, id: String, mensajes: Vec<Mensaje>, hay_antes: bool, hay_despues: bool },
     /// Respuesta a `Buscar`, del más nuevo al más viejo.
     Resultados { texto: String, chat: Option<String>, mensajes: Vec<Mensaje> },
+    /// Del más nuevo al más viejo.
+    Destacados(Vec<Mensaje>),
+    /// Todos los que faltan por salir, por orden de hora.
+    Programados(Vec<Programado>),
+    /// A ese se le acaba de pasar la hora.
+    Atrasado(Programado),
     Miembros { chat: String, quienes: Vec<(String, String)> },
     /// Personas guardadas en el teléfono: (JID, nombre).
     Contactos(Vec<(String, String)>),

@@ -46,6 +46,7 @@ impl Ventana {
         self.avisos.clear();
         self.abrir_luego.clear();
         self.cierra_gusto(ctx);
+        self.cierra_comodo();
         (self.foto_grande, self.comandos, self.teclado, self.pregunta, self.reenvio, self.panel, self.quien) = Default::default();
         self.confirma_desvincular = false;
         self.llave = Llave { puerta: Puerta::nueva(), ..Default::default() };
@@ -155,6 +156,7 @@ impl Ventana {
         self.miembros.clear();
         self.grupos.clear();
         self.hallados.clear();
+        self.comodo.programados.clear();
         self.buscar.clear();
         self.buscado = Default::default();
         self.texto.clear();

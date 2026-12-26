@@ -936,3 +936,221 @@ fn personalizar_en_ventana_angosta() {
     t(&mut h, Key::Escape);
     captura(&mut h, "angosta-grande");
 }
+
+#[test]
+fn respuestas_rapidas_se_ven_antes_de_enviar() {
+    let d = tempfile::tempdir().unwrap();
+    let mut h = personaliza(d.path(), Modo::Tinta);
+    t(&mut h, Key::Escape);
+    con_chat(&mut h, MORA);
+    // Sin ninguna guardada, la barra es una barra.
+    let ctx = h.ctx.clone();
+    h.state_mut().pide(&ctx, Cosa::Respuestas);
+    h.run_steps(3);
+    t(&mut h, Key::Enter);
+    captura(&mut h, "rapida-nueva");
+    tecla(&mut h, CTRL, Key::Enter);
+    assert!(h.state().comodo.respuesta.is_some(), "vacía no se guarda");
+    for (k, x) in [("/Gracias", "¡Mil gracias! 🙌\nQuedo atento."), ("grupo", "Nos vemos en el grupo")] {
+        if h.state().comodo.respuesta.is_none() {
+            h.state_mut().haz_comodo(&ctx, super::teclado::Haz::Respuesta(None));
+            h.run_steps(3);
+        }
+        escribe(&mut h, k);
+        t(&mut h, Key::Enter);
+        escribe(&mut h, x);
+        tecla(&mut h, CTRL, Key::Enter);
+        assert!(h.state().comodo.respuesta.is_none());
+    }
+    assert_eq!(guardado(d.path()).respuestas, h.state().aj.respuestas);
+    assert_eq!(h.state().aj.respuestas.len(), 2);
+    let n = h.state().charla.filas.len();
+    h.state_mut().enfocar = true;
+    h.run_steps(3);
+    escribe(&mut h, "Hola. /g");
+    captura(&mut h, "rapida-lista");
+    escribe(&mut h, "ra");
+    t(&mut h, Key::Enter);
+    assert_eq!(h.state().texto, "Hola. ¡Mil gracias! 🙌\nQuedo atento.", "se cambia y se ve");
+    assert_eq!(h.state().charla.filas.len(), n, "todavía no se envía");
+    captura(&mut h, "rapida-puesta");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "el segundo Enter la envía", |v| v.texto.is_empty() && v.charla.filas.iter().any(|f| f.m.texto.starts_with("Hola. ¡Mil")));
+    // Una que no existe se envía tal cual.
+    escribe(&mut h, "/nada");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "sale tal cual", |v| v.charla.filas.iter().any(|f| f.m.texto == "/nada"));
+    // Corregirla y borrarla.
+    h.state_mut().haz_comodo(&ctx, super::teclado::Haz::Respuesta(Some("grupo".into())));
+    h.run_steps(3);
+    toca(&mut h, "Borrar");
+    assert_eq!(guardado(d.path()).respuestas.len(), 1);
+}
+
+#[test]
+fn destacar_y_volver_al_mensaje() {
+    let mut h = abre([1080.0, 720.0], Modo::Papel);
+    con_chat(&mut h, GRUPO);
+    elige(&mut h, |m| !m.texto.is_empty() && !m.mio);
+    let id = h.state().charla.elegido.clone().unwrap();
+    letra(&mut h, Key::D, "d");
+    hasta(&mut h, "se marca", |v| v.charla.filas.iter().any(|f| f.m.id == id && f.m.destacado));
+    captura(&mut h, "destacado");
+    con_chat(&mut h, MORA);
+    tecla(&mut h, CTRL | Modifiers::SHIFT, Key::S);
+    hasta(&mut h, "llega la lista", |v| v.comodo.destacados.len() == 1);
+    captura(&mut h, "destacados");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "se abre en ese mensaje", |v| v.charla.jid == GRUPO && v.charla.filas.iter().any(|f| f.m.id == id));
+    // Quitarlo vacía la lista.
+    h.state_mut().motor.manda(Orden::Destacar { chat: GRUPO.into(), id: id.clone(), si: false });
+    tecla(&mut h, CTRL | Modifiers::SHIFT, Key::S);
+    hasta(&mut h, "queda vacía", |v| v.comodo.destacados.is_empty());
+    captura(&mut h, "destacados-vacia");
+}
+
+#[test]
+fn programar_cambiar_y_cancelar() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, MORA);
+    let programa = |h: &mut Banco, t_: &str, cuando: &str| {
+        h.state_mut().enfocar = true;
+        h.run_steps(3);
+        escribe(h, t_);
+        tecla(h, CTRL | Modifiers::SHIFT, Key::P);
+        assert!(h.state().comandos.is_some());
+        if !cuando.is_empty() {
+            escribe(h, cuando);
+        }
+    };
+    // Sin texto no hay qué programar.
+    tecla(&mut h, CTRL | Modifiers::SHIFT, Key::P);
+    assert!(h.state().comandos.is_none());
+    programa(&mut h, "Feliz cumpleaños", "");
+    captura(&mut h, "programar");
+    escribe(&mut h, "cuando sea");
+    t(&mut h, Key::Enter);
+    captura(&mut h, "programar-mal");
+    assert!(h.state().comodo.programados.is_empty() && h.state().texto == "Feliz cumpleaños");
+    tecla(&mut h, CTRL, Key::A);
+    escribe(&mut h, "mañana 8:30");
+    captura(&mut h, "programar-bien");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "queda en la lista", |v| v.comodo.programados.len() == 1);
+    assert!(h.state().texto.is_empty() && h.state().comandos.is_none());
+    let antes = h.state().comodo.programados[0].clone();
+    assert!(!h.state().charla.filas.iter().any(|f| f.m.texto == "Feliz cumpleaños"));
+    // Cambiarle la hora.
+    let ctx = h.ctx.clone();
+    h.state_mut().pide(&ctx, Cosa::Programados);
+    h.run_steps(3);
+    captura(&mut h, "programados");
+    t(&mut h, Key::Enter);
+    captura(&mut h, "programado");
+    t(&mut h, Key::Enter);
+    escribe(&mut h, "en 3 dias");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "cambia", |v| v.comodo.programados.first().is_some_and(|p| p.hora > antes.hora));
+    // Volver a escribirlo no pierde lo que hubiera en el cuadro.
+    h.state_mut().texto = "Oye".into();
+    h.state_mut().haz_comodo(&ctx, super::teclado::Haz::Retoma(antes.n));
+    hasta(&mut h, "se quita", |v| v.comodo.programados.is_empty());
+    assert_eq!(h.state().texto, "Oye\nFeliz cumpleaños");
+    // Enviar ya.
+    h.state_mut().texto.clear();
+    programa(&mut h, "Sale ya", "en 2 horas");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "queda", |v| v.comodo.programados.len() == 1);
+    let n = h.state().comodo.programados[0].n;
+    h.state_mut().haz_comodo(&ctx, super::teclado::Haz::Programado(n, idkchat_motor::ConProgramado::EnviaYa));
+    hasta(&mut h, "sale una vez", |v| v.comodo.programados.is_empty() && v.charla.filas.iter().filter(|f| f.m.texto == "Sale ya").count() == 1);
+}
+
+#[test]
+fn a_un_programado_atrasado_se_le_pregunta() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, MORA);
+    let programa = |h: &mut Banco, texto: &str, hace: i64| h.state_mut().motor.manda(Orden::Programar { chat: MORA.into(), texto: texto.into(), cita: None, menciones: vec![], hora: ahora() - hace });
+    // Por poco, sale; por más de diez minutos, pregunta.
+    programa(&mut h, "Por poco", 60);
+    hasta(&mut h, "sale", |v| v.charla.filas.iter().any(|f| f.m.texto == "Por poco"));
+    // Con una foto abierta espera, y Esc sigue siendo de la foto.
+    elige(&mut h, |m| m.tipo == Tipo::Imagen && m.archivo.is_some());
+    t(&mut h, Key::Enter);
+    assert!(h.state().visor.is_some());
+    programa(&mut h, "Buenos días", 3 * 3600);
+    hasta(&mut h, "llega", |v| v.comodo.programados.len() == 1);
+    assert!(h.state().atrasado().is_none());
+    t(&mut h, Key::Escape);
+    assert!(h.state().visor.is_none());
+    hasta(&mut h, "pregunta", |v| v.atrasado().is_some());
+    captura(&mut h, "atrasado");
+    // Un Enter de más no lo manda ni lo borra.
+    t(&mut h, Key::Enter);
+    assert!(h.state().atrasado().is_none() && h.state().comodo.programados.len() == 1);
+    // Otro, y esta vez no se envía.
+    programa(&mut h, "Buenas tardes", 7200);
+    hasta(&mut h, "pregunta por el otro", |v| v.atrasado().is_some_and(|p| p.texto == "Buenas tardes"));
+    toca(&mut h, "No enviarlo");
+    hasta(&mut h, "se quita", |v| v.comodo.programados.len() == 1);
+    programa(&mut h, "Buenas noches", 7200);
+    hasta(&mut h, "pregunta", |v| v.atrasado().is_some());
+    toca(&mut h, "Enviar ahora");
+    hasta(&mut h, "sale", |v| v.charla.filas.iter().any(|f| f.m.texto == "Buenas noches"));
+    assert!(!h.state().charla.filas.iter().any(|f| matches!(f.m.texto.as_str(), "Buenos días" | "Buenas tardes")));
+    // Con la ventana atrás se avisa, y bloqueada no dice para quién.
+    let p = idkchat_motor::Programado { n: 99, chat: MORA.into(), texto: "secreto".into(), ..Default::default() };
+    let v = h.state_mut();
+    v.aj.avisar = true;
+    for oculto in [false, true] {
+        v.avisador.oculto = oculto;
+        v.avisador.atrasado(&v.aj, &v.nombre_de(&p.chat));
+    }
+    let a = v.avisador.notifica.anotado.lock().unwrap().iter().map(|x| format!("{x:?}")).collect::<Vec<_>>();
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert!(!a.iter().any(|x| x.contains("secreto")) && a[0].contains("para Mora") && !a[1].contains("Mora"), "{a:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn una_nota_de_voz_a_texto() {
+    let d = tempfile::tempdir().unwrap();
+    let mut h = personaliza(d.path(), Modo::Tinta);
+    t(&mut h, Key::Escape);
+    con_chat(&mut h, MORA);
+    let es = |m: &Mensaje| m.tipo == Tipo::Voz && m.archivo.is_some();
+    if !h.state().charla.filas.iter().any(|f| es(&f.m)) {
+        return; // Sin ffmpeg la demostración no trae notas.
+    }
+    elige(&mut h, es);
+    let id = h.state().charla.elegido.clone().unwrap();
+    // Sin elegir programa ni modelo, lleva a donde se eligen.
+    letra(&mut h, Key::T, "t");
+    assert!(h.state().comandos.is_some() && h.state().comodo.dictado.is_none());
+    captura(&mut h, "dictado-pagina");
+    let (p, m) = crate::dictado::pruebas::de_mentira(d.path(), "echo ' Nos vemos a las ocho en la entrada del parque, la que queda al lado de la panadería. Lleva el balón.'");
+    h.state_mut().recibe_dictado(p.clone(), true);
+    assert!(h.state().aj.modelo.is_none(), "eso no es un modelo");
+    h.state_mut().recibe_dictado(p, false);
+    h.state_mut().recibe_dictado(m, true);
+    assert!(guardado(d.path()).modelo.is_some() && guardado(d.path()).whisper.is_some());
+    h.state_mut().comandos = None;
+    h.run_steps(2);
+    elige(&mut h, es);
+    letra(&mut h, Key::T, "t");
+    assert!(h.state().comodo.dictado.is_some());
+    hasta(&mut h, "queda escrito", |v| v.charla.filas.iter().any(|f| f.m.id == id && f.m.transcrito.starts_with("Nos vemos")));
+    captura(&mut h, "dictado");
+    // Pedirlo otra vez mientras trabaja lo cancela.
+    crate::dictado::pruebas::de_mentira(d.path(), "exec sleep 60");
+    for si in [true, false] {
+        elige(&mut h, es);
+        letra(&mut h, Key::T, "t");
+        assert_eq!(h.state().comodo.dictado.is_some(), si);
+    }
+    // Bloquear también.
+    elige(&mut h, es);
+    letra(&mut h, Key::T, "t");
+    h.state_mut().cierra_comodo();
+    assert!(h.state().comodo.dictado.is_none());
+}

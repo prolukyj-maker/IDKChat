@@ -214,10 +214,14 @@ async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiv
         sin_nombre: Default::default(),
         preguntados: Default::default(),
         turno: Arc::new(Semaphore::new(1)),
+        proximo: None,
     };
     n.reconoce()?;
     tx.manda(Evento::Conexion(if n.h.is_some() { Conexion::Conectando } else { Conexion::SinVincular { qr: None } }));
     n.manda_chats();
+    if let Err(e) = n.programados(true) {
+        log::error!("programados: {e}");
+    }
 
     let mut tic = tokio::time::interval(Duration::from_millis(80));
     tic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -241,6 +245,8 @@ async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiv
             Some(i) = irx.recv() => n.interno(i),
             _ = tic.tick(), if n.chats_sucios => { n.manda_chats(); Ok(()) }
             _ = limpieza.tick() => n.limpia(),
+            // Duerme hasta el siguiente programado, sin mirar el reloj antes.
+            _ = tokio::time::sleep(Duration::from_secs(n.proximo.map_or(0, |p| (p - ahora()).max(0)) as u64)), if n.proximo.is_some() => n.programados(false),
         };
         if let Err(e) = r {
             log::error!("base de datos: {e}");
@@ -744,6 +750,8 @@ struct Nucleo {
     preguntados: RefCell<HashSet<String>>,
     /// Las consultas por nombres van de a una y con pausa.
     turno: Arc<Semaphore>,
+    /// Cuándo volver a mirar los mensajes programados.
+    proximo: Option<i64>,
 }
 
 /// Lo que se espera antes de preguntarle a WhatsApp por la gente de un grupo.
@@ -951,6 +959,38 @@ impl Nucleo {
             Orden::FotoGrande { jid } => self.pide_foto(jid, true)?,
             Orden::Leido { chat } => self.leido(chat)?,
             Orden::Chat { chat, cambio } => self.cambia(chat, cambio)?,
+            Orden::Destacar { chat, id, si } => {
+                if h.destaca(&chat, &id, si)? {
+                    self.manda_mensaje(&chat, &id)?;
+                }
+            }
+            Orden::Destacados => {
+                let v = h.destacados()?;
+                self.manda_nombres(&v)?;
+                self.tx.manda(Evento::Destacados(v));
+            }
+            Orden::Transcrito { chat, id, texto } => {
+                if h.pon_transcrito(&chat, &id, &texto)? {
+                    self.manda_mensaje(&chat, &id)?;
+                }
+            }
+            Orden::Programar { chat, texto, cita, menciones, hora } => {
+                h.programa(&Programado { chat, texto, cita, menciones, hora, ..Default::default() })?;
+                self.programados(true)?;
+            }
+            Orden::Programado { n, que } => {
+                match que {
+                    ConProgramado::Cancela => drop(h.saca_programado(n)?),
+                    ConProgramado::Mueve(hora) => drop(h.mueve_programado(n, hora)?),
+                    ConProgramado::EnviaYa => {
+                        if let Some(p) = h.programados()?.into_iter().find(|p| p.n == n) {
+                            self.sale(p)?;
+                        }
+                    }
+                }
+                self.programados(true)?;
+            }
+            Orden::Programados => self.programados(true)?,
             Orden::Fondo { chat, fondo } => self.chats_sucios |= h.pon_fondo(&chat, fondo.as_deref())?,
             Orden::Interes { chat, interes } => self.chats_sucios |= h.pon_interes(&chat, interes)?,
             Orden::Pulsar { chat, id, hoja, boton, fila } => self.pulsa(chat, id, hoja, boton, fila)?,
@@ -1665,7 +1705,39 @@ impl Nucleo {
         Ok(true)
     }
 
+    /// Envía los programados a los que les llegó la hora. `dilo`: mandar la
+    /// lista aunque no cambie.
+    fn programados(&mut self, dilo: bool) -> Db {
+        let Some(h) = &self.h else {
+            self.proximo = None;
+            return Ok(());
+        };
+        let (salen, tarde, proximo) = h.les_toca(ahora(), *self.conectado.borrow())?;
+        self.proximo = proximo;
+        let cambia = dilo || !salen.is_empty() || !tarde.is_empty();
+        for p in salen {
+            self.sale(p)?;
+        }
+        if cambia && let Some(h) = &self.h {
+            self.tx.manda(Evento::Programados(h.programados()?));
+        }
+        for p in tarde {
+            self.tx.manda(Evento::Atrasado(p));
+        }
+        Ok(())
+    }
+    fn sale(&mut self, p: Programado) -> Db {
+        if self.h.as_ref().is_some_and(|h| h.saca_programado(p.n).unwrap_or(false)) {
+            self.orden(Orden::Texto { chat: p.chat, texto: p.texto, cita: p.cita, menciones: p.menciones })?;
+        }
+        Ok(())
+    }
+
     fn limpia(&mut self) -> Db {
+        // Tras una suspensión, la espera se quedó corta: aquí se nota.
+        if self.proximo.is_some_and(|p| p <= ahora()) {
+            self.programados(false)?;
+        }
         if std::mem::take(&mut self.contactos_sucios) {
             self.manda_contactos()?;
         }
@@ -1708,6 +1780,7 @@ impl Nucleo {
                 for c in std::mem::take(&mut self.por_leer) {
                     self.leido(c)?;
                 }
+                self.programados(true)?;
                 self.chats_sucios = true;
             }
             Event::Disconnected(_) => {
@@ -2435,6 +2508,7 @@ mod pruebas {
             sin_nombre: Default::default(),
             preguntados: Default::default(),
             turno: Arc::new(Semaphore::new(1)),
+            proximo: None,
         };
         (n, rx, irx, erx)
     }
@@ -2608,6 +2682,40 @@ mod pruebas {
 
     fn nombra(t: &str, a: &[&str]) -> wa::Message {
         con_menciones(t.into(), a.iter().map(|x| x.to_string()).collect())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn los_programados_salen_una_vez_y_a_tiempo() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, mut erx) = nucleo(d.path()).await;
+        let pon = |n: &mut Nucleo, t: &str, en: i64| n.orden(Orden::Programar { chat: ANA.into(), texto: t.into(), cita: None, menciones: vec![], hora: ahora() + en }).unwrap();
+        pon(&mut n, "luego", 3600);
+        assert!(erx.try_recv().is_err() && n.proximo.is_some_and(|p| p > ahora() + 3500));
+        // Se cae la conexión justo a la hora: espera y sale al volver.
+        n.conectado.send_replace(false);
+        pon(&mut n, "ya", 0);
+        n.limpia().unwrap();
+        assert!(erx.try_recv().is_err());
+        n.conectado.send_replace(true);
+        n.programados(true).unwrap();
+        assert!(matches!(erx.try_recv().unwrap().que, Que::Listo(m) if m.text_content() == Some("ya")));
+        n.programados(true).unwrap();
+        assert!(erx.try_recv().is_err(), "una sola vez");
+        // Con más de diez minutos de atraso no sale solo.
+        rx.try_iter().for_each(drop);
+        pon(&mut n, "tarde", -700);
+        assert!(erx.try_recv().is_err());
+        let v: Vec<Evento> = rx.try_iter().collect();
+        let p = v.iter().find_map(|e| if let Evento::Atrasado(p) = e { Some(p.clone()) } else { None }).unwrap();
+        assert!(v.iter().any(|e| matches!(e, Evento::Programados(v) if v.len() == 2 && v[0].tarde && !v[1].tarde)));
+        n.orden(Orden::Programado { n: p.n, que: ConProgramado::EnviaYa }).unwrap();
+        n.orden(Orden::Programado { n: p.n, que: ConProgramado::EnviaYa }).unwrap();
+        assert!(matches!(erx.try_recv().unwrap().que, Que::Listo(m) if m.text_content() == Some("tarde")));
+        assert!(erx.try_recv().is_err());
+        // Cancelar el último deja de esperar.
+        let u = n.h.as_ref().unwrap().programados().unwrap()[0].n;
+        n.orden(Orden::Programado { n: u, que: ConProgramado::Cancela }).unwrap();
+        assert!(n.proximo.is_none() && matches!(rx.try_iter().last(), Some(Evento::Programados(v)) if v.is_empty()));
     }
 
     #[tokio::test(flavor = "multi_thread")]

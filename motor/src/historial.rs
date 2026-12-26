@@ -56,6 +56,15 @@ CREATE TABLE IF NOT EXISTS menciones(chat TEXT NOT NULL, id TEXT NOT NULL, quien
 CREATE TRIGGER IF NOT EXISTS menciones_quita AFTER DELETE ON mensajes BEGIN DELETE FROM menciones WHERE chat=old.chat AND id=old.id; END;
 CREATE TRIGGER IF NOT EXISTS menciones_elimina AFTER UPDATE OF tipo ON mensajes WHEN new.tipo='eliminado' BEGIN DELETE FROM menciones WHERE chat=old.chat AND id=old.id; END;
 CREATE TRIGGER IF NOT EXISTS menciones_muda AFTER UPDATE OF chat ON mensajes BEGIN UPDATE OR REPLACE menciones SET chat=new.chat WHERE chat=old.chat AND id=old.id; END;
+CREATE TABLE IF NOT EXISTS anotados(
+  chat TEXT NOT NULL, id TEXT NOT NULL, destacado INTEGER NOT NULL DEFAULT 0, transcrito TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(chat,id)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS anotados_quita AFTER DELETE ON mensajes BEGIN DELETE FROM anotados WHERE chat=old.chat AND id=old.id; END;
+CREATE TRIGGER IF NOT EXISTS anotados_elimina AFTER UPDATE OF tipo ON mensajes WHEN new.tipo='eliminado' BEGIN DELETE FROM anotados WHERE chat=old.chat AND id=old.id; END;
+CREATE TRIGGER IF NOT EXISTS anotados_muda AFTER UPDATE OF chat ON mensajes BEGIN UPDATE OR REPLACE anotados SET chat=new.chat WHERE chat=old.chat AND id=old.id; END;
+CREATE TABLE IF NOT EXISTS programados(
+  n INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, texto TEXT NOT NULL, menciones TEXT NOT NULL,
+  cita TEXT, hora INTEGER NOT NULL, tarde INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL) WITHOUT ROWID;
 ";
 
@@ -152,7 +161,7 @@ fn cita_de(j: &str) -> Option<Cita> {
     Some(Cita { id: t("id"), autor: t("autor"), texto: t("texto"), dichos, nombra: vec![] })
 }
 
-const CAMPOS: &str = "chat,id,autor,mio,hora,tipo,texto,medio,cita,editado,entrega,caduca,mini,archivo";
+const CAMPOS: &str = "chat,id,autor,mio,hora,tipo,texto,medio,cita,editado,entrega,caduca,mini,archivo,(SELECT destacado FROM anotados a WHERE a.chat=mensajes.chat AND a.id=mensajes.id),(SELECT transcrito FROM anotados a WHERE a.chat=mensajes.chat AND a.id=mensajes.id)";
 
 fn fila(r: &Row) -> Res<Mensaje> {
     Ok(Mensaje {
@@ -175,6 +184,8 @@ fn fila(r: &Row) -> Res<Mensaje> {
         extra: Extra::Nada,
         nombra: vec![],
         a_todos: false,
+        destacado: r.get::<_, Option<bool>>(14)?.unwrap_or(false),
+        transcrito: r.get::<_, Option<String>>(15)?.unwrap_or_default(),
     })
 }
 
@@ -254,7 +265,7 @@ impl Historial {
         if !habia {
             return Ok(false);
         }
-        for t in ["mensajes", "reacciones", "eliminados", "marcas"] {
+        for t in ["mensajes", "reacciones", "eliminados", "marcas", "programados"] {
             self.db.execute(&format!("UPDATE OR IGNORE {t} SET chat=?2 WHERE chat=?1"), [lid, pn])?;
             self.db.execute(&format!("DELETE FROM {t} WHERE chat=?1"), [lid])?;
         }
@@ -696,6 +707,66 @@ impl Historial {
         self.pon_menciones(&mut v)?;
         Ok(v)
     }
+    // ── Destacados y transcripciones ─────────────────────────────────────
+    pub fn destaca(&self, chat: &str, id: &str, si: bool) -> Res<bool> {
+        // Solo mensajes que siguen aquí.
+        let q = "INSERT INTO anotados(chat,id,destacado) SELECT chat,id,?3 FROM mensajes WHERE chat=?1 AND id=?2 AND tipo<>'eliminado' ON CONFLICT(chat,id) DO UPDATE SET destacado=?3";
+        Ok(self.db.prepare_cached(q)?.execute(params![chat, id, si])? > 0)
+    }
+    pub fn pon_transcrito(&self, chat: &str, id: &str, texto: &str) -> Res<bool> {
+        let q = "INSERT INTO anotados(chat,id,transcrito) SELECT chat,id,?3 FROM mensajes WHERE chat=?1 AND id=?2 AND tipo<>'eliminado' ON CONFLICT(chat,id) DO UPDATE SET transcrito=?3";
+        Ok(self.db.prepare_cached(q)?.execute(params![chat, id, texto])? > 0)
+    }
+    pub fn destacados(&self) -> Res<Vec<Mensaje>> {
+        let mut v: Vec<Mensaje> = self
+            .db
+            .prepare_cached(&format!("SELECT {CAMPOS} FROM mensajes WHERE (chat,id) IN (SELECT chat,id FROM anotados WHERE destacado) ORDER BY hora DESC,id DESC LIMIT 2000"))?
+            .query_map([], fila)?
+            .collect::<Res<_>>()?;
+        self.pon_menciones(&mut v)?;
+        Ok(v)
+    }
+
+    // ── Programados ──────────────────────────────────────────────────────
+    /// Lo que se retrasa más que esto ya no sale solo.
+    pub const TARDE: i64 = 600;
+    pub fn programa(&self, p: &Programado) -> Res<()> {
+        let m = serde_json::to_string(&p.menciones).unwrap_or_default();
+        self.db.prepare_cached("INSERT INTO programados(chat,texto,menciones,cita,hora) VALUES(?,?,?,?,?)")?.execute(params![p.chat, p.texto, m, p.cita, p.hora]).map(|_| ())
+    }
+    pub fn programados(&self) -> Res<Vec<Programado>> {
+        self.db
+            .prepare_cached("SELECT n,chat,texto,menciones,cita,hora,tarde FROM programados ORDER BY hora,n")?
+            .query_map([], |r| Ok(Programado { n: r.get(0)?, chat: r.get(1)?, texto: r.get(2)?, menciones: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(), cita: r.get(4)?, hora: r.get(5)?, tarde: r.get(6)? }))?
+            .collect()
+    }
+    /// Lo saca de la lista. Solo quien lo saca lo envía: así no sale dos veces.
+    pub fn saca_programado(&self, n: i64) -> Res<bool> {
+        Ok(self.db.execute("DELETE FROM programados WHERE n=?", [n])? > 0)
+    }
+    pub fn mueve_programado(&self, n: i64, hora: i64) -> Res<bool> {
+        Ok(self.db.execute("UPDATE programados SET hora=?2,tarde=0 WHERE n=?1", [n, hora])? > 0)
+    }
+    /// Qué hacer ahora con los programados: (los que salen, a los que se les
+    /// pasó la hora, cuándo volver a mirar). Sin conexión se espera, pero solo
+    /// hasta que se haga tarde.
+    pub fn les_toca(&self, ahora: i64, con_red: bool) -> Res<(Vec<Programado>, Vec<Programado>, Option<i64>)> {
+        let (mut salen, mut tarde, mut luego) = (vec![], vec![], None::<i64>);
+        for mut p in self.programados()?.into_iter().filter(|p| !p.tarde) {
+            if ahora - p.hora > Self::TARDE {
+                self.db.execute("UPDATE programados SET tarde=1 WHERE n=?", [p.n])?;
+                p.tarde = true;
+                tarde.push(p);
+            } else if p.hora <= ahora && con_red {
+                salen.push(p);
+            } else {
+                let t = if p.hora > ahora { p.hora } else { p.hora + Self::TARDE + 1 };
+                luego = Some(luego.map_or(t, |l| l.min(t)));
+            }
+        }
+        Ok((salen, tarde, luego))
+    }
+
     /// Personas con nombre guardado en el teléfono.
     pub fn contactos(&self) -> Res<Vec<(String, String)>> {
         self.db
@@ -1306,6 +1377,56 @@ mod pruebas {
         assert_eq!(h.chats().unwrap().len(), 1);
     }
     #[test]
+    fn destacar_y_transcribir() {
+        const LID: &str = "77000011122233@lid";
+        let h = Historial::en_memoria().unwrap();
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            h.guarda(&msj(LID, id, 10 + i as i64, id)).unwrap();
+        }
+        assert!(h.destaca(LID, "a", true).unwrap() && h.destaca(LID, "c", true).unwrap() && !h.destaca(LID, "no", true).unwrap());
+        assert!(h.pon_transcrito(LID, "a", "dice algo").unwrap());
+        h.une(LID, ANA).unwrap();
+        let ids = |h: &Historial| h.destacados().unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(&h), ["c", "a"], "el más nuevo primero, y siguen al unir el chat");
+        let m = h.mensaje(ANA, "a").unwrap().unwrap();
+        assert!(m.destacado && m.transcrito == "dice algo");
+        assert!(!h.mensaje(ANA, "b").unwrap().unwrap().destacado);
+        h.destaca(ANA, "a", false).unwrap();
+        assert_eq!(h.mensaje(ANA, "a").unwrap().unwrap().transcrito, "dice algo");
+        // Lo eliminado se olvida del todo.
+        h.elimina(ANA, "a").unwrap();
+        h.elimina(ANA, "c").unwrap();
+        assert!(ids(&h).is_empty());
+        assert_eq!(h.db.query_row("SELECT count(*) FROM anotados", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+    #[test]
+    fn programados_a_su_hora_o_preguntando() {
+        const LID: &str = "77000011122233@lid";
+        let h = Historial::en_memoria().unwrap();
+        h.guarda(&msj(LID, "a", 10, "a")).unwrap();
+        for (t, hora) in [("dos", 2000), ("uno", 1000)] {
+            h.programa(&Programado { chat: LID.into(), texto: t.into(), menciones: vec!["x@lid".into()], hora, ..Default::default() }).unwrap();
+        }
+        h.une(LID, ANA).unwrap();
+        let v = h.programados().unwrap();
+        assert_eq!((v[0].texto.as_str(), v[0].chat.as_str(), &v[0].menciones[..], v[1].texto.as_str()), ("uno", ANA, &["x@lid".to_owned()][..], "dos"));
+        let mira = |t, red| {
+            let (a, b, c) = h.les_toca(t, red).unwrap();
+            (a.len(), b.len(), c)
+        };
+        assert_eq!(mira(999, true), (0, 0, Some(1000)));
+        assert_eq!(mira(1000, false), (0, 0, Some(1601)), "sin red espera, hasta que sea tarde");
+        assert_eq!(mira(1600, true), (1, 0, Some(2000)), "diez minutos justos todavía sale");
+        assert_eq!(mira(1601, true), (0, 1, Some(2000)));
+        assert_eq!(mira(1700, true), (0, 0, Some(2000)), "no se dice dos veces ni sale solo");
+        assert!(h.programados().unwrap()[0].tarde);
+        // Moverlo lo vuelve a poner en la cola; sacarlo solo sirve una vez.
+        assert!(h.mueve_programado(v[0].n, 3000).unwrap());
+        assert_eq!(mira(2000, true), (1, 0, Some(3000)));
+        assert!(h.saca_programado(v[1].n).unwrap() && !h.saca_programado(v[1].n).unwrap());
+        assert_eq!(h.programados().unwrap().len(), 1);
+    }
+    #[test]
     fn el_fondo_de_un_chat_va_con_el() {
         const LID: &str = "77000011122233@lid";
         let h = Historial::en_memoria().unwrap();
@@ -1416,5 +1537,24 @@ mod pruebas {
         assert!(h.crudo(ANA, "I").unwrap().is_some(), "se puede volver a descargar");
         let c = &h.chats().unwrap()[0];
         assert!(c.archivado && c.nombre == "Ana");
+    }
+
+    /// Una base hecha por una versión de antes, con datos inventados: se da en
+    /// `IDKCHAT_BASE` y aquí se usa todo lo que se agregó después.
+    #[test]
+    fn abre_la_base_de_antes() {
+        let Some(r) = std::env::var_os("IDKCHAT_BASE") else { return };
+        for vez in 0..2 {
+            let h = Historial::abrir(Path::new(&r)).unwrap();
+            assert_eq!(h.mensaje(ANA, "M1").unwrap().unwrap().texto, "inventado 1");
+            assert_eq!(h.mensaje(ANA, "M1").unwrap().unwrap().destacado, vez == 1);
+            assert_eq!(h.programados().unwrap().len(), vez);
+            if vez == 0 {
+                assert!(h.destaca(ANA, "M1", true).unwrap() && h.pon_transcrito(ANA, "M2", "dice").unwrap());
+                h.programa(&Programado { chat: ANA.into(), texto: "luego".into(), hora: 9000, ..Default::default() }).unwrap();
+                h.pon_fondo(ANA, Some("x")).unwrap();
+            }
+            assert_eq!(h.mensaje(ANA, "M2").unwrap().unwrap().transcrito, "dice");
+        }
     }
 }

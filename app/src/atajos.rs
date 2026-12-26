@@ -75,6 +75,10 @@ cosas! {
     Callar "callar" "Callar las notificaciones una hora" General ["Ctrl+Shift+D"];
     Bloquear "bloquear" "Bloquear ahora con contraseña" General ["Ctrl+Shift+L"];
     Clave "clave" "Contraseña: ponerla, cambiarla o quitarla" General [];
+    Respuestas "respuestas" "Respuestas rápidas: escribir /atajo" General [];
+    Destacados "destacados" "Mensajes destacados" General ["Ctrl+Shift+S"];
+    Programados "programados" "Mensajes programados" General [];
+    Dictado "dictado" "Notas de voz a texto: programa y modelo" General [];
     Desvincular "desvincular" "Desvincular este equipo" General [];
     SegundoPlano "segundo_plano" "Seguir recibiendo al cerrar la ventana" General [];
     InicioSolo "inicio_solo" "Iniciar con el sistema" General [];
@@ -99,6 +103,7 @@ cosas! {
     Adjuntar "adjuntar" "Adjuntar archivos" Escribir ["Ctrl+O"];
     Emojis "emojis" "Emojis" Escribir ["Ctrl+E"];
     Stickers "stickers" "Stickers" Escribir ["Ctrl+Shift+E"];
+    Programar "programar" "Programar el mensaje para más tarde" Escribir ["Ctrl+Shift+P"];
     Grabar "grabar" "Grabar una nota de voz" Escribir ["Ctrl+R"];
     Abrir "m_abrir" "Abrir, ver u oír" Mensaje ["Enter" "Space"];
     Acciones "m_acciones" "Todo lo que se puede hacer con él" Mensaje ["M" "Menu" "Shift+F10"];
@@ -109,6 +114,8 @@ cosas! {
     Copiar "m_copiar" "Copiar el texto o la imagen" Mensaje ["C"];
     Guardar "m_guardar" "Guardar en Descargas" Mensaje ["G"];
     AbrirFuera "m_fuera" "Abrir con otra app" Mensaje ["O"];
+    Destacar "m_destacar" "Destacar o dejar de destacar" Mensaje ["D"];
+    Transcribir "m_transcribir" "Pasar a texto la nota de voz" Mensaje ["T"];
     IrCita "m_cita" "Ir al mensaje citado" Mensaje ["Q"];
     Atrasar "m_atrasar" "Audio: 5 segundos atrás" Mensaje ["Left"];
     Adelantar "m_adelantar" "Audio: 5 segundos adelante" Mensaje ["Right"];
@@ -124,7 +131,7 @@ cosas! {
 }
 
 /// Las que no se cambian: moverse es igual en todas partes.
-pub const FIJAS: [(&str, &str); 11] = [
+pub const FIJAS: [(&str, &str); 12] = [
     ("↑ ↓ Inicio Fin RePág AvPág", "Moverse por chats, mensajes y listas"),
     ("Enter", "Abrir lo elegido, o enviar"),
     ("Mayús+Enter", "Bajar de línea al escribir"),
@@ -135,6 +142,7 @@ pub const FIJAS: [(&str, &str); 11] = [
     ("← →  viendo una foto", "Foto anterior o siguiente"),
     ("Mayús+flechas en una foto", "Moverla cuando está acercada"),
     ("Ctrl+Z  Ctrl+Mayús+Z", "Personalizando: deshacer y rehacer"),
+    ("/atajo", "Una respuesta rápida: Enter la pone, otro la envía"),
     ("Retroceso sin texto", "Quitar el último adjunto"),
 ];
 

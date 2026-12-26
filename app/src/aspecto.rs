@@ -613,6 +613,9 @@ pub enum Traido {
     Colores(Result<Vec<Colores>, String>),
     Paquete(Result<Box<Paquete>, String>),
     Guardado(Result<PathBuf, String>),
+    /// Para las notas de voz: el programa y el modelo.
+    Programa(PathBuf),
+    Modelo(PathBuf),
 }
 pub fn lee_colores(r: &Path) -> Result<Vec<Colores>, String> {
     de_imagen(&lee(r, 64 * 1024 * 1024)?)

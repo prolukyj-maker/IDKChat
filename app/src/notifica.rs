@@ -269,6 +269,12 @@ impl Avisador {
         }
     }
 
+    /// Un programado al que se le pasó la hora: hay que abrir para decidir.
+    pub fn atrasado(&self, aj: &Ajustes, chat: &str) {
+        let para = if self.muestra(aj) == Muestra::Nada { String::new() } else { format!(" para {chat}") };
+        self.notifica.dice(&format!("Un mensaje programado{para} no salió a tiempo"), "Abre IDKChat para decidir si lo envías.");
+    }
+
     /// Enseña los resúmenes a los que ya les tocó y dice cuánto se puede
     /// dormir hasta el siguiente. `None`: hasta que llegue algo.
     pub fn al_dia(&mut self, aj: &Ajustes, fotos: &HashMap<String, PathBuf>) -> Option<Duration> {

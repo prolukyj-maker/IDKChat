@@ -91,6 +91,11 @@ pub struct Ajustes {
     pub atajos: Atajos,
     /// Cerrar la ventana no cierra el programa.
     pub segundo_plano: bool,
+    /// (atajo sin la barra, texto).
+    pub respuestas: Vec<(String, String)>,
+    /// `whisper-cli`, si no es el instalado, y su modelo.
+    pub whisper: Option<PathBuf>,
+    pub modelo: Option<PathBuf>,
     /// Ya se explicó que sigue abierto.
     pub explicado: bool,
 }
@@ -129,6 +134,9 @@ impl Ajustes {
             emojis: v["emojis"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
             atajos: Atajos::de(&v["atajos"]),
             segundo_plano: v["segundo_plano"].as_bool().unwrap_or(true),
+            respuestas: v["respuestas"].as_array().map(|a| a.iter().filter_map(|x| Some((x[0].as_str()?.to_owned(), x[1].as_str()?.to_owned()))).collect()).unwrap_or_default(),
+            whisper: v["whisper"].as_str().map(PathBuf::from),
+            modelo: v["whisper_modelo"].as_str().map(PathBuf::from),
             explicado: v["explicado"].as_bool().unwrap_or(false),
         }
     }
@@ -147,6 +155,9 @@ impl Ajustes {
             "emojis": self.emojis,
             "atajos": self.atajos.guarda(),
             "segundo_plano": self.segundo_plano,
+            "respuestas": self.respuestas,
+            "whisper": self.whisper,
+            "whisper_modelo": self.modelo,
             "explicado": self.explicado,
         })
     }
@@ -229,6 +240,8 @@ mod pruebas {
         (a.pausa, a.horario) = (0, Some((1320, 420)));
         a.calla();
         assert!(a.callado().is_some());
+        a.respuestas = vec![("gracias".into(), "Mil\ngracias".into())];
+        a.modelo = Some("/m.bin".into());
         a.atajos.pon(Cosa::Tema, Combo::lee("Ctrl+T").unwrap()).unwrap();
         a.guarda();
         let b = Ajustes::abre(Some(r.clone()));

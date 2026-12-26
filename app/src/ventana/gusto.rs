@@ -378,7 +378,7 @@ impl Ventana {
         self.trayendo = Some(rx);
     }
     /// Un diálogo del sistema, que lee y comprueba lo elegido.
-    fn trae(&mut self, ctx: &egui::Context, f: impl FnOnce(rfd::FileDialog) -> Traido + Send + 'static) {
+    pub(super) fn trae(&mut self, ctx: &egui::Context, f: impl FnOnce(rfd::FileDialog) -> Traido + Send + 'static) {
         // Las pruebas no abren diálogos en el escritorio de nadie.
         if !cfg!(test) {
             self.aparte(ctx, || f(rfd::FileDialog::new()));
@@ -434,12 +434,17 @@ impl Ventana {
         }
     }
     pub(super) fn recibe_traido(&mut self, ctx: &egui::Context, t: Traido) {
+        let t = match t {
+            Traido::Programa(r) => return self.recibe_dictado(r, false),
+            Traido::Modelo(r) => return self.recibe_dictado(r, true),
+            t => t,
+        };
         if matches!(t, Traido::Colores(Ok(_))) && self.gusto.is_none() {
             self.abre_gusto_en(Seccion::Colores, false);
         }
         let antes = self.estado();
         let r = match t {
-            Traido::Nada => return,
+            Traido::Nada | Traido::Programa(_) | Traido::Modelo(_) => return,
             Traido::Foto(r) => r.and_then(|d| self.pon_foto(&d)).map(|foto| {
                 let solo = self.gusto.as_ref().is_some_and(|g| g.solo_chat);
                 let nota = if solo { self.fondo_ya().nota } else { self.aj.aspecto.nota };

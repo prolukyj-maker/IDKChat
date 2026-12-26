@@ -132,7 +132,7 @@ fn a_quien(t: &str, cursor: usize) -> Option<(usize, String)> {
 }
 
 /// Cambia lo que se ve (@Mora) por lo que espera WhatsApp (@573…).
-fn traduce(t: &str, menciones: &[(String, String)]) -> (String, Vec<String>) {
+pub(super) fn traduce(t: &str, menciones: &[(String, String)]) -> (String, Vec<String>) {
     let mut t = t.to_owned();
     let mut v = vec![];
     // Los más largos primero: «@Ana María» antes que «@Ana».
@@ -314,12 +314,12 @@ impl Ventana {
         self.enfocar = true;
         ctx.request_repaint();
     }
-    fn donde_va(&self, ctx: &egui::Context) -> usize {
+    pub(super) fn donde_va(&self, ctx: &egui::Context) -> usize {
         let n = self.texto.chars().count();
         egui::text_edit::TextEditState::load(ctx, egui::Id::unique(REDACTOR)).and_then(|e| e.cursor.char_range()).map(|r| usize::from(r.primary.index)).unwrap_or(n).min(n)
     }
     /// Cambia las letras de `a` a `b` por `t` y deja el cursor después.
-    fn inserta(&mut self, ctx: &egui::Context, a: usize, b: usize, t: &str) {
+    pub(super) fn inserta(&mut self, ctx: &egui::Context, a: usize, b: usize, t: &str) {
         let c: Vec<char> = self.texto.chars().collect();
         self.texto = c[..a].iter().copied().chain(t.chars()).chain(c[b..].iter().copied()).collect();
         self.cursor(ctx, a + t.chars().count());

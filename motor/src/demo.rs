@@ -291,6 +291,8 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
         luego.push_back((en(ms + 9000), Orden::Chat { chat: persona(3), cambio: Cambio::NoLeido(false) }));
     }
     loop {
+        // Un programado puede estar para mañana: lo de antes no espera por él.
+        luego.make_contiguous().sort_by_key(|x| x.0);
         let o = match luego.front() {
             Some((t, _)) if *t <= std::time::Instant::now() => {
                 let (_, o) = luego.pop_front().expect("hay uno");
@@ -344,6 +346,23 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                             });
                         }
                     }
+                    // La hora de un programado, o que cambió la lista.
+                    Orden::Programados => {
+                        let (salen, tarde, proximo) = d.h.les_toca(ahora(), true).unwrap_or_default();
+                        for p in salen {
+                            let _ = d.h.saca_programado(p.n);
+                            let id = d.pon(&p.chat, None, ahora(), Contenido { texto: p.texto, nombra: Some(p.menciones), ..Default::default() });
+                            d.mensaje(&p.chat, &id);
+                        }
+                        tx.manda(Evento::Programados(d.h.programados().unwrap_or_default()));
+                        for p in tarde {
+                            tx.manda(Evento::Atrasado(p));
+                        }
+                        luego.retain(|x| !matches!(x.1, Orden::Programados));
+                        if let Some(p) = proximo {
+                            luego.push_back((en((p - ahora()).max(0) as u64 * 1000), Orden::Programados));
+                        }
+                    }
                     _ => {}
                 }
                 continue;
@@ -393,7 +412,6 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 ] {
                     luego.push_back((en(ms), o));
                 }
-                luego.make_contiguous().sort_by_key(|x| x.0);
             }
             Orden::Archivo { chat, ruta, texto, menciones, .. } => {
                 let (a, b) = image::image_dimensions(&ruta).unwrap_or((0, 0));
@@ -438,6 +456,34 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 tx.manda(Evento::Codigo("DEMO1234".into()));
                 luego.push_back((en(300), Orden::PedirCodigo(n.chars().filter(char::is_ascii_digit).collect())));
             }
+            Orden::Destacar { chat, id, si } => {
+                let _ = d.h.destaca(&chat, &id, si);
+                d.mensaje(&chat, &id);
+            }
+            Orden::Destacados => tx.manda(Evento::Destacados(d.h.destacados().unwrap_or_default())),
+            Orden::Transcrito { chat, id, texto } => {
+                let _ = d.h.pon_transcrito(&chat, &id, &texto);
+                d.mensaje(&chat, &id);
+            }
+            Orden::Programar { chat, texto, cita, menciones, hora } => {
+                let _ = d.h.programa(&Programado { chat, texto, cita, menciones, hora, ..Default::default() });
+                luego.push_front((en(0), Orden::Programados));
+            }
+            Orden::Programado { n, que } => {
+                let p = d.h.programados().unwrap_or_default().into_iter().find(|p| p.n == n);
+                match que {
+                    ConProgramado::Mueve(hora) => drop(d.h.mueve_programado(n, hora)),
+                    ConProgramado::Cancela => drop(d.h.saca_programado(n)),
+                    ConProgramado::EnviaYa => {
+                        if let Some(p) = p.filter(|_| d.h.saca_programado(n) == Ok(true)) {
+                            let id = d.pon(&p.chat, None, ahora(), Contenido { texto: p.texto, nombra: Some(p.menciones), ..Default::default() });
+                            d.mensaje(&p.chat, &id);
+                        }
+                    }
+                }
+                luego.push_front((en(0), Orden::Programados));
+            }
+            Orden::Programados => luego.push_front((en(0), Orden::Programados)),
             Orden::Fondo { chat, fondo } => {
                 let _ = d.h.pon_fondo(&chat, fondo.as_deref());
                 d.chats();

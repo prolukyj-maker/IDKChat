@@ -29,6 +29,7 @@ mod pruebas_clave;
 #[cfg(test)]
 mod pruebas_teclado;
 mod chats;
+mod comodo;
 mod gusto;
 mod llave;
 mod teclado;
@@ -175,6 +176,7 @@ pub struct Ventana {
     gusto: Option<Gusto>,
     /// Un tema puesto solo para verlo.
     prueba: Option<Prueba>,
+    comodo: comodo::Comodo,
     trayendo: Option<std::sync::mpsc::Receiver<crate::aspecto::Traido>>,
     /// El otro dibujo de fondo, solo si se usa.
     rayas: Option<egui::TextureHandle>,
@@ -332,6 +334,7 @@ impl Ventana {
             comandos: None,
             gusto: None,
             prueba: None,
+            comodo: Default::default(),
             trayendo: None,
             rayas: None,
             teclado: None,
@@ -350,6 +353,7 @@ impl Ventana {
         };
         v.foco = !v.cerrada();
         v.motor.manda(Orden::Foco(v.foco));
+        v.motor.manda(Orden::Programados);
         if !abierto.is_empty() {
             v.recibe(ctx, Recado::Chat(abierto));
         }
@@ -433,6 +437,13 @@ impl Ventana {
                         self.imagenes.olvida(&archivo);
                         self.visor = Some(Visor::foto(archivo));
                     }
+                }
+                Evento::Destacados(v) => self.comodo.destacados = v,
+                Evento::Programados(v) => self.comodo.programados = v,
+                // Con la ventana delante, se pregunta ahí mismo.
+                Evento::Atrasado(p) if !self.foco || self.cerrada() => {
+                    let n = self.nombre_de(&p.chat);
+                    self.avisador.atrasado(&self.aj, &n);
                 }
                 Evento::Resultados { texto, chat: None, mensajes } if texto == self.buscado.0 => self.hallados = mensajes,
                 Evento::Resultados { texto, chat: Some(c), mensajes } if c == self.charla.jid => self.halla_en_chat(texto, mensajes),
@@ -538,6 +549,7 @@ impl Ventana {
             }
         }
         self.mira_traido(ctx);
+        self.mira_dictado();
         while let Ok(r) = self.recados.try_recv() {
             self.recibe(ctx, r);
         }
@@ -792,6 +804,12 @@ impl Ventana {
             if self.cerrojo.puesto() && ui.add(b("Bloquear ahora")).clicked() {
                 self.pide(ui.ctx(), crate::atajos::Cosa::Bloquear);
                 ui.close();
+            }
+            for (t, c) in [("Mensajes destacados…", crate::atajos::Cosa::Destacados), ("Mensajes programados…", crate::atajos::Cosa::Programados), ("Respuestas rápidas…", crate::atajos::Cosa::Respuestas)] {
+                if ui.add(b(t)).clicked() {
+                    self.pide(ui.ctx(), c);
+                    ui.close();
+                }
             }
             if ui.add(b("Ayuda y atajos")).clicked() {
                 self.pide(ui.ctx(), crate::atajos::Cosa::Ayuda);
@@ -1410,6 +1428,11 @@ impl Ventana {
             }
             Accion::Enlace(u) => abre_fuera(std::ffi::OsStr::new(&u)),
             Accion::Oir => self.oye(&m),
+            Accion::Destacar(si) => {
+                self.motor.manda(Orden::Destacar { chat, id, si });
+                self.avisa(if si { "Destacado: está en «Mensajes destacados»" } else { "Ya no está destacado" });
+            }
+            Accion::Transcribir => self.transcribe(ctx, &m),
             Accion::Saltar(p) => {
                 let r = self.audio.as_mut().map(|a| a.salta(a.dura * f64::from(p)));
                 self.avisa_error(r);
@@ -1554,7 +1577,7 @@ impl Ventana {
         ui.painter().rect(caja, 6, pal.fondo, Stroke::new(if con_foco { 1.5 } else { 1.0 }, if con_foco { pal.texto } else { pal.linea }), StrokeKind::Inside);
         // Enter envía; con Mayús, salto de línea. Se mira cómo estaba Mayús en
         // esa pulsación: al escribir rápido ya se soltó cuando toca dibujar.
-        let nombrando = self.pinta_menciones(ui, id, caja);
+        let nombrando = self.pinta_menciones(ui, id, caja) || self.pinta_rapidas(ui, id, caja);
         // ↑ con el cuadro vacío corrige lo último que se escribió.
         if con_foco && self.texto.is_empty() && self.adjuntos.is_empty() && self.editando.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
             let t0 = ahora();
@@ -1612,7 +1635,7 @@ impl Ventana {
         // Enviar, o grabar si no hay nada escrito.
         let puede = !self.texto.trim().is_empty() || !self.adjuntos.is_empty();
         let k = pos2(r.right() - 34.0, r.bottom() - 30.0);
-        let rb = ui.interact(Rect::from_center_size(k, vec2(38.0, 38.0)), ui.scope_id().with("enviar"), Sense::click()).on_hover_text(if puede { "Enviar" } else { "Grabar una nota de voz" }).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let rb = ui.interact(Rect::from_center_size(k, vec2(38.0, 38.0)), ui.scope_id().with("enviar"), Sense::click()).on_hover_text(if puede { "Enviar. Con clic derecho, programar" } else { "Grabar una nota de voz" }).on_hover_cursor(egui::CursorIcon::PointingHand);
         let (f, t) = if puede { (pal.realce, pal.sobre_realce) } else { (if rb.hovered() { pal.linea } else { Color32::TRANSPARENT }, pal.texto) };
         ui.painter().circle(k, 18.0, f, Stroke::new(1.5, if puede { pal.realce } else { pal.linea }));
         if puede {
@@ -1625,6 +1648,8 @@ impl Ventana {
         }
         if puede && (enviar || rb.clicked()) {
             self.envia();
+        } else if puede && rb.secondary_clicked() {
+            self.pide_programar();
         } else if rb.clicked() {
             self.graba(ui.ctx());
         }
@@ -1939,6 +1964,8 @@ impl eframe::App for Ventana {
         self.pregunta_reenvio(&ctx);
         self.pinta_pregunta(&ctx);
         self.pinta_formulario(&ctx);
+        self.pinta_respuesta(&ctx);
+        self.pinta_atrasado(&ctx);
         self.pinta_comandos(&ctx);
         self.pinta_teclado(&ctx);
         self.pinta_gusto(&ctx);

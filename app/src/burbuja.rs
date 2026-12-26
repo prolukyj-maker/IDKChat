@@ -97,6 +97,8 @@ pub enum Accion {
     Escribirle(String),
     /// Tocaron una mención: el número que lleva.
     Quien(String),
+    Destacar(bool),
+    Transcribir,
     /// Pasar a esa tarjeta de un carrusel.
     Hoja(usize),
 }
@@ -169,8 +171,8 @@ pub fn hora_corta(hora: i64) -> String {
     let (tarde, h) = t.hour12();
     format!("{h}:{:02} {}", t.minute(), if tarde { "p. m." } else { "a. m." })
 }
-const DIAS: [&str; 7] = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"];
-const MESES: [&str; 12] = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+pub const DIAS: [&str; 7] = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"];
+pub const MESES: [&str; 12] = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
 
 pub fn dia_largo(hora: i64, ahora: i64) -> String {
     let (d, h) = (local(hora).date_naive(), local(ahora).date_naive());
@@ -272,7 +274,7 @@ impl Fila {
         let util = max - 2.0 * relleno.x;
         let sticker = m.tipo == Tipo::Sticker;
 
-        let etiqueta = format!("{}{}", if m.editado { "editado · " } else { "" }, hora_corta(m.hora));
+        let etiqueta = format!("{}{}{}", if m.destacado { "★ " } else { "" }, if m.editado { "editado · " } else { "" }, hora_corta(m.hora));
         let hora = ui.fonts_mut(|f| f.layout_no_wrap(etiqueta, tema::normal(10.5), Color32::PLACEHOLDER));
         // Espacio para las marcas de entrega.
         let ancho_hora = hora.size().x + if m.mio && m.tipo != Tipo::Eliminado { 21.0 } else { 0.0 };
@@ -314,9 +316,10 @@ impl Fila {
             Tipo::Desconocido => "Mensaje no compatible todavía".to_owned(),
             Tipo::Contacto => format!("Contacto: {}", m.texto),
             Tipo::Interactivo if m.texto.is_empty() => m.tipo.resumen().to_owned(),
+            Tipo::Voz | Tipo::Audio if m.texto.is_empty() => m.transcrito.clone(),
             _ => m.texto.clone(),
         };
-        let aviso = matches!(m.tipo, Tipo::Eliminado | Tipo::UnaVez | Tipo::Desconocido);
+        let aviso = matches!(m.tipo, Tipo::Eliminado | Tipo::UnaVez | Tipo::Desconocido) || (matches!(m.tipo, Tipo::Voz | Tipo::Audio) && m.texto.is_empty());
         let (mut enl, mut menciones) = (vec![], vec![]);
         let ancho_texto = medio.filter(|_| detalle.is_none() && !sticker).map(|x| x.x).unwrap_or(util);
         let texto = (!cuerpo.is_empty()).then(|| {
@@ -776,6 +779,9 @@ pub fn opciones(m: &Mensaje) -> Vec<(String, Accion)> {
     op(archivo && m.archivo.is_some(), "Abrir con otra app", Accion::Abrir);
     op(archivo && m.archivo.is_some(), "Guardar en Descargas", Accion::GuardarComo);
     op(archivo && m.archivo.is_none(), "Descargar", Accion::Descargar);
+    op(m.tipo != Tipo::Eliminado, if m.destacado { "Quitar de destacados" } else { "Destacar" }, Accion::Destacar(!m.destacado));
+    op(matches!(m.tipo, Tipo::Voz | Tipo::Audio) && m.archivo.is_some(), if m.transcrito.is_empty() { "Pasar a texto" } else { "Pasar a texto otra vez" }, Accion::Transcribir);
+    op(!m.transcrito.is_empty(), "Copiar la transcripción", Accion::Copiar(m.transcrito.clone()));
     op(!m.mi_reaccion.is_empty(), "Quitar mi reacción", Accion::Reaccionar(String::new()));
     op(m.mio && m.entrega == Entrega::Fallo, "Reintentar envío", Accion::Reintentar);
     op(m.mio && m.tipo != Tipo::Eliminado && m.entrega != Entrega::Pendiente, if m.entrega == Entrega::Fallo { "Descartar" } else { "Eliminar para todos" }, Accion::Eliminar);

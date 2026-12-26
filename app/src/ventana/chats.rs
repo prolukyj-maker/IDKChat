@@ -146,6 +146,7 @@ impl Ventana {
         match &c.pagina {
             Pagina::Grupo(chat) => self.motor.manda(Orden::Grupo { chat: chat.clone() }),
             Pagina::Renombrar(chat) => c.buscar = self.nombre_de(chat),
+            Pagina::Destacados => self.motor.manda(Orden::Destacados),
             _ => {}
         }
         self.comandos = Some(c);
@@ -161,6 +162,12 @@ impl Ventana {
             Pagina::Agregar(_) => "A quién agregar".into(),
             Pagina::Renombrar(_) => "Nombre del grupo".into(),
             Pagina::Interes(j) => format!("De qué avisa {}", self.nombre_de(j)),
+            Pagina::Respuestas => "Respuestas rápidas".into(),
+            Pagina::Destacados => "Buscar en los destacados".into(),
+            Pagina::Programados => "Mensajes programados".into(),
+            Pagina::Programado(_) => "Qué hacer con ese mensaje".into(),
+            Pagina::Programar(_) => "Cuándo: «mañana 8:30», «en 2 horas», «lunes 9»".into(),
+            Pagina::Dictado => "Notas de voz a texto".into(),
             Pagina::Avisos => "Notificaciones".into(),
             Pagina::Pausa => "Cuánto calla un grupo después de avisar".into(),
             Pagina::Horario => "Escribe el horario, por ejemplo «22:30 a 7»".into(),
@@ -207,6 +214,7 @@ impl Ventana {
     pub(super) fn entradas_pagina(&self, c: &Comandos) -> Option<Vec<Entrada>> {
         Some(match &c.pagina {
             Pagina::Todo | Pagina::Mensaje => return None,
+            Pagina::Respuestas | Pagina::Destacados | Pagina::Programados | Pagina::Programado(_) | Pagina::Programar(_) | Pagina::Dictado => self.entradas_comodas(c),
             Pagina::Chat(j) => {
                 let mut v = self.entradas_chat(j);
                 if *j == self.charla.jid {

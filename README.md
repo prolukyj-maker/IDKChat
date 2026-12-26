@@ -70,6 +70,16 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 - **Menciones:** con el nombre del contacto, el de su perfil o su teléfono; de
   quien no se sabe nada dice «Participante» hasta averiguarlo. Tócalas para ver
   la foto o escribirle. Si te nombran a ti, el mensaje lleva una banda al lado.
+- **Respuestas rápidas:** guarda textos en el menú y escribe `/` y su atajo: el
+  primer Enter lo cambia por el texto y el segundo lo envía.
+- **Destacados:** D con un mensaje elegido, o clic derecho; Ctrl+Mayús+S abre la
+  lista. Son solo de este equipo, no se ven en el teléfono.
+- **Programar** (Ctrl+Mayús+P o clic derecho en enviar): «mañana 8:30», «en 2
+  horas», «lunes 9». Sale si IDKChat está abierto, aunque sea sin ventana. Si se
+  pasó por más de 10 minutos, pregunta antes. En el menú se cambian y cancelan.
+- **Notas de voz a texto:** T con una nota elegida. Usa el `whisper-cli` de
+  whisper.cpp y un modelo que ya tengas; se eligen en la paleta («Notas de voz a
+  texto»). No descarga nada y el audio no sale del equipo.
 - **Mensajes especiales:** botones, listas y carruseles se pueden usar; en las
   encuestas se vota y se ve quién eligió qué; las ubicaciones se abren en el mapa
   y a los contactos se les escribe. Las páginas HTML se abren en el navegador,
@@ -93,6 +103,7 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 
 - `ffmpeg`, y `pacat`/`parec` (vienen con `libpulse`) o `pw-cat`: audio, video
   y notas de voz.
+- `whisper-cli`, opcional, para pasar notas de voz a texto.
 - `noto-fonts-emoji` para emojis a color y `noto-fonts`, `noto-fonts-cjk` para
   otras escrituras. Sin ellas se usa lo que haya.
 
@@ -109,12 +120,15 @@ los atajos; **Ctrl+K** abre la paleta de comandos, que también busca chats.
 - **Moverse:** Ctrl+L va a los chats, Ctrl+↑ a los mensajes y Ctrl+↓ a escribir;
   F6 pasa de una zona a otra. Con ↑ ↓ se elige y con Enter se abre.
 - **Con un mensaje elegido:** R responde, X reacciona (1 a 6, las de siempre),
-  E edita, F reenvía, C copia, G guarda, Q va a lo citado, Supr elimina y M
-  enseña todo lo que se puede hacer.
+  E edita, F reenvía, C copia, G guarda, Q va a lo citado, D destaca,
+  T pasa a texto, Supr elimina y M enseña todo lo que se puede hacer.
 - **Escribir:** Enter envía, Mayús+Enter baja de línea, ↑ corrige lo último,
-  Ctrl+O adjunta, Ctrl+E emojis, Ctrl+Mayús+E stickers, Ctrl+R graba.
+  Ctrl+O adjunta, Ctrl+E emojis, Ctrl+Mayús+E stickers, Ctrl+R graba,
+  Ctrl+Mayús+P programa y `/atajo` pone una respuesta rápida.
 - **Chats:** Alt+↑/↓ cambia de chat, Alt+Mayús+↓ va al siguiente sin leer,
   Ctrl+F busca en el chat y Ctrl+Mayús+F en todos.
+- **De todo:** Ctrl+, personaliza, Ctrl+Mayús+S abre los destacados, Ctrl+Mayús+D
+  calla los avisos una hora y Ctrl+Mayús+L bloquea la ventana.
 - **Tamaño:** Ctrl++ y Ctrl+- agrandan y achican todo; Ctrl+0 lo deja normal.
 - **Esc** siempre vuelve un paso atrás.
 

@@ -234,6 +234,11 @@ impl Memoria {
             Evento::Foto { jid, archivo } => {
                 self.fotos.insert(jid, archivo);
             }
+            Evento::Atrasado(p) => {
+                let n = self.chats.iter().find(|c| c.jid == p.chat).map_or_else(|| idkchat_motor::nombre_de_jid(&p.chat), |c| c.nombre.clone());
+                self.avisador.oculto = self.cerrojo.cerrado(Momento::ya());
+                self.avisador.atrasado(&self.aj, &n);
+            }
             Evento::Sincronizando(p) => self.sincronizando = p,
             _ => {}
         }
