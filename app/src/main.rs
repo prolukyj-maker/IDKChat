@@ -4,8 +4,9 @@
 //!   idkchat --demo     chats inventados, sin WhatsApp
 //!   idkchat --datos X  usa otra carpeta de datos
 //!   idkchat --oculto   sin ventana, solo en la bandeja
+//!   idkchat --version  dice cuál es, sin abrir nada
 
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod ajustes;
 mod arrastre;
@@ -60,9 +61,13 @@ fn main() -> eframe::Result {
         match x.to_str() {
             Some("--demo") => demo = true,
             Some("--oculto") => oculto = true,
+            Some("--version") => {
+                println!("IDKChat {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             Some("--datos") => datos = a.next().map(PathBuf::from).unwrap_or(datos),
             _ => {
-                eprintln!("Uso: idkchat [--demo] [--oculto] [--datos CARPETA]");
+                eprintln!("Uso: idkchat [--demo] [--oculto] [--datos CARPETA] [--version]");
                 return Ok(());
             }
         }

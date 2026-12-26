@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, PartialEq)]
 pub enum Suceso {
     /// Hay algo encima de la ventana que se puede soltar.
@@ -15,6 +16,7 @@ pub enum Suceso {
 }
 
 /// Rutas locales de una lista `text/uri-list`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn rutas(t: &str) -> Vec<PathBuf> {
     t.lines()
         .filter_map(|l| {

@@ -19,6 +19,7 @@ use std::time::Duration;
 
 /// Lo que llega de fuera de la ventana: la bandeja, un aviso u otra copia del
 /// programa que se intentó abrir.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Recado {
     Abrir,
@@ -36,6 +37,10 @@ pub enum Recado {
     /// Solo para despertar: el motor tiene algo.
     Motor,
 }
+
+/// Seguir sin ventana solo sirve donde hay bandeja y avisos. Donde todavía no
+/// los hay, quedaría un programa escondido del que nadie se entera.
+pub const SE_PUEDE: bool = cfg!(any(target_os = "linux", test));
 
 /// Qué viene después de esperar sin ventana.
 #[derive(Debug, PartialEq)]
@@ -124,7 +129,7 @@ impl Memoria {
     /// Cerrar la ventana deja el programa andando. Sin cuenta vinculada no
     /// habría nada que esperar.
     pub fn sigue(&self) -> bool {
-        !self.salir && self.aj.segundo_plano && !matches!(self.conexion, Conexion::SinVincular { .. })
+        SE_PUEDE && !self.salir && self.aj.segundo_plano && !matches!(self.conexion, Conexion::SinVincular { .. })
     }
 
     /// Sin ventana: se duerme hasta que haya que abrir una o salir.

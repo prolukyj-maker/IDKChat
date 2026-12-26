@@ -205,7 +205,7 @@ mod pruebas {
     fn abre(modo: tema::Modo) -> (Harness<'static, Responde>, Rc<RefCell<Option<Memoria>>>) {
         let casa: Rc<RefCell<Option<Memoria>>> = Default::default();
         let c = casa.clone();
-        let mut h = Harness::builder().with_size(TAM).build_eframe(move |cc| {
+        let mut h = tema::banco().with_size(TAM).build_eframe(move |cc| {
             let mut m = Memoria::nueva(Motor::demo(), Default::default());
             (m.aj.avisar, m.aj.modo) = (false, modo);
             Responde::nueva(cc, m, c, Sigue::Responde(Recibido { chat: MORA.into(), titulo: "Mora".into(), texto: "¿Vienes al mirador? Llevo la cámara, las luces y algo de comer, pero falta quien cargue el trípode hasta arriba".into(), cuantos: 1, tuyos: 0 }))
@@ -243,7 +243,7 @@ mod pruebas {
         for solo_leer in [false, true] {
             let casa: Rc<RefCell<Option<Memoria>>> = Default::default();
             let c = casa.clone();
-            let mut h = Harness::builder().with_size(TAM).build_eframe(move |cc| {
+            let mut h = tema::banco().with_size(TAM).build_eframe(move |cc| {
                 let mut m = Memoria::nueva(Motor::demo(), Default::default());
                 m.cerrojo.pon("clave", Vale::Cada, Momento::ya()).unwrap();
                 m.cerrojo.cierra();

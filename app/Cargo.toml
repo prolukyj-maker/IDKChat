@@ -28,6 +28,10 @@ getrandom = "0.4"
 zeroize = "1"
 env_logger = { version = "0.11", default-features = false }
 
+[build-dependencies]
+# El icono y la versión dentro del .exe. En los demás sistemas no hace nada.
+winresource = { version = "0.1", default-features = false }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }

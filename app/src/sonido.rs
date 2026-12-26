@@ -334,7 +334,7 @@ impl Grabacion {
         ]
         .into_iter()
         .find(|x| hay(x.0))
-        .ok_or("Para grabar falta parec o pw-cat")?;
+        .ok_or(if cfg!(windows) { "En Windows todavía no se graban notas de voz" } else { "Para grabar falta parec o pw-cat" })?;
         let mut mic = Hijo(silencioso(Command::new(prog).args(args).stdin(Stdio::null()).stdout(Stdio::piped())).spawn().map_err(|e| format!("{prog}: {e}"))?);
         let mut oye = mic.0.stdout.take().ok_or("micrófono sin salida")?;
         let mut c = Command::new("ffmpeg");

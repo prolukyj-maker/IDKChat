@@ -816,7 +816,7 @@ impl Ventana {
                 self.pide(ui.ctx(), crate::atajos::Cosa::Avisos);
                 ui.close();
             }
-            if ui.add(b(if self.aj.segundo_plano { "Seguir al cerrar: sí" } else { "Seguir al cerrar: no" })).clicked() {
+            if crate::fondo::SE_PUEDE && ui.add(b(if self.aj.segundo_plano { "Seguir al cerrar: sí" } else { "Seguir al cerrar: no" })).clicked() {
                 self.pide(ui.ctx(), crate::atajos::Cosa::SegundoPlano);
                 ui.close();
             }

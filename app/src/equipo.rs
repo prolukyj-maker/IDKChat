@@ -1,7 +1,9 @@
 //! Lo que le pasa al equipo y nos importa: que se suspenda o que se bloquee la
 //! pantalla. El sistema lo cuenta por D-Bus; mientras tanto, los hilos duermen.
 
-use crate::fondo::{Buzon, Recado};
+use crate::fondo::Buzon;
+#[cfg(target_os = "linux")]
+use crate::fondo::Recado;
 
 #[cfg(not(target_os = "linux"))]
 pub fn vigila(_: Buzon) {}

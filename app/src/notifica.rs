@@ -17,6 +17,7 @@ const VARIOS: &str = "";
 /// Los avisos a la vista: de cada chat, su número y lo último que llegó.
 type Vivos = Arc<Mutex<HashMap<String, (u32, Recibido)>>>;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone)]
 pub struct Notifica {
     /// Por dónde se cuenta lo que la persona tocó.
@@ -104,7 +105,10 @@ impl Notifica {
         });
     }
     #[cfg(not(target_os = "linux"))]
-    pub fn dice(&self, _: &str, _: &str) {}
+    pub fn dice(&self, _titulo: &str, _texto: &str) {
+        #[cfg(test)]
+        self.anota(_titulo, _texto);
+    }
 
     #[cfg(test)]
     fn anota(&self, titulo: &str, texto: &str) {
@@ -182,7 +186,13 @@ impl Notifica {
         });
     }
     #[cfg(not(target_os = "linux"))]
-    fn pon(&self, _: String, _: String, _: Recibido, _: Option<PathBuf>) {}
+    fn pon(&self, _titulo: String, _texto: String, _r: Recibido, _: Option<PathBuf>) {
+        #[cfg(test)]
+        {
+            self.vivos.lock().unwrap().insert(_r.chat.clone(), (0, _r));
+            self.anota(&_titulo, &_texto);
+        }
+    }
 
     /// Quita el aviso de ese chat, si sigue a la vista.
     #[cfg(target_os = "linux")]
@@ -209,7 +219,10 @@ impl Notifica {
         });
     }
     #[cfg(not(target_os = "linux"))]
-    fn quita(&self, _: &str) {}
+    fn quita(&self, _chat: &str) {
+        #[cfg(test)]
+        self.vivos.lock().unwrap().remove(_chat);
+    }
 }
 
 /// Los avisos con sus reglas. Pasa de una ventana a otra y al segundo plano,

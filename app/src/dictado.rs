@@ -86,6 +86,7 @@ impl Turno {
 }
 
 fn privada(d: &Path) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
@@ -119,6 +120,7 @@ pub fn es_modelo(r: &Path) -> bool {
 
 #[cfg(test)]
 pub mod pruebas {
+    #[cfg(unix)]
     use super::*;
 
     /// Un whisper de mentira: comprueba que le llega el audio que espera.

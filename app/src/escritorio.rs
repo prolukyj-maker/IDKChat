@@ -129,6 +129,8 @@ mod pruebas {
         }
     }
 
+    // Son los de Linux: en Windows no se pregunta así.
+    #[cfg(not(windows))]
     #[test]
     fn cada_escritorio_lo_escribe_distinto() {
         let casa = Path::new("/home/x");

@@ -656,6 +656,7 @@ impl Ventana {
                         Cosa::Muestra => Some(self.aj.muestra.dicho()),
                         Cosa::Clave => sino(self.cerrojo.puesto()),
                         Cosa::Callar => sino(self.aj.callado().is_some()),
+                        Cosa::SegundoPlano if !crate::fondo::SE_PUEDE => continue,
                         Cosa::SegundoPlano => sino(self.aj.segundo_plano),
                         Cosa::InicioSolo => match crate::instancia::inicia_solo() {
                             None => continue,

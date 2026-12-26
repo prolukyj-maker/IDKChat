@@ -14,16 +14,45 @@ pub enum Llegada {
 }
 
 pub struct Instancia {
-    #[cfg(unix)]
-    oye: Option<std::os::unix::net::UnixListener>,
+    oye: Option<Oido>,
     /// El candado se suelta solo si el programa muere: no quedan restos.
     _candado: std::fs::File,
     enchufe: PathBuf,
 }
 
+/// Donde no hay enchufes de Unix se usa un puerto que solo se ve desde este
+/// equipo, y su número queda anotado en el archivo del enchufe.
+#[cfg(unix)]
+type Oido = std::os::unix::net::UnixListener;
+#[cfg(not(unix))]
+type Oido = std::net::TcpListener;
+
+#[cfg(unix)]
+fn pon_oido(enchufe: &Path) -> std::io::Result<Oido> {
+    Oido::bind(enchufe)
+}
+#[cfg(not(unix))]
+fn pon_oido(enchufe: &Path) -> std::io::Result<Oido> {
+    let o = Oido::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    std::fs::write(enchufe, o.local_addr()?.port().to_string())?;
+    Ok(o)
+}
+
+#[cfg(unix)]
+fn toca(enchufe: &Path) -> std::io::Result<()> {
+    std::os::unix::net::UnixStream::connect(enchufe).map(drop)
+}
+#[cfg(not(unix))]
+fn toca(enchufe: &Path) -> std::io::Result<()> {
+    let p: u16 = std::fs::read_to_string(enchufe)?.trim().parse().map_err(std::io::Error::other)?;
+    std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, p)).map(drop)
+}
+
 /// `datos` distingue unas copias de otras.
 pub fn llega(dir: &Path, datos: &Path) -> std::io::Result<Llegada> {
     use std::hash::{Hash, Hasher};
+    // La primera vez, y con la demostración, puede no estar.
+    std::fs::create_dir_all(dir)?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::path::absolute(datos)?.hash(&mut h);
     let base = dir.join(format!("idkchat-{:016x}", h.finish()));
@@ -31,13 +60,9 @@ pub fn llega(dir: &Path, datos: &Path) -> std::io::Result<Llegada> {
     let enchufe = base.with_extension("sock");
     match candado.try_lock() {
         Ok(()) => {
-            #[cfg(unix)]
-            let oye = {
-                let _ = std::fs::remove_file(&enchufe);
-                Some(std::os::unix::net::UnixListener::bind(&enchufe)?)
-            };
+            let _ = std::fs::remove_file(&enchufe);
+            let oye = Some(pon_oido(&enchufe)?);
             Ok(Llegada::Primera(Instancia {
-                #[cfg(unix)]
                 oye,
                 _candado: candado,
                 enchufe,
@@ -51,28 +76,22 @@ pub fn llega(dir: &Path, datos: &Path) -> std::io::Result<Llegada> {
     }
 }
 
-#[cfg(unix)]
 fn llama(enchufe: &Path) -> std::io::Result<()> {
     // La otra puede estar todavía arrancando.
     let mut r = Ok(());
     for _ in 0..20 {
-        match std::os::unix::net::UnixStream::connect(enchufe) {
-            Ok(_) => return Ok(()),
+        match toca(enchufe) {
+            Ok(()) => return Ok(()),
             Err(e) => r = Err(e),
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     r
 }
-#[cfg(not(unix))]
-fn llama(_: &Path) -> std::io::Result<()> {
-    Ok(())
-}
 
 impl Instancia {
     /// Desde ahora, abrir otra copia muestra esta.
     pub fn atiende(&mut self, buzon: Buzon) {
-        #[cfg(unix)]
         if let Some(o) = self.oye.take() {
             std::thread::spawn(move || {
                 // No se lee nada: conectarse ya es el recado.
@@ -81,8 +100,6 @@ impl Instancia {
                 }
             });
         }
-        #[cfg(not(unix))]
-        let _ = (buzon, Recado::Abrir);
     }
 }
 impl Drop for Instancia {
@@ -140,7 +157,9 @@ mod pruebas {
 
     #[test]
     fn la_segunda_llama_a_la_primera() {
-        let d = tempfile::tempdir().unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let d = tempfile::Builder::new().tempdir_in(t.path()).unwrap();
+        std::fs::remove_dir(d.path()).unwrap();
         let datos = d.path().join("datos");
         let Llegada::Primera(mut a) = llega(d.path(), &datos).unwrap() else { panic!("no había otra") };
         let m = crate::fondo::Memoria::nueva(idkchat_motor::Motor::demo(), Default::default());
