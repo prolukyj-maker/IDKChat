@@ -1,0 +1,6 @@
+- [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust), MIT, © João Lucas de Oliveira Lopes.
+- [egui y eframe](https://github.com/emilk/egui), MIT o Apache-2.0.
+- [Inter](https://rsms.me/inter/) y [Shippori Mincho](https://github.com/fontdasu/ShipporiMincho), SIL Open Font License 1.1.
+- Noto Sans Math, Symbols y Symbols 2, © The Noto Project Authors, SIL Open Font License 1.1.
+- Nombres de emojis en español: [emojibase](https://github.com/milesj/emojibase), MIT, con datos de Unicode CLDR.
+- Las demás dependencias están en `Cargo.lock`; `cargo install cargo-about` genera sus licencias completas.

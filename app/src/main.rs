@@ -1,0 +1,68 @@
+//! IDKChat en Rust.
+//!
+//!   idkchat            abre la app
+//!   idkchat --demo     chats inventados, sin WhatsApp
+//!   idkchat --datos X  usa otra carpeta de datos
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod arrastre;
+mod burbuja;
+mod formato;
+mod imagenes;
+mod notifica;
+mod paneles;
+mod portapapeles;
+mod sonido;
+mod tema;
+mod ventana;
+
+use eframe::egui;
+use idkchat_motor::Motor;
+use std::path::PathBuf;
+
+fn carpeta() -> PathBuf {
+    let casa = || std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(casa).join("idkchat-rs")
+    } else {
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| casa().join(".local/share")).join("idkchat-rs")
+    }
+}
+
+fn main() -> eframe::Result {
+    // Los avisos de la librería pueden llevar números: solo con RUST_LOG.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off")).init();
+    let mut datos = carpeta();
+    let mut demo = false;
+    let mut a = std::env::args_os().skip(1);
+    while let Some(x) = a.next() {
+        match x.to_str() {
+            Some("--demo") => demo = true,
+            Some("--datos") => datos = a.next().map(PathBuf::from).unwrap_or(datos),
+            _ => {
+                eprintln!("Uso: idkchat [--demo] [--datos CARPETA]");
+                return Ok(());
+            }
+        }
+    }
+    let motor = if demo {
+        Motor::demo()
+    } else {
+        match Motor::iniciar(datos.clone()) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("No se pudo usar {}: {e}", datos.display());
+                std::process::exit(1);
+            }
+        }
+    };
+    let icono = image::load_from_memory(include_bytes!("../recursos/icono.png")).map(|i| i.into_rgba8()).ok().map(|i| egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() });
+    let mut v = egui::ViewportBuilder::default().with_title("IDKChat").with_app_id("idkchat").with_inner_size([1080.0, 720.0]).with_min_inner_size([420.0, 420.0]).with_drag_and_drop(true);
+    if let Some(i) = icono {
+        v = v.with_icon(i);
+    }
+    let op = eframe::NativeOptions { viewport: v, renderer: eframe::Renderer::Glow, ..Default::default() };
+    let ajustes = (!demo).then(|| datos.join("ventana.json"));
+    eframe::run_native("idkchat", op, Box::new(move |cc| Ok(Box::new(ventana::Ventana::nueva(cc, motor, ajustes)))))
+}

@@ -1,0 +1,133 @@
+//! Motor de IDKChat: WhatsApp por debajo, órdenes y eventos por arriba.
+//!
+//! La ventana solo usa [`Motor`], [`Orden`] y [`Evento`]. Todo lo que conoce
+//! a whatsapp-rust está en `conexion.rs` y `decodifica.rs`: si algún día se
+//! cambia la librería por un fork propio, se toca ahí y nada más.
+
+mod conexion;
+mod decodifica;
+pub mod demo;
+mod externo;
+pub mod historial;
+pub mod modelo;
+
+pub use modelo::*;
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc as cola;
+
+/// Aviso para que la ventana se vuelva a dibujar.
+pub type Despierta = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct Emisor {
+    tx: Sender<Evento>,
+    despierta: Arc<Mutex<Option<Despierta>>>,
+}
+
+impl Emisor {
+    pub(crate) fn manda(&self, e: Evento) {
+        if self.tx.send(e).is_ok()
+            && let Some(f) = self.despierta.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        {
+            f();
+        }
+    }
+}
+
+/// Nombre de archivo estable a partir de su contenido o de un JID.
+pub(crate) fn huella(d: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(d).iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+pub struct Motor {
+    carpeta: PathBuf,
+    ordenes: cola::UnboundedSender<Orden>,
+    eventos: Receiver<Evento>,
+    despierta: Arc<Mutex<Option<Despierta>>>,
+    hilo: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Motor {
+    /// Arranca con los datos en `carpeta` (se crea si no existe).
+    pub fn iniciar(carpeta: PathBuf) -> std::io::Result<Motor> {
+        crear_privada(&carpeta)?;
+        let c = carpeta.clone();
+        Ok(Self::con(c, move |tx, rx| {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("motor").enable_all().build().expect("no se pudo crear el entorno asíncrono");
+            rt.block_on(conexion::corre(carpeta, tx, rx));
+            rt.shutdown_timeout(Duration::from_secs(2));
+        }))
+    }
+
+    /// Motor de mentira con chats inventados: para ver la ventana sin cuenta.
+    pub fn demo() -> Motor {
+        let dir = std::env::temp_dir().join(format!("idkchat-demo-{}", std::process::id()));
+        let _ = crear_privada(&dir);
+        let d = dir.clone();
+        Self::con(dir, move |tx, rx| demo::corre(d, tx, rx))
+    }
+
+    fn con(carpeta: PathBuf, f: impl FnOnce(Emisor, cola::UnboundedReceiver<Orden>) + Send + 'static) -> Motor {
+        let (ordenes, rx) = cola::unbounded_channel();
+        let (tx, eventos) = channel();
+        let despierta = Arc::new(Mutex::new(None));
+        let emisor = Emisor { tx, despierta: despierta.clone() };
+        let hilo = std::thread::Builder::new().name("motor".into()).spawn(move || f(emisor, rx)).expect("no se pudo crear el hilo del motor");
+        Motor { carpeta, ordenes, eventos, despierta, hilo: Some(hilo) }
+    }
+
+    /// Dónde dejar capturas pegadas y grabaciones antes de enviarlas. Se
+    /// borran junto con su mensaje.
+    pub fn carpeta_envios(&self) -> PathBuf {
+        let c = self.carpeta.join("medios").join("enviados");
+        let _ = crear_privada(&c);
+        c
+    }
+    pub fn al_recibir(&self, f: Despierta) {
+        *self.despierta.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+    pub fn manda(&self, o: Orden) {
+        let _ = self.ordenes.send(o);
+    }
+    pub fn siguiente(&self) -> Option<Evento> {
+        self.eventos.try_recv().ok()
+    }
+    /// Espera un evento; para pruebas y programas sin ventana.
+    pub fn espera(&self, t: Duration) -> Option<Evento> {
+        self.eventos.recv_timeout(t).ok()
+    }
+}
+
+impl Drop for Motor {
+    fn drop(&mut self) {
+        let _ = self.ordenes.send(Orden::Salir);
+        if let Some(h) = self.hilo.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Crea la carpeta con acceso solo para el usuario.
+pub(crate) fn crear_privada(c: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(c)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(c, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn ahora() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Por ahora: personas y grupos. Estados, canales y difusiones, más adelante.
+pub(crate) fn chat_admitido(jid: &str) -> bool {
+    matches!(jid.split_once('@'), Some((u, "s.whatsapp.net" | "lid" | "g.us")) if !u.is_empty() && u != "0")
+}

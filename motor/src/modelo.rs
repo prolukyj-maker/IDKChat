@@ -1,0 +1,288 @@
+//! Lo que comparten el motor y la ventana. Aquí no hay ningún tipo de
+//! whatsapp-rust: la ventana no sabe qué librería hay debajo.
+
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Tipo {
+    #[default]
+    Texto,
+    Imagen,
+    Video,
+    Gif,
+    Audio,
+    Voz,
+    Sticker,
+    Documento,
+    Contacto,
+    Ubicacion,
+    Encuesta,
+    /// Botones, listas, HTML Rich y otros que todavía solo muestran su texto.
+    Interactivo,
+    UnaVez,
+    Eliminado,
+    Desconocido,
+}
+
+impl Tipo {
+    pub const TODOS: [Tipo; 15] = [
+        Tipo::Texto,
+        Tipo::Imagen,
+        Tipo::Video,
+        Tipo::Gif,
+        Tipo::Audio,
+        Tipo::Voz,
+        Tipo::Sticker,
+        Tipo::Documento,
+        Tipo::Contacto,
+        Tipo::Ubicacion,
+        Tipo::Encuesta,
+        Tipo::Interactivo,
+        Tipo::UnaVez,
+        Tipo::Eliminado,
+        Tipo::Desconocido,
+    ];
+    /// Clave que se guarda en la base: no cambiar las existentes.
+    pub fn clave(self) -> &'static str {
+        match self {
+            Tipo::Texto => "texto",
+            Tipo::Imagen => "imagen",
+            Tipo::Video => "video",
+            Tipo::Gif => "gif",
+            Tipo::Audio => "audio",
+            Tipo::Voz => "voz",
+            Tipo::Sticker => "sticker",
+            Tipo::Documento => "documento",
+            Tipo::Contacto => "contacto",
+            Tipo::Ubicacion => "ubicacion",
+            Tipo::Encuesta => "encuesta",
+            Tipo::Interactivo => "interactivo",
+            Tipo::UnaVez => "una_vez",
+            Tipo::Eliminado => "eliminado",
+            Tipo::Desconocido => "desconocido",
+        }
+    }
+    pub fn de_clave(c: &str) -> Tipo {
+        Tipo::TODOS.into_iter().find(|t| t.clave() == c).unwrap_or(Tipo::Desconocido)
+    }
+    pub fn tiene_archivo(self) -> bool {
+        matches!(
+            self,
+            Tipo::Imagen | Tipo::Video | Tipo::Gif | Tipo::Audio | Tipo::Voz | Tipo::Sticker | Tipo::Documento
+        )
+    }
+    /// Cómo se nombra en la lista de chats cuando el mensaje no trae texto.
+    pub fn resumen(self) -> &'static str {
+        match self {
+            Tipo::Texto => "",
+            Tipo::Imagen => "Foto",
+            Tipo::Video => "Video",
+            Tipo::Gif => "GIF",
+            Tipo::Audio => "Audio",
+            Tipo::Voz => "Nota de voz",
+            Tipo::Sticker => "Sticker",
+            Tipo::Documento => "Documento",
+            Tipo::Contacto => "Contacto",
+            Tipo::Ubicacion => "Ubicación",
+            Tipo::Encuesta => "Encuesta",
+            Tipo::Interactivo => "Mensaje interactivo",
+            Tipo::UnaVez => "Mensaje de una sola vista",
+            Tipo::Eliminado => "Mensaje eliminado",
+            Tipo::Desconocido => "Mensaje no compatible todavía",
+        }
+    }
+}
+
+/// Estado de un mensaje propio. El orden importa: solo avanza.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Entrega {
+    Fallo = 0,
+    #[default]
+    Pendiente = 1,
+    Enviado = 2,
+    Entregado = 3,
+    Leido = 4,
+}
+
+impl Entrega {
+    pub fn de(n: i64) -> Entrega {
+        match n {
+            0 => Entrega::Fallo,
+            1 => Entrega::Pendiente,
+            2 => Entrega::Enviado,
+            3 => Entrega::Entregado,
+            _ => Entrega::Leido,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Medio {
+    pub mime: String,
+    pub nombre: String,
+    pub ancho: u32,
+    pub alto: u32,
+    pub segundos: u32,
+    pub bytes: u64,
+    pub animado: bool,
+    /// Forma de una nota de voz: 64 alturas de 0 a 100.
+    pub onda: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cita {
+    pub id: String,
+    pub autor: String,
+    pub texto: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mensaje {
+    pub chat: String,
+    pub id: String,
+    /// JID de quien escribe, tal como llegó (los grupos usan @lid).
+    pub autor: String,
+    pub mio: bool,
+    /// Segundos Unix.
+    pub hora: i64,
+    pub tipo: Tipo,
+    pub texto: String,
+    pub medio: Option<Medio>,
+    pub cita: Option<Cita>,
+    pub editado: bool,
+    pub entrega: Entrega,
+    /// Segundos Unix en que desaparece; 0 = nunca.
+    pub caduca: i64,
+    /// Miniatura JPEG que viene dentro del mensaje.
+    pub mini: Vec<u8>,
+    /// Archivo ya descargado.
+    pub archivo: Option<PathBuf>,
+    /// Emoji y cuántas personas lo pusieron.
+    pub reacciones: Vec<(String, u32)>,
+    /// El que puse yo; vacío si ninguno.
+    pub mi_reaccion: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Chat {
+    pub jid: String,
+    pub nombre: String,
+    pub grupo: bool,
+    pub hora: i64,
+    pub resumen: String,
+    pub ultimo_mio: bool,
+    pub ultima_entrega: Entrega,
+    pub sin_leer: u32,
+    pub fijado: bool,
+    pub silenciado: bool,
+    pub archivado: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum Conexion {
+    #[default]
+    Iniciando,
+    /// Falta vincular: contenido del QR vigente.
+    SinVincular {
+        qr: Option<String>,
+    },
+    Conectando,
+    Conectado,
+    /// Con el motivo, para mostrarlo tal cual.
+    Desconectado(String),
+}
+
+/// Lo que la ventana le pide al motor.
+#[derive(Clone, Debug)]
+pub enum Orden {
+    /// Número con código de país, solo dígitos.
+    PedirCodigo(String),
+    Chats,
+    Abrir { chat: String },
+    Anteriores { chat: String, antes_de: (i64, String) },
+    /// Pide al teléfono mensajes más viejos que los guardados.
+    PedirAlTelefono { chat: String },
+    /// `menciones`: JID de las personas nombradas con @ en el texto.
+    Texto { chat: String, texto: String, cita: Option<String>, menciones: Vec<String> },
+    Archivo { chat: String, ruta: PathBuf, texto: String, cita: Option<String> },
+    /// Una grabación en Ogg/Opus.
+    Voz { chat: String, ruta: PathBuf, segundos: u32, onda: Vec<u8>, cita: Option<String> },
+    Sticker { chat: String, ruta: PathBuf, cita: Option<String> },
+    Editar { chat: String, id: String, texto: String, menciones: Vec<String> },
+    Reenviar { chat: String, id: String, a: Vec<String> },
+    Reintentar { chat: String, id: String },
+    Reaccionar { chat: String, id: String, emoji: String },
+    EliminarParaTodos { chat: String, id: String },
+    Descargar { chat: String, id: String },
+    Foto { jid: String },
+    /// La foto de perfil completa, para verla en grande.
+    FotoGrande { jid: String },
+    /// Abre el chat cargando desde un poco antes de ese mensaje.
+    AbrirEn { chat: String, id: String },
+    Siguientes { chat: String, despues_de: (i64, String) },
+    Buscar { texto: String, chat: Option<String> },
+    Miembros { chat: String },
+    /// Comprueba un número y abre su chat.
+    NuevoChat { numero: String },
+    Stickers,
+    GuardarSticker { chat: String, id: String },
+    QuitarSticker { ruta: PathBuf },
+    /// El chat abierto se está viendo con la ventana en primer plano.
+    Leido { chat: String },
+    Escribiendo { chat: String, si: bool },
+    /// La ventana ganó o perdió el foco.
+    Foco(bool),
+    Desvincular,
+    Salir,
+}
+
+/// Lo que el motor le cuenta a la ventana.
+#[derive(Clone, Debug)]
+pub enum Evento {
+    Conexion(Conexion),
+    /// Código de ocho letras para escribir en el teléfono.
+    Codigo(String),
+    Yo { jid: String, nombre: String },
+    Chats(Vec<Chat>),
+    /// Página de mensajes, del más viejo al más nuevo.
+    Pagina { chat: String, mensajes: Vec<Mensaje>, anteriores: bool, hay_mas: bool },
+    /// Mensaje nuevo o versión nueva de uno que ya estaba.
+    Mensaje(Box<Mensaje>),
+    /// Acaba de llegar algo que vale la pena avisar.
+    Nuevo { chat: String, titulo: String, texto: String },
+    /// Una página más nueva que lo cargado.
+    Despues { chat: String, mensajes: Vec<Mensaje>, hay_mas: bool },
+    /// Respuesta a `AbrirEn`: `hay_despues` si no llega hasta el final.
+    PaginaEn { chat: String, id: String, mensajes: Vec<Mensaje>, hay_antes: bool, hay_despues: bool },
+    /// Respuesta a `Buscar`, del más nuevo al más viejo.
+    Resultados { texto: String, chat: Option<String>, mensajes: Vec<Mensaje> },
+    Miembros { chat: String, quienes: Vec<(String, String)> },
+    /// Personas guardadas en el teléfono: (JID, nombre).
+    Contactos(Vec<(String, String)>),
+    ChatListo { jid: String },
+    Stickers(Vec<PathBuf>),
+    FotoGrande { jid: String, archivo: PathBuf },
+    Quitado { chat: String, id: String },
+    Nombres(Vec<(String, String)>),
+    Descargado { chat: String, id: String, archivo: PathBuf },
+    DescargaFallida { chat: String, id: String, motivo: String },
+    Foto { jid: String, archivo: PathBuf },
+    Escribiendo { chat: String, autor: String, si: bool },
+    /// Avance de la sincronización inicial, de 0 a 100.
+    Sincronizando(Option<u32>),
+    /// Llegaron mensajes viejos que se le pidieron al teléfono.
+    HistorialListo,
+    Aviso(String),
+}
+
+/// Nombre para mostrar cuando no se conoce otro: el teléfono con formato.
+pub fn nombre_de_jid(jid: &str) -> String {
+    let (usuario, servidor) = jid.split_once('@').unwrap_or((jid, ""));
+    let usuario = usuario.split(':').next().unwrap_or(usuario);
+    match servidor {
+        "s.whatsapp.net" if usuario.len() > 6 => format!("+{usuario}"),
+        "g.us" => "Grupo".into(),
+        "lid" => "Contacto sin número".into(),
+        _ => usuario.into(),
+    }
+}

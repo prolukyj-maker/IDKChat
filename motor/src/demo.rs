@@ -1,0 +1,347 @@
+//! Motor sin WhatsApp: todo lo que aparece es inventado. Sirve para ver la
+//! ventana, medir y sacar capturas sin tocar ninguna cuenta.
+
+use crate::decodifica::Contenido;
+use crate::historial::{Historial, Marca, Nuevo, Origen};
+use crate::*;
+use std::collections::VecDeque;
+
+const YO: &str = "570000000000@s.whatsapp.net";
+const STICKER: &[u8] = include_bytes!("../recursos/demo.webp");
+
+struct Demo {
+    h: Historial,
+    tx: Emisor,
+    dir: PathBuf,
+    n: u32,
+}
+
+fn persona(i: u32) -> String {
+    format!("57300000{i:04}@s.whatsapp.net")
+}
+const GRUPO: &str = "1200000000000001@g.us";
+const NOMBRES: [&str; 24] = [
+    "Mora", "Bruno Salas", "Tía Nubia", "Kenji", "Camila R.", "Profe de cálculo", "Santi", "Valentina Ríos", "Domicilios La 14", "Andrés Gym", "Lucía", "Mateo (vecino)",
+    "Sara Peña", "Dana", "Óscar", "Julián Díaz", "Nico", "Elena", "Taller de motos", "Paula", "Iván", "Rosa", "Felipe", "Manu",
+];
+
+impl Demo {
+    fn pon(&mut self, chat: &str, autor: Option<&str>, hora: i64, contenido: Contenido) -> String {
+        self.n += 1;
+        let id = format!("DEMO{:06}", self.n);
+        let entrega = if autor.is_none() { Entrega::Leido } else { Entrega::Enviado };
+        let _ = self.h.guarda(&Nuevo { chat: chat.into(), id: id.clone(), autor: autor.unwrap_or(YO).into(), mio: autor.is_none(), hora, entrega, contenido });
+        id
+    }
+    fn texto(&mut self, chat: &str, autor: Option<&str>, hora: i64, t: &str) -> String {
+        self.pon(chat, autor, hora, Contenido { texto: t.into(), ..Default::default() })
+    }
+    fn archivo(&mut self, chat: &str, autor: Option<&str>, hora: i64, tipo: Tipo, nombre: &str, datos: &[u8], medio: Medio, texto: &str) -> String {
+        let id = self.pon(chat, autor, hora, Contenido { tipo, texto: texto.into(), medio: Some(medio), ..Default::default() });
+        let ruta = self.dir.join(nombre);
+        let _ = std::fs::write(&ruta, datos);
+        let _ = self.h.pon_archivo(chat, &id, &ruta);
+        id
+    }
+    /// Un archivo que hace FFmpeg; sin él, la demostración sigue sin eso.
+    fn hecho(&self, nombre: &str, args: &[&str]) -> Vec<u8> {
+        let r = self.dir.join(nombre);
+        let _ = std::process::Command::new("ffmpeg").args(["-v", "quiet", "-nostdin", "-y"]).args(args).arg(&r).status();
+        std::fs::read(r).unwrap_or_default()
+    }
+    /// Caras de mentira: un círculo con trama, distinto para cada quien.
+    fn cara(i: u32) -> Vec<u8> {
+        let k = i as f32;
+        let im = image::RgbImage::from_fn(192, 192, |x, y| {
+            let (u, v) = (x as f32 / 96.0 - 1.0, y as f32 / 96.0 - 1.0);
+            let cabeza = (u * u * 1.4 + (v + 0.05).powi(2) * 1.1).sqrt() < 0.52;
+            let pelo = (u * u + (v + 0.28).powi(2)).sqrt() < 0.55 + 0.1 * (u * (5.0 + k) + k).sin() && v < -0.12 + 0.12 * (u * 9.0 + k).sin();
+            let cuerpo = v > 0.52 && u.abs() < 0.75;
+            let ojo = (u.abs() - 0.2).powi(2) + (v - 0.05).powi(2) < 0.004;
+            let trama = (x / 6 + y / 6 + i) % 2 == 0;
+            let g = if ojo { 10 } else if pelo { if i % 3 == 0 { 235 } else { 24 } } else if cabeza { 250 } else if cuerpo { if i % 2 == 0 { 20 } else { 200 } } else if trama { 120 + (i * 13 % 60) as u8 } else { 170 };
+            image::Rgb([g, g, g])
+        });
+        let mut v = vec![];
+        let _ = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut v, 90).encode_image(&im);
+        v
+    }
+
+    /// Un paisaje en tinta, para no usar fotos de nadie.
+    fn paisaje(a: u32, b: u32) -> Vec<u8> {
+        let i = image::RgbImage::from_fn(a, b, |x, y| {
+            let (u, v) = (x as f32 / a as f32, y as f32 / b as f32);
+            let sol = ((u - 0.7).powi(2) + ((v - 0.32) * b as f32 / a as f32).powi(2)).sqrt() < 0.12;
+            let monte = v > 0.62 - 0.22 * (u * 5.0).sin().abs() - 0.05 * (u * 23.0).sin();
+            let trama = ((x / 5 + y / 5) % 2 == 0) && (x % 5 < 3 && y % 5 < 3) && v > 0.25;
+            let g = if monte { 24 } else if sol { 255 } else if trama { 150 } else { 226 };
+            image::Rgb([g, g, g])
+        });
+        let mut v = vec![];
+        let _ = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut v, 88).encode_image(&i);
+        v
+    }
+
+    fn llena(&mut self, muchos: usize) {
+        let ya = ahora();
+        for (i, n) in NOMBRES.iter().enumerate() {
+            let j = persona(i as u32);
+            let _ = self.h.nombra(&j, n, Origen::Guardado);
+            if i > 0 {
+                let frases = ["¿Vienes el sábado?", "Listo, quedamos así", "jajaja no puede ser", "Mándame la dirección porfa", "Gracias!!", "Te llamo en un rato", "Ya salí", "¿Cuánto sería?"];
+                self.texto(&j, (i % 3 != 0).then_some(j.as_str()), ya - 1400 * (i as i64).pow(2) - 300, frases[i % frases.len()]);
+            }
+        }
+        let _ = self.h.nombra(GRUPO, "Proyecto final 🎬", Origen::Guardado);
+        let (a, b, c) = (persona(1), persona(3), persona(4));
+        let g = ya - 1500;
+        self.texto(GRUPO, Some(&a), g - 90000, "Subí el guion a la carpeta. Falta revisar el final.");
+        self.texto(GRUPO, Some(&b), g, "Ya quedó la escena 3");
+        self.archivo(GRUPO, Some(&b), g + 40, Tipo::Imagen, "e3.jpg", &Self::paisaje(1000, 640), Medio { mime: "image/jpeg".into(), ancho: 1000, alto: 640, ..Default::default() }, "Escena 3, versión final");
+        let id = self.texto(GRUPO, Some(&c), g + 90, "Me encanta ese cielo");
+        let _ = self.h.reacciona(GRUPO, &id, &a, "🔥");
+        let _ = self.h.reacciona(GRUPO, &id, &b, "🔥");
+        self.texto(GRUPO, None, g + 200, "Quedó buenísima. Yo exporto el video esta noche");
+        self.texto(GRUPO, Some(&a), g + 260, "Dale, y yo hago los créditos");
+        self.texto(GRUPO, Some(&a), g + 270, "*Pendientes:*\n- exportar en _1080p_\n- quitar el ~audio viejo~\n- correr `ffmpeg -i final.mov`\n> que no pase de 64 MB\n@573000000003 ¿tú subes la música?");
+        self.texto(GRUPO, Some(&b), g + 300, "Yo la subo 👍🏽 𝓬𝓸𝓷 𝓮𝓼𝓽𝓲𝓵𝓸 ꧁𝕂𝕖𝕟𝕛𝕚꧂ 🇨🇴👨‍👩‍👧 音楽 ✦ ⚔︎");
+        let _ = self.h.pon_sin_leer(GRUPO, 3);
+
+        let m = persona(0);
+        let d = ya - 86400;
+        self.texto(&m, Some(&m), d, "Oye, ¿al fin viste la película?");
+        self.texto(&m, None, d + 60, "Siii, anoche. El final me dejó pensando un buen rato, no esperaba que la hermana fuera la que escribía las cartas");
+        self.texto(&m, Some(&m), d + 120, "SABÍA que te iba a gustar");
+        self.archivo(&m, Some(&m), d + 125, Tipo::Sticker, "s.webp", STICKER, Medio { mime: "image/webp".into(), ancho: 256, alto: 256, animado: true, ..Default::default() }, "");
+        let h = ya - 700;
+        let q = self.texto(&m, Some(&m), h, "¿Vamos hoy al mirador? Dicen que hay luna llena");
+        self.archivo(&m, Some(&m), h + 8, Tipo::Imagen, "mirador.jpg", &Self::paisaje(900, 1200), Medio { mime: "image/jpeg".into(), ancho: 900, alto: 1200, ..Default::default() }, "");
+        self.pon(&m, None, h + 90, Contenido { texto: "Hágale, paso por ti a las 7".into(), cita: Some(Cita { id: q, autor: m.clone(), texto: "¿Vamos hoy al mirador? Dicen que hay luna llena".into() }), ..Default::default() });
+        self.pon(&m, Some(&m), h + 140, Contenido { tipo: Tipo::Documento, medio: Some(Medio { nombre: "ruta-mirador.pdf".into(), mime: "application/pdf".into(), bytes: 482_133, ..Default::default() }), ..Default::default() });
+        self.pon(&m, Some(&m), h + 150, Contenido { tipo: Tipo::Voz, medio: Some(Medio { segundos: 14, mime: "audio/ogg".into(), bytes: 40_000, ..Default::default() }), ..Default::default() });
+        let id = self.texto(&m, Some(&m), h + 200, "Lleva chaqueta, allá arriba hace frío. Mira https://es.wikipedia.org/wiki/Mirador");
+        let _ = self.h.reacciona(&m, &id, YO, "👍");
+        let voz = self.hecho("v.ogg", &["-f", "lavfi", "-i", "sine=f=330:d=9,volume='0.5+0.5*sin(3*t)':eval=frame", "-c:a", "libopus"]);
+        if !voz.is_empty() {
+            let onda = (0..64).map(|i| (50.0 + 48.0 * (i as f32 * 0.42).sin() * (i as f32 * 0.13).cos()) as u8).collect();
+            self.archivo(&m, None, h + 210, Tipo::Voz, "v.ogg", &voz, Medio { segundos: 9, mime: "audio/ogg".into(), bytes: voz.len() as u64, onda, ..Default::default() }, "");
+            let gif = self.hecho("g.mp4", &["-f", "lavfi", "-i", "mandelbrot=s=320x240:r=15", "-t", "3", "-vf", "hue=s=0", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast"]);
+            self.archivo(&m, Some(&m), h + 220, Tipo::Gif, "g.mp4", &gif, Medio { mime: "video/mp4".into(), ancho: 320, alto: 240, ..Default::default() }, "");
+            let vid = self.hecho("c.mp4", &["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=12", "-f", "lavfi", "-i", "sine=f=440:d=12", "-vf", "hue=s=0", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-shortest"]);
+            let id = self.archivo(&m, Some(&m), h + 230, Tipo::Video, "c.mp4", &vid, Medio { mime: "video/mp4".into(), ancho: 1280, alto: 720, segundos: 12, bytes: vid.len() as u64, ..Default::default() }, "Mira cómo quedó");
+            let _ = self.h.reacciona(&m, &id, &m, "🎬");
+        }
+        let _ = self.h.usa_sticker(&self.dir.join("s.webp"), 1);
+        let _ = self.h.marca(&m, Marca::Fijado, true);
+        let _ = self.h.pon_sin_leer(&persona(2), 1);
+        let _ = self.h.marca(&persona(8), Marca::Silenciado, true);
+        let _ = self.h.marca(&persona(20), Marca::Archivado, true);
+        if muchos > 0 {
+            let j = persona(6);
+            let _ = self.h.lote(|h| {
+                for i in 0..muchos {
+                    let t = format!("Mensaje {i}. {}", "relleno para medir ".repeat(i % 9));
+                    let mio = i % 3 == 0;
+                    h.guarda(&Nuevo { chat: j.clone(), id: format!("M{i:07}"), autor: if mio { YO.into() } else { j.clone() }, mio, hora: ya - (muchos - i) as i64 * 40, entrega: Entrega::Leido, contenido: Contenido { texto: t, ..Default::default() } })?;
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn chats(&self) {
+        if let Ok(c) = self.h.chats() {
+            self.tx.manda(Evento::Chats(c));
+        }
+    }
+    fn mensaje(&self, chat: &str, id: &str) {
+        if let Ok(Some(m)) = self.h.mensaje(chat, id) {
+            self.tx.manda(Evento::Mensaje(Box::new(m)));
+        }
+        self.chats();
+    }
+}
+
+pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiver<Orden>) {
+    let modo = std::env::var("IDKCHAT_DEMO").unwrap_or_default();
+    if modo == "vincular" {
+        tx.manda(Evento::Conexion(Conexion::SinVincular { qr: Some("2@EsteQrEsDeMentira/SoloSirveParaVerLaPantalla,abcdefghijklmnopqrstuvwxyz0123456789,ABCDEFGHIJKLMNOPQRSTUVWXYZ=,demo".into()) }));
+        while let Some(o) = ordenes.blocking_recv() {
+            match o {
+                Orden::PedirCodigo(_) => tx.manda(Evento::Codigo("DEMO1234".into())),
+                Orden::Salir => break,
+                _ => {}
+            }
+        }
+        return;
+    }
+    let mut d = Demo { h: Historial::en_memoria().expect("base en memoria"), tx: tx.clone(), dir: dir.clone(), n: 0 };
+    d.h.yo = YO.into();
+    d.llena(modo.parse().unwrap_or(0));
+    tx.manda(Evento::Yo { jid: YO.into(), nombre: "Demo".into() });
+    tx.manda(Evento::Conexion(Conexion::Conectado));
+    d.chats();
+    tx.manda(Evento::Contactos((0..NOMBRES.len() as u32).map(|i| (persona(i), NOMBRES[i as usize].to_owned())).chain([("573009999999@s.whatsapp.net".into(), "Zoe".into())]).collect()));
+    // Lo que pasará solo dentro de un rato: respuestas y confirmaciones.
+    let mut luego: VecDeque<(std::time::Instant, Orden)> = VecDeque::new();
+    let en = |ms: u64| std::time::Instant::now() + Duration::from_millis(ms);
+    loop {
+        let o = match luego.front() {
+            Some((t, _)) if *t <= std::time::Instant::now() => {
+                let (_, o) = luego.pop_front().expect("hay uno");
+                match &o {
+                    Orden::Leido { chat } => {
+                        for m in d.h.pagina(chat, None, 20).unwrap_or_default().into_iter().filter(|m| m.mio && m.entrega < Entrega::Leido) {
+                            let sig = Entrega::de(m.entrega as i64 + 1);
+                            let _ = d.h.entrega(chat, &m.id, sig);
+                            d.mensaje(chat, &m.id);
+                        }
+                    }
+                    Orden::Escribiendo { chat, si } => {
+                        let nombre = d.h.nombre(chat).unwrap_or_default();
+                        d.tx.manda(Evento::Escribiendo { chat: chat.clone(), autor: nombre, si: *si });
+                    }
+                    Orden::Texto { chat, texto, .. } => {
+                        let quien = if chat == GRUPO { persona(3) } else { chat.clone() };
+                        let id = d.texto(chat, Some(&quien), ahora(), texto);
+                        let _ = d.h.suma_sin_leer(chat);
+                        d.mensaje(chat, &id);
+                        tx.manda(Evento::Nuevo { chat: chat.clone(), titulo: d.h.nombre(chat).unwrap_or_default(), texto: texto.clone() });
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            _ => match ordenes.try_recv() {
+                Ok(o) => o,
+                Err(cola::error::TryRecvError::Disconnected) => break,
+                Err(_) if luego.is_empty() => match ordenes.blocking_recv() {
+                    Some(o) => o,
+                    None => break,
+                },
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+            },
+        };
+        match o {
+            Orden::Salir => break,
+            Orden::Abrir { chat } | Orden::PedirAlTelefono { chat } => {
+                let v = d.h.pagina(&chat, None, 60).unwrap_or_default();
+                let n = (0..NOMBRES.len() as u32).map(|i| (persona(i), NOMBRES[i as usize].to_owned())).chain([(YO.to_owned(), "Tú".to_owned())]).collect();
+                tx.manda(Evento::Nombres(n));
+                tx.manda(Evento::Pagina { chat, hay_mas: v.len() == 60, mensajes: v, anteriores: false });
+            }
+            Orden::Anteriores { chat, antes_de } => {
+                let v = d.h.pagina(&chat, Some((antes_de.0, &antes_de.1)), 60).unwrap_or_default();
+                tx.manda(Evento::Pagina { chat, hay_mas: v.len() == 60, mensajes: v, anteriores: true });
+            }
+            Orden::Texto { chat, texto, cita, .. } => {
+                let cita = cita.and_then(|i| d.h.mensaje(&chat, &i).ok().flatten()).map(|m| Cita { id: m.id, autor: m.autor, texto: if m.texto.is_empty() { m.tipo.resumen().into() } else { m.texto } });
+                d.n += 1;
+                let id = format!("DEMO{:06}", d.n);
+                let _ = d.h.guarda(&Nuevo { chat: chat.clone(), id: id.clone(), autor: YO.into(), mio: true, hora: ahora(), entrega: Entrega::Pendiente, contenido: Contenido { texto, cita, ..Default::default() } });
+                d.mensaje(&chat, &id);
+                for (ms, o) in [
+                    (180, Orden::Leido { chat: chat.clone() }),
+                    (500, Orden::Leido { chat: chat.clone() }),
+                    (900, Orden::Leido { chat: chat.clone() }),
+                    (1000, Orden::Escribiendo { chat: chat.clone(), si: true }),
+                    (2400, Orden::Escribiendo { chat: chat.clone(), si: false }),
+                    (2410, Orden::Texto { chat, texto: "Esto es una demostración: nadie lo va a leer, pero se ve bonito".into(), cita: None, menciones: vec![] }),
+                ] {
+                    luego.push_back((en(ms), o));
+                }
+                luego.make_contiguous().sort_by_key(|x| x.0);
+            }
+            Orden::Archivo { chat, ruta, texto, .. } => {
+                let (a, b) = image::image_dimensions(&ruta).unwrap_or((0, 0));
+                let tipo = if a > 0 { Tipo::Imagen } else { Tipo::Documento };
+                let id = d.pon(&chat, None, ahora(), Contenido { tipo, texto, medio: Some(Medio { ancho: a, alto: b, nombre: ruta.file_name().map(|n| n.to_string_lossy().into()).unwrap_or_default(), ..Default::default() }), ..Default::default() });
+                let _ = d.h.pon_archivo(&chat, &id, &ruta);
+                d.mensaje(&chat, &id);
+            }
+            Orden::Reaccionar { chat, id, emoji } => {
+                let _ = d.h.reacciona(&chat, &id, YO, &emoji);
+                d.mensaje(&chat, &id);
+            }
+            Orden::EliminarParaTodos { chat, id } => {
+                let _ = d.h.elimina(&chat, &id);
+                d.mensaje(&chat, &id);
+            }
+            Orden::Descargar { chat, id } => match d.h.mensaje(&chat, &id).ok().flatten().and_then(|m| m.archivo) {
+                Some(archivo) => tx.manda(Evento::Descargado { chat, id, archivo }),
+                None => tx.manda(Evento::DescargaFallida { chat, id, motivo: "La demostración no tiene este archivo".into() }),
+            },
+            Orden::Leido { chat } => {
+                if d.h.pon_sin_leer(&chat, 0) == Ok(true) {
+                    d.chats();
+                }
+            }
+            Orden::Chats => d.chats(),
+            Orden::Voz { chat, ruta, segundos, onda, .. } => {
+                let id = d.pon(&chat, None, ahora(), Contenido { tipo: Tipo::Voz, medio: Some(Medio { segundos, onda, mime: "audio/ogg".into(), ..Default::default() }), ..Default::default() });
+                let _ = d.h.pon_archivo(&chat, &id, &ruta);
+                d.mensaje(&chat, &id);
+            }
+            Orden::Sticker { chat, ruta, .. } => {
+                let id = d.pon(&chat, None, ahora(), Contenido { tipo: Tipo::Sticker, medio: Some(Medio::default()), ..Default::default() });
+                let _ = d.h.pon_archivo(&chat, &id, &ruta);
+                d.mensaje(&chat, &id);
+            }
+            Orden::Editar { chat, id, texto, .. } => {
+                let _ = d.h.edita(&chat, &id, &texto);
+                d.mensaje(&chat, &id);
+            }
+            Orden::Reenviar { chat, id, a } => {
+                if let Ok(Some(m)) = d.h.mensaje(&chat, &id) {
+                    for c in a {
+                        let n = d.pon(&c, None, ahora(), Contenido { tipo: m.tipo, texto: m.texto.clone(), medio: m.medio.clone(), ..Default::default() });
+                        if let Some(r) = &m.archivo {
+                            let _ = d.h.pon_archivo(&c, &n, r);
+                        }
+                        d.mensaje(&c, &n);
+                    }
+                }
+            }
+            Orden::AbrirEn { chat, id } => {
+                if let Ok(Some((v, hay_antes, hay_despues))) = d.h.alrededor(&chat, &id) {
+                    tx.manda(Evento::PaginaEn { chat, id, mensajes: v, hay_antes, hay_despues });
+                }
+            }
+            Orden::Siguientes { chat, despues_de } => {
+                let v = d.h.siguientes(&chat, (despues_de.0, &despues_de.1), 60).unwrap_or_default();
+                tx.manda(Evento::Despues { chat, hay_mas: v.len() == 60, mensajes: v });
+            }
+            Orden::Buscar { texto, chat } => {
+                let v = d.h.busca(&texto, chat.as_deref()).unwrap_or_default();
+                tx.manda(Evento::Resultados { texto, chat, mensajes: v });
+            }
+            Orden::Miembros { chat } => tx.manda(Evento::Miembros { chat, quienes: [1, 3, 4, 7].map(|i| (persona(i), NOMBRES[i as usize].to_owned())).to_vec() }),
+            Orden::NuevoChat { numero } => tx.manda(Evento::ChatListo { jid: format!("{numero}@s.whatsapp.net") }),
+            Orden::Stickers => tx.manda(Evento::Stickers(d.h.stickers().unwrap_or_default())),
+            Orden::GuardarSticker { chat, id } => {
+                if let Some(a) = d.h.mensaje(&chat, &id).ok().flatten().and_then(|m| m.archivo) {
+                    let _ = d.h.usa_sticker(&a, ahora());
+                    tx.manda(Evento::Stickers(d.h.stickers().unwrap_or_default()));
+                    tx.manda(Evento::Aviso("Sticker guardado".into()));
+                }
+            }
+            Orden::QuitarSticker { ruta } => {
+                let _ = d.h.quita_sticker(&ruta);
+                tx.manda(Evento::Stickers(d.h.stickers().unwrap_or_default()));
+            }
+            Orden::Foto { jid } | Orden::FotoGrande { jid } if (0..NOMBRES.len() as u32).any(|i| i % 4 != 2 && persona(i) == jid) => {
+                let i = (0..NOMBRES.len() as u32).find(|i| persona(*i) == jid).unwrap_or(0);
+                let archivo = dir.join(format!("cara{i}.jpg"));
+                if std::fs::write(&archivo, Demo::cara(i)).is_ok() {
+                    tx.manda(Evento::Foto { jid: jid.clone(), archivo: archivo.clone() });
+                    tx.manda(Evento::FotoGrande { jid, archivo });
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
