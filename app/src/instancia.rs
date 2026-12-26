@@ -115,6 +115,7 @@ pub fn carpeta(datos: &Path) -> PathBuf {
 
 // ── Iniciar con el sistema ───────────────────────────────────────────────
 
+#[cfg(not(windows))]
 fn archivo_inicio() -> Option<PathBuf> {
     if !cfg!(target_os = "linux") {
         return None;
@@ -124,14 +125,25 @@ fn archivo_inicio() -> Option<PathBuf> {
 }
 
 /// `None` si en este sistema no se sabe hacer.
+#[cfg(windows)]
+pub fn inicia_solo() -> Option<bool> {
+    Some(crate::win::inicia_solo("IDKChat"))
+}
+#[cfg(windows)]
+pub fn pon_inicio(si: bool) -> std::io::Result<()> {
+    crate::win::pon_inicio("IDKChat", si, &std::env::current_exe()?)
+}
+#[cfg(not(windows))]
 pub fn inicia_solo() -> Option<bool> {
     archivo_inicio().map(|a| a.is_file())
 }
+#[cfg(not(windows))]
 pub fn pon_inicio(si: bool) -> std::io::Result<()> {
     let a = archivo_inicio().ok_or(std::io::ErrorKind::Unsupported)?;
     pon_inicio_en(&a, si, &std::env::current_exe()?)
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn pon_inicio_en(a: &Path, si: bool, programa: &Path) -> std::io::Result<()> {
     if !si {
         return match std::fs::remove_file(a) {

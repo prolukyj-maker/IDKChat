@@ -4,6 +4,7 @@
 //!   idkchat --demo     chats inventados, sin WhatsApp
 //!   idkchat --datos X  usa otra carpeta de datos
 //!   idkchat --oculto   sin ventana, solo en la bandeja
+//!   idkchat --salir    cierra el que esté abierto (solo Windows, para el instalador)
 //!   idkchat --version  dice cuál es, sin abrir nada
 
 #![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
@@ -34,6 +35,8 @@ mod rich;
 mod sonido;
 mod tema;
 mod ventana;
+#[cfg(windows)]
+mod win;
 
 use eframe::egui;
 use fondo::{Memoria, Sigue};
@@ -61,6 +64,11 @@ fn main() -> eframe::Result {
         match x.to_str() {
             Some("--demo") => demo = true,
             Some("--oculto") => oculto = true,
+            #[cfg(windows)]
+            Some("--salir") => {
+                win::que_salgan();
+                return Ok(());
+            }
             Some("--version") => {
                 println!("IDKChat {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -110,6 +118,8 @@ fn main() -> eframe::Result {
         let _ = m.cerrojo.pon(&c, Default::default(), cerrojo::Momento::ya());
         m.cerrojo.cierra();
     }
+    #[cfg(windows)]
+    win::prepara(&if demo { m.motor.carpeta_envios() } else { datos.clone() });
     equipo::vigila(m.buzon.clone());
     m.bandeja = bandeja::Bandeja::nueva(m.buzon.clone());
     unica.atiende(m.buzon.clone());

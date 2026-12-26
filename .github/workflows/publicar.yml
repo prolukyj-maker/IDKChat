@@ -65,6 +65,9 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Pruebas
         run: cargo test --locked --workspace --profile entrega
+      - name: Avisos de verdad
+        # Wine no los tiene: solo se pueden probar en un Windows.
+        run: cargo test --locked --profile entrega -p idkchat un_aviso_se_pone -- --ignored
       - name: Compilar
         run: cargo build --locked --profile entrega -p idkchat
       - name: Empaquetar
@@ -87,6 +90,11 @@ jobs:
           $p = Start-Process "$c\IDKChat.exe" -ArgumentList '--demo', '--oculto' -PassThru
           Start-Sleep 5
           if ($p.HasExited) { throw "Se cerró solo: $($p.ExitCode)" }
+          # Actualizar con él abierto: lo cierra y lo vuelve a abrir.
+          Get-Content -Raw -Encoding UTF8 instalar.ps1 | Invoke-Expression
+          if (-not $p.HasExited) { throw 'No se cerró para actualizar' }
+          Start-Sleep 3
+          if (-not (Get-Process IDKChat -ErrorAction SilentlyContinue)) { throw 'No se volvió a abrir' }
           & powershell -NoProfile -ExecutionPolicy Bypass -File "$c\quitar.ps1"
           if (Test-Path "$c\IDKChat.exe") { throw 'No se quitó' }
           Stop-Process $servidor.Id

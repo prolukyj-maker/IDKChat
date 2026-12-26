@@ -17,7 +17,7 @@ const VARIOS: &str = "";
 /// Los avisos a la vista: de cada chat, su número y lo último que llegó.
 type Vivos = Arc<Mutex<HashMap<String, (u32, Recibido)>>>;
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", all(windows, not(test)))), allow(dead_code))]
 #[derive(Clone)]
 pub struct Notifica {
     /// Por dónde se cuenta lo que la persona tocó.
@@ -82,7 +82,7 @@ impl Notifica {
         }
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", all(windows, not(test)))), allow(dead_code))]
     fn turno(&self, chat: &str) -> u64 {
         let mut t = self.turnos.lock().unwrap_or_else(|e| e.into_inner());
         let n = t.entry(chat.to_owned()).or_default();
@@ -108,6 +108,11 @@ impl Notifica {
     pub fn dice(&self, _titulo: &str, _texto: &str) {
         #[cfg(test)]
         self.anota(_titulo, _texto);
+        #[cfg(all(windows, not(test)))]
+        {
+            let b = self.buzon.clone();
+            crate::win::avisa("IDKChat", tarjeta(_titulo, _texto, None, false), move |_| b.manda(Recado::Abrir), || {});
+        }
     }
 
     #[cfg(test)]
@@ -186,11 +191,30 @@ impl Notifica {
         });
     }
     #[cfg(not(target_os = "linux"))]
-    fn pon(&self, _titulo: String, _texto: String, _r: Recibido, _: Option<PathBuf>) {
+    fn pon(&self, _titulo: String, _texto: String, _r: Recibido, _foto: Option<PathBuf>) {
         #[cfg(test)]
         {
             self.vivos.lock().unwrap().insert(_r.chat.clone(), (0, _r));
             self.anota(&_titulo, &_texto);
+        }
+        #[cfg(all(windows, not(test)))]
+        {
+            // El número distingue este aviso de otro más nuevo del mismo chat.
+            let (chat, mio) = (_r.chat.clone(), self.turno(&_r.chat) as u32);
+            let xml = tarjeta(&_titulo, &_texto, _foto.as_deref(), chat != VARIOS);
+            self.vivos.lock().unwrap_or_else(|e| e.into_inner()).insert(chat.clone(), (mio, _r));
+            let (vivos, c) = (self.vivos.clone(), chat.clone());
+            let saca = move || {
+                let mut v = vivos.lock().unwrap_or_else(|e| e.into_inner());
+                if v.get(&c).is_some_and(|x| x.0 == mio) { v.remove(&c).map(|x| x.1) } else { None }
+            };
+            let (buzon, descarta) = (self.buzon.clone(), saca.clone());
+            let toca = move |boton: &str| {
+                if let Some(x) = saca().and_then(|r| recado(boton, r)) {
+                    buzon.manda(x);
+                }
+            };
+            crate::win::avisa(&chat, xml, toca, move || _ = descarta());
         }
     }
 
@@ -222,6 +246,10 @@ impl Notifica {
     fn quita(&self, _chat: &str) {
         #[cfg(test)]
         self.vivos.lock().unwrap().remove(_chat);
+        #[cfg(all(windows, not(test)))]
+        if self.vivos.lock().unwrap_or_else(|e| e.into_inner()).remove(_chat).is_some() {
+            crate::win::quita_aviso(_chat);
+        }
     }
 }
 
@@ -334,7 +362,7 @@ impl Avisador {
 }
 
 /// Lo que pide cada botón del aviso. Cerrarlo no pide nada.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", all(windows, not(test)))), allow(dead_code))]
 fn recado(accion: &str, r: Recibido) -> Option<Recado> {
     match accion {
         "default" if r.chat == VARIOS => Some(Recado::Abrir),
@@ -347,9 +375,23 @@ fn recado(accion: &str, r: Recibido) -> Option<Recado> {
 
 /// Algunos servidores de avisos leen HTML: lo que escriba otra persona no
 /// debe interpretarse.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", all(windows, not(test)))), allow(dead_code))]
 fn escapa(t: &str) -> String {
     t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// El aviso como lo pide Windows.
+#[cfg(any(windows, test))]
+pub fn tarjeta(titulo: &str, texto: &str, foto: Option<&std::path::Path>, botones: bool) -> String {
+    // Hay caracteres que en XML no pueden ir ni escapados: con uno solo, no
+    // saldría el aviso.
+    let limpia = |t: &str| escapa(&t.chars().filter(|c| !c.is_control() && !matches!(c, '\u{fffe}' | '\u{ffff}') || *c == '\n').collect::<String>()).replace('"', "&quot;");
+    let foto = foto.map_or(String::new(), |f| {
+        let r = f.to_string_lossy().replace('\\', "/").replace('%', "%25").replace('#', "%23");
+        format!("<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"file:///{}\"/>", limpia(&r))
+    });
+    let botones = if botones { "<actions><action content=\"Responder\" arguments=\"responder\"/><action content=\"Marcar leído\" arguments=\"leido\"/></actions>" } else { "" };
+    format!("<toast launch=\"default\"><visual><binding template=\"ToastGeneric\">{foto}<text>{}</text><text>{}</text></binding></visual>{botones}</toast>", limpia(titulo), limpia(texto))
 }
 
 #[cfg(test)]
@@ -389,6 +431,13 @@ mod pruebas {
         assert_eq!(recado("leido", r()), Some(Recado::Leido(r().chat)));
         assert_eq!(recado("__closed", r()), None);
         assert_eq!(recado("default", Recibido::default()), Some(Recado::Abrir), "el que junta varios abre la ventana");
+    }
+    #[test]
+    fn la_tarjeta_de_windows_no_se_rompe() {
+        let t = tarjeta("<Ana> \u{1b}\"&\"", "a\nb", Some(std::path::Path::new("C:\\mis cosas\\100%#.jpg")), true);
+        assert!(t.contains("<text>&lt;Ana&gt; &quot;&amp;&quot;</text><text>a\nb</text>"));
+        assert!(t.contains("src=\"file:///C:/mis cosas/100%25%23.jpg\"") && t.contains("arguments=\"leido\""));
+        assert!(!tarjeta("a", "b", None, false).contains("action"));
     }
     #[test]
     fn no_pasa_html() {

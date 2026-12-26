@@ -21,9 +21,11 @@ irm https://raw.githubusercontent.com/prolukyj-maker/IDKChat/main/instalar.ps1 |
 ```
 
 Para oír audios y ver videos hace falta FFmpeg: en Windows se instala solo; en
-Linux, si falta, el instalador dice con qué comando. En Windows todavía no hay
-notificaciones, bandeja ni grabación de notas de voz: al cerrar la ventana, se
-cierra del todo.
+Linux, si falta, el instalador dice con qué comando. En Windows todavía no se
+graban notas de voz.
+
+Al cerrar la ventana sigue recibiendo mensajes, con su icono junto al reloj. Para
+que arranque con el equipo, en el menú: «Iniciar con el sistema». Viene apagado.
 
 Para quitarlo, en Windows está en Configuración → Aplicaciones, y en Linux:
 

@@ -17,9 +17,6 @@ function Instalar-IDKChat {
     $nuevo = Join-Path $carpeta 'IDKChat.nuevo.exe'
     try {
         if (-not [Environment]::Is64BitOperatingSystem) { throw 'Hace falta Windows de 64 bits.' }
-        if (Get-Process -Name IDKChat -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $programa }) {
-            throw 'IDKChat está abierto. Ciérralo y vuelve a pegar el comando.'
-        }
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         New-Item -ItemType Directory -Force -Path $carpeta | Out-Null
 
@@ -31,6 +28,16 @@ function Instalar-IDKChat {
         Remove-Item $sumas
         if (-not $linea -or (Get-FileHash $nuevo -Algorithm SHA256).Hash -ne $linea.Split(' ')[0]) {
             throw 'La descarga llegó dañada: no se instaló nada.'
+        }
+
+        # Al cerrar la ventana sigue en la bandeja: se le pide que salga, y al
+        # terminar se vuelve a abrir.
+        $abierto = @(Get-Process -Name IDKChat -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $programa })
+        if ($abierto) {
+            Write-Host 'Cerrando el que está abierto...'
+            Start-Process $nuevo -ArgumentList '--salir' -Wait
+            $abierto | Wait-Process -Timeout 20 -ErrorAction SilentlyContinue
+            if ($abierto | Where-Object { -not $_.HasExited }) { throw 'IDKChat sigue abierto. Elige Salir en su icono, junto al reloj, y vuelve a pegar el comando.' }
         }
         Move-Item -Force $nuevo $programa
 
@@ -53,6 +60,8 @@ Get-Process -Name IDKChat -ErrorAction SilentlyContinue | Where-Object { $_.Path
 $acceso = Join-Path ([Environment]::GetFolderPath('Programs')) 'IDKChat.lnk'
 if ((Test-Path $acceso) -and (New-Object -ComObject WScript.Shell).CreateShortcut($acceso).TargetPath -eq $programa) { Remove-Item $acceso }
 Remove-Item -Recurse -Force 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\idkchat-rs' -ErrorAction SilentlyContinue
+Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name IDKChat -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force 'HKCU:\Software\Classes\AppUserModelId\IDKChat.Escritorio' -ErrorAction SilentlyContinue
 Remove-Item -Force $programa, $PSCommandPath
 if (-not (Get-ChildItem -Force $carpeta)) { Set-Location $env:TEMP; Remove-Item $carpeta }
 '@ | Set-Content -Encoding Ascii $quitar
@@ -77,7 +86,8 @@ if (-not (Get-ChildItem -Force $carpeta)) { Set-Location $env:TEMP; Remove-Item 
             }
             else { Write-Warning 'Para oír audios y ver videos instala FFmpeg: https://ffmpeg.org/download.html' }
         }
-        Write-Host 'Listo. Abre IDKChat desde el menú Inicio.'
+        if ($abierto) { Start-Process $programa; Write-Host 'Listo. IDKChat quedó actualizado.' }
+        else { Write-Host 'Listo. Abre IDKChat desde el menú Inicio.' }
     }
     catch {
         Remove-Item -Force $nuevo -ErrorAction SilentlyContinue

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 /// Lo que llega de fuera de la ventana: la bandeja, un aviso u otra copia del
 /// programa que se intentó abrir.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Recado {
     Abrir,
@@ -40,7 +40,7 @@ pub enum Recado {
 
 /// Seguir sin ventana solo sirve donde hay bandeja y avisos. Donde todavía no
 /// los hay, quedaría un programa escondido del que nadie se entera.
-pub const SE_PUEDE: bool = cfg!(any(target_os = "linux", test));
+pub const SE_PUEDE: bool = cfg!(any(target_os = "linux", windows, test));
 
 /// Qué viene después de esperar sin ventana.
 #[derive(Debug, PartialEq)]
