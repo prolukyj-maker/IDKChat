@@ -120,6 +120,14 @@ const DEL_SISTEMA: [(&str, &[&str]); 14] = [
     ("bamum", &["NotoSansBamum-Regular.ttf"]),
 ];
 
+/// Para probar ventanas. Una letra que nadie sabe dibujar detiene la prueba,
+/// salvo en Windows, que no trae las escrituras raras de la demostración.
+#[cfg(test)]
+pub fn banco<S>() -> egui_kittest::HarnessBuilder<S> {
+    let b = egui_kittest::Harness::builder();
+    if cfg!(windows) { b.allow_missing_glyphs() } else { b }
+}
+
 fn busca_fuentes() -> std::collections::HashMap<String, std::path::PathBuf> {
     use std::path::PathBuf;
     let casa = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();

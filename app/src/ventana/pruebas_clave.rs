@@ -23,7 +23,7 @@ fn con_clave(vale: Vale) -> Memoria {
 fn ventana(m: Memoria) -> (Banco, Rc<RefCell<Option<Memoria>>>) {
     let casa: Rc<RefCell<Option<Memoria>>> = Default::default();
     let c = casa.clone();
-    let mut h = Harness::builder().with_size([1080.0, 720.0]).with_step_dt(0.05).build_eframe(move |cc| Ventana::nueva(cc, m, c));
+    let mut h = tema::banco().with_size([1080.0, 720.0]).with_step_dt(0.05).build_eframe(move |cc| Ventana::nueva(cc, m, c));
     h.run_steps(3);
     (h, casa)
 }

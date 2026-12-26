@@ -8,7 +8,7 @@ use egui_kittest::Harness;
 type Banco = Harness<'static, Ventana>;
 
 pub(super) fn abre(tam: [f32; 2], modo: Modo) -> Banco {
-    let mut h = Harness::builder().with_size(tam).with_step_dt(0.05).build_eframe(move |cc| {
+    let mut h = tema::banco().with_size(tam).with_step_dt(0.05).build_eframe(move |cc| {
         let mut v = Ventana::nueva(cc, Memoria::nueva(Motor::demo(), Default::default()), Default::default());
         v.aj.modo = modo;
         // Nada de avisos en el escritorio de quien prueba.
@@ -21,7 +21,8 @@ pub(super) fn abre(tam: [f32; 2], modo: Modo) -> Banco {
 }
 /// Dibuja hasta que se cumpla, dándole tiempo al motor.
 pub(super) fn hasta(h: &mut Banco, que: &str, f: impl Fn(&Ventana) -> bool) {
-    for _ in 0..600 {
+    // De sobra: en GitHub hay equipos lentos.
+    for _ in 0..3000 {
         h.step();
         if f(h.state()) {
             h.run_steps(3);

@@ -1,0 +1,124 @@
+# Compila y prueba en Linux y en Windows. Con una etiqueta v1.2.3, además
+# publica la versión que bajan instalar.sh e instalar.ps1.
+name: IDKChat
+
+on:
+  push:
+    tags: ['v*.*.*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # libwebp va dentro: así no depende de la que tenga cada sistema.
+  LIBWEBP_SYS_STATIC: '1'
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # En una distribución vieja, para que sirva también en las viejas.
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Herramientas
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config ffmpeg mesa-vulkan-drivers libgl1-mesa-dri fonts-noto-core fonts-noto-color-emoji fonts-noto-cjk
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - name: Pruebas
+        run: cargo test --locked --workspace --profile entrega
+      - name: Compilar
+        run: cargo build --locked --profile entrega -p idkchat
+      - name: Empaquetar
+        run: |
+          mkdir -p dist paquete
+          cp target/entrega/idkchat paquete/idkchat
+          cp app/recursos/icono.png paquete/idkchat.png
+          cp TERCEROS.md paquete/
+          tar -czf dist/idkchat-linux-x86_64.tar.gz -C paquete idkchat idkchat.png TERCEROS.md
+      - name: Probar el instalador
+        run: |
+          (cd dist && sha256sum idkchat-linux-x86_64.tar.gz > SHA256SUMS)
+          HOME=$(mktemp -d) IDKCHAT_ORIGEN="file://$PWD/dist" bash -c 'bash < instalar.sh && "$HOME/.local/bin/idkchat" --version && bash -s -- --quitar < instalar.sh && test ! -e "$HOME/.local/bin/idkchat"'
+          rm dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+
+  windows:
+    runs-on: windows-latest
+    env:
+      # Sin depender del «Visual C++ Redistributable».
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Pruebas
+        run: cargo test --locked --workspace --profile entrega
+      - name: Avisos de verdad
+        # Wine no los tiene: solo se pueden probar en un Windows.
+        run: cargo test --locked --profile entrega -p idkchat un_aviso_se_pone -- --ignored
+      - name: Compilar
+        run: cargo build --locked --profile entrega -p idkchat
+      - name: Empaquetar
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/entrega/idkchat.exe dist/idkchat-windows-x86_64.exe
+      - name: Probar el instalador
+        # El PowerShell que trae Windows, no el nuevo.
+        shell: powershell
+        run: |
+          $suma = (Get-FileHash dist/idkchat-windows-x86_64.exe).Hash.ToLower()
+          "$suma  idkchat-windows-x86_64.exe" | Set-Content -Encoding Ascii dist/SHA256SUMS
+          $servidor = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '-d', 'dist' -PassThru
+          Start-Sleep 3
+          $env:IDKCHAT_ORIGEN = 'http://127.0.0.1:8765'
+          Get-Content -Raw -Encoding UTF8 instalar.ps1 | Invoke-Expression
+          $c = "$env:LOCALAPPDATA\Programs\idkchat-rs"
+          if (-not (Test-Path "$c\IDKChat.exe")) { throw 'No quedó instalado' }
+          # Que abra y siga abierto.
+          $p = Start-Process "$c\IDKChat.exe" -ArgumentList '--demo', '--oculto' -PassThru
+          Start-Sleep 5
+          if ($p.HasExited) { throw "Se cerró solo: $($p.ExitCode)" }
+          # Actualizar con él abierto: lo cierra y lo vuelve a abrir.
+          Get-Content -Raw -Encoding UTF8 instalar.ps1 | Invoke-Expression
+          if (-not $p.HasExited) { throw 'No se cerró para actualizar' }
+          Start-Sleep 3
+          if (-not (Get-Process IDKChat -ErrorAction SilentlyContinue)) { throw 'No se volvió a abrir' }
+          & powershell -NoProfile -ExecutionPolicy Bypass -File "$c\quitar.ps1"
+          if (Test-Path "$c\IDKChat.exe") { throw 'No se quitó' }
+          Stop-Process $servidor.Id
+          Remove-Item dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  publicar:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: La etiqueta y la versión tienen que coincidir
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: cd dist && sha256sum idkchat-* > SHA256SUMS && cat SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --title "IDKChat ${GITHUB_REF_NAME#v}"
+        env:
+          GH_TOKEN: ${{ github.token }}
