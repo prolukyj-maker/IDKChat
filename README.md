@@ -101,6 +101,8 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   que lleva un monto, como un tiquete), y
   de un anuncio o un enlace se ve a qué sitio lleva de verdad. A un grupo se entra
   desde su invitación. Pagar se hace en el teléfono.
+- **Copiar imágenes:** Ctrl+C con una foto o un sticker elegido, o viéndola en
+  grande; también con clic derecho.
 - **Una sola vista:** si WhatsApp lo entrega aquí, se abre una vez, le avisa a
   quien lo mandó y no se guarda. Si no, dice que lo veas en el teléfono.
 - **Segundo plano:** al cerrar la ventana sigue recibiendo, con su icono en la

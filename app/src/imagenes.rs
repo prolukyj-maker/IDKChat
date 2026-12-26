@@ -182,6 +182,23 @@ fn a_medida(i: image::RgbaImage, lado: u32) -> ColorImage {
     ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
 }
 
+/// La imagen a tamaño completo, para copiarla. De un sticker que se mueve, el
+/// primer cuadro.
+pub fn entera(d: &[u8]) -> Result<image::RgbaImage, String> {
+    if d.len() > 12 && &d[..4] == b"RIFF" && &d[8..12] == b"WEBP" {
+        let dec = webp_animation::Decoder::new(d).map_err(|e| format!("{e:?}"))?;
+        let (a, b) = dec.dimensions();
+        if u64::from(a) * u64::from(b) > 4096 * 4096 {
+            return Err("sticker demasiado grande".into());
+        }
+        let c = dec.into_iter().next().ok_or("la imagen está vacía")?;
+        return image::RgbaImage::from_raw(a, b, c.data().to_vec()).ok_or_else(|| "cuadro dañado".into());
+    }
+    let (i, _) = decodifica(d, 16384)?.into_iter().next().ok_or("la imagen está vacía")?;
+    let px = i.pixels().iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+    image::RgbaImage::from_raw(i.width() as u32, i.height() as u32, px).ok_or_else(|| "imagen dañada".into())
+}
+
 fn decodifica(d: &[u8], lado: u32) -> Result<Vec<(ColorImage, u32)>, String> {
     if d.len() > 12 && &d[..4] == b"RIFF" && &d[8..12] == b"WEBP" {
         let dec = webp_animation::Decoder::new(d).map_err(|e| format!("{e:?}"))?;

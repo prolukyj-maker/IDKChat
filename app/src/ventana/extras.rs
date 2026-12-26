@@ -73,6 +73,7 @@ impl Drop for Visor {
 /// Lo que se pidió con el teclado y se atiende al dibujar.
 #[derive(Default)]
 pub(super) struct Pedido {
+    pub(super) copiar: bool,
     pub(super) guardar: bool,
     pub(super) abrir: bool,
 }
@@ -869,7 +870,9 @@ impl Ventana {
             rb.clicked()
         };
         let cerrar = boton(0.0, "Cerrar");
-        let (mut guardar, mut abrir) = (false, false);
+        let (mut copiar, mut guardar, mut abrir) = (false, false, false);
+        let es_foto = v.video.is_none() && !v.una_vez;
+        let mut del_menu = false;
         let mut pide = std::mem::take(&mut v.pide);
         if v.una_vez {
             // Ni guardar ni sacarlo a otra app.
@@ -877,6 +880,23 @@ impl Ventana {
             ui.painter().text(r.min + vec2(30.0, 30.0), Align2::LEFT_CENTER, "De una sola vista: al cerrar, desaparece", tema::normal(13.5), Color32::WHITE);
         } else {
             (guardar, abrir) = (boton(1.0, "Guardar"), boton(2.0, "Abrir"));
+            copiar = es_foto && boton(3.0, "Copiar");
+            egui::Popup::context_menu(&fondo).show(|ui| {
+                copiar |= es_foto && ui.button("Copiar imagen").clicked();
+                guardar |= ui.button("Guardar en Descargas").clicked();
+                abrir |= ui.button("Abrir con otra app").clicked();
+                del_menu = ui.button("Cerrar").clicked();
+            });
+        }
+        if es_foto {
+            // Con su fondo, que se lea aunque la foto llegue hasta ahí.
+            let g = ui.painter().layout_no_wrap("Ctrl+C copia la imagen · clic derecho para más".into(), tema::normal(12.5), Color32::from_gray(205));
+            let k = Rect::from_min_size(pos2(r.left() + 16.0, r.bottom() - g.size().y - 20.0), g.size() + vec2(16.0, 8.0));
+            ui.painter().rect_filled(k, 4, Color32::from_black_alpha(190));
+            ui.painter().galley(k.min + vec2(8.0, 4.0), g, Color32::WHITE);
+            if copiar || pide.copiar {
+                self.portapapeles.copia_archivo(v.ruta.clone(), ui.ctx());
+            }
         }
         if guardar || pide.guardar {
             let n = format!("idkchat-{}.{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), v.ruta.extension().and_then(|e| e.to_str()).unwrap_or("jpg"));
@@ -894,8 +914,9 @@ impl Ventana {
             }
             abre_fuera(v.ruta.as_os_str());
         }
-        let fuera = fondo.clicked() && !caja.contains(fondo.interact_pointer_pos().unwrap_or_default());
-        if cerrar || fuera || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        // El clic o el Esc que cierran el menú no cierran también la foto.
+        let fuera = fondo.clicked() && !self.habia_menu && !caja.contains(fondo.interact_pointer_pos().unwrap_or_default());
+        if cerrar || del_menu || fuera || !self.habia_menu && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if voz {
                 self.audio = None;
             }

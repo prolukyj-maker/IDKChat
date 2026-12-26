@@ -12,6 +12,7 @@ use eframe::egui::{self, Color32, CornerRadius, Galley, Painter, Pos2, Rect, Res
 use idkchat_motor::{ANONIMO, Nombrado, Entrega, Mensaje, Tipo};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const MARGEN: f32 = 26.0;
@@ -84,7 +85,8 @@ pub enum Accion {
     Eliminar,
     Reintentar,
     GuardarComo,
-    CopiarImagen,
+    /// La imagen de ese archivo, al portapapeles.
+    CopiarImagen(PathBuf),
     Editar,
     Reenviar,
     GuardarSticker,
@@ -292,7 +294,9 @@ impl Fila {
         let (k, relleno) = (est.k, est.relleno());
         let max = ((ancho - 2.0 * MARGEN - if self.sitio.grupo { SANGRIA } else { 0.0 }) * 0.72).clamp(160.0, 520.0);
         let util = max - 2.0 * relleno.x;
+        // Un sticker va suelto, salvo que responda a algo: ahí lleva globo.
         let sticker = m.tipo == Tipo::Sticker;
+        let suelto = sticker && m.cita.is_none();
 
         let etiqueta = format!("{}{}{}", if m.destacado { "★ " } else { "" }, if m.editado { "editado · " } else { "" }, hora_corta(m.hora));
         let hora = ui.fonts_mut(|f| f.layout_no_wrap(etiqueta, tema::normal(10.5), Color32::PLACEHOLDER));
@@ -390,7 +394,7 @@ impl Fila {
         let partes = especial::mide(ui, m, util, texto.as_ref().map(|t| t.size().x).unwrap_or(0.0), self.hoja, k, &|j| nombres.de(j));
         let cita = m.cita.as_ref().map(|c| {
             let foto = !c.mini.is_empty() || c.archivo.is_some();
-            // Un sticker no tiene globo: la cita no lo hace ver enorme.
+            // Junto a un sticker, una cita muy ancha se ve enorme.
             let cabe = if sticker { util.min(290.0) } else { util } - 22.0 - if foto { FOTO_CITA + 8.0 } else { 0.0 };
             let quien = una_linea(ui, &nombres.de(&c.autor), tema::fuerte(12.0 * k), cabe, 1);
             let que = una_linea(ui, &if c.texto.is_empty() { "Mensaje".to_owned() } else { nombres.plano(&c.texto, &c.nombra) }, tema::normal(12.5 * k), cabe, 3);
@@ -443,11 +447,11 @@ impl Fila {
                 }
             }
             // Una foto sin texto lleva la hora encima.
-            None if medio.is_some() && detalle.is_none() => hora_al_lado = true,
+            None if medio.is_some() && detalle.is_none() && (suelto || !sticker) => hora_al_lado = true,
             None => h += 15.0 + partes.abajo.as_ref().map(|a| a.tam.y + 3.0).unwrap_or(0.0),
         }
         w = w.max(ancho_hora);
-        let globo = if sticker { vec2(cita.as_ref().map_or(148.0, |c| c.tam.x.max(148.0)), h + if cita.is_some() { 6.0 } else { 0.0 }) } else { vec2(w, h) + relleno * 2.0 };
+        let globo = if suelto { vec2(148.0, h) } else { vec2(w, h) + relleno * 2.0 };
 
         let reacciones = (!m.reacciones.is_empty()).then(|| {
             let t = m.reacciones.iter().map(|(e, n)| if *n > 1 { format!("{e} {n}") } else { e.clone() }).collect::<Vec<_>>().join("  ");
@@ -490,19 +494,20 @@ impl Fila {
         }
 
         if cx.elegido {
-            let punta = if self.sitio.primero && m.tipo != Tipo::Sticker { COLA } else { 0.0 };
+            let punta = if self.sitio.primero && (m.tipo != Tipo::Sticker || m.cita.is_some()) { COLA } else { 0.0 };
             let r = if m.mio { g.with_max_x(g.right() + punta) } else { g.with_min_x(g.left() - punta) };
             p.rect_stroke(r.expand(4.0), cx.estilo.esquina(), Stroke::new(2.5, pal.texto), StrokeKind::Middle);
         }
         let sticker = m.tipo == Tipo::Sticker;
-        let (fondo, tinta, suave) = if sticker {
+        let suelto = sticker && m.cita.is_none();
+        let (fondo, tinta, suave) = if suelto {
             (Color32::TRANSPARENT, pal.texto, pal.tenue)
         } else if m.mio {
             (pal.realce, pal.sobre_realce, pal.sobre_tenue)
         } else {
             (pal.panel, pal.texto, pal.tenue)
         };
-        if !sticker {
+        if !suelto {
             globo(&p, g, m.mio, self.sitio.primero, cx.estilo.esquina(), fondo, if m.mio && !pal.borde_propio { Stroke::NONE } else { Stroke::new(1.5, pal.texto) });
             // Me nombran a mí: una banda al margen, que se ve de reojo.
             if !m.mio && m.nombra.iter().any(|n| n.yo) {
@@ -510,7 +515,7 @@ impl Fila {
             }
         }
 
-        let dentro = if sticker { g } else { g.shrink2(relleno) };
+        let dentro = if suelto { g } else { g.shrink2(relleno) };
         let mut c = dentro.min;
         if let Some(a) = &x.autor {
             p.galley(c, a.clone(), tinta);
@@ -539,8 +544,8 @@ impl Fila {
             }
             c.y += alto + 6.0;
         }
-        // Con una cita más ancha, el sticker va a su lado del chat.
-        let corre = if sticker && m.mio { g.width() - 148.0 } else { 0.0 };
+        // En un globo más ancho, el sticker va al centro.
+        let corre = if sticker { (dentro.width() - 148.0) / 2.0 } else { 0.0 };
         if let Some(t) = x.medio {
             let caja = Rect::from_min_size(c + vec2(corre, 0.0), vec2(if x.detalle.is_some() { dentro.width() } else { t.x }, t.y));
             let rm = ui.interact(caja, id.with("medio"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -605,7 +610,7 @@ impl Fila {
         let marcas = m.mio && m.tipo != Tipo::Eliminado;
         let ancho = x.hora.size().x + if marcas { 21.0 } else { 0.0 };
         let sobre_foto = x.hora_al_lado && x.texto.is_none();
-        let fin = if sobre_foto { g.max - vec2(if sticker { g.width() - corre - 148.0 + 2.0 } else { relleno.x + 8.0 }, if sticker { 0.0 } else { relleno.y + 7.0 }) } else { dentro.max };
+        let fin = if sobre_foto { g.max - vec2(if sticker { 2.0 } else { relleno.x + 8.0 }, if sticker { 0.0 } else { relleno.y + 7.0 }) } else { dentro.max };
         let ph = fin - vec2(ancho, x.hora.size().y);
         let color = if sobre_foto {
             let caja = Rect::from_min_max(ph, fin).expand2(vec2(7.0, 3.0));
@@ -616,7 +621,7 @@ impl Fila {
         };
         p.galley(ph, x.hora.clone(), color);
         if marcas {
-            pinta_entrega(&p, pos2(fin.x - 16.0, ph.y + x.hora.size().y / 2.0), m.entrega, color, if sticker { pal.texto } else if sobre_foto { Color32::WHITE } else { tinta });
+            pinta_entrega(&p, pos2(fin.x - 16.0, ph.y + x.hora.size().y / 2.0), m.entrega, color, if suelto { pal.texto } else if sobre_foto { Color32::WHITE } else { tinta });
         }
         if m.entrega == Entrega::Fallo && m.mio {
             let c = pos2(g.left() - 18.0, g.center().y);
@@ -810,7 +815,9 @@ pub fn opciones(m: &Mensaje) -> Vec<(String, Accion)> {
     op(m.mio && m.tipo == Tipo::Texto && listo && hace < 14 * 60, "Editar", Accion::Editar);
     op((archivo || !m.texto.is_empty()) && m.caduca == 0 && !matches!(m.tipo, Tipo::Eliminado | Tipo::UnaVez) && (listo || !m.mio), "Reenviar", Accion::Reenviar);
     op(m.tipo == Tipo::Sticker && m.archivo.is_some(), "Guardar sticker", Accion::GuardarSticker);
-    op(m.tipo == Tipo::Imagen && m.archivo.is_some(), "Copiar imagen", Accion::CopiarImagen);
+    if let Some(a) = m.archivo.as_ref().filter(|_| matches!(m.tipo, Tipo::Imagen | Tipo::Sticker)) {
+        op(true, "Copiar imagen", Accion::CopiarImagen(a.clone()));
+    }
     for (_, u) in formato::enlaces(&m.texto).into_iter().take(3) {
         op(true, "Copiar enlace", Accion::Copiar(u));
     }

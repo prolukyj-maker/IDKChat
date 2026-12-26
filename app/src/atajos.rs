@@ -128,6 +128,7 @@ cosas! {
     VisorAdelante "v_adelante" "Video: 5 segundos adelante" Visor ["L"];
     VisorAcercar "v_acercar" "Acercar" Visor ["Plus" "Shift+Plus" "Equals"];
     VisorAlejar "v_alejar" "Alejar" Visor ["Minus"];
+    VisorCopiar "v_copiar" "Copiar la imagen (también Ctrl+C)" Visor ["C"];
     VisorGuardar "v_guardar" "Guardar en Descargas" Visor ["G"];
     VisorFuera "v_fuera" "Abrir con otra app" Visor ["O"];
     VisorEscribir "v_escribir" "Escribirle a quien puso el estado" Visor ["R"];

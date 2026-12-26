@@ -811,7 +811,7 @@ fn una_sola_vista_pregunta_se_ve_y_desaparece() {
     captura(&mut h, "una-vez-abierta-papel");
     // Guardarla o sacarla a otra app no hace nada.
     let n = h.state().avisos.len();
-    h.state_mut().visor.as_mut().unwrap().pide = super::extras::Pedido { guardar: true, abrir: true };
+    h.state_mut().visor.as_mut().unwrap().pide = super::extras::Pedido { copiar: true, guardar: true, abrir: true };
     h.run_steps(3);
     assert_eq!(h.state().avisos.len(), n);
     t(&mut h, Key::Escape);
@@ -1369,6 +1369,50 @@ fn las_tarjetas_se_ven_nitidas_y_en_grande() {
     escribe(&mut h, "bandeja ver la foto");
     t(&mut h, Key::Enter);
     assert_eq!(h.state().visor.as_ref().map(|v| v.ruta.clone()), Some(a));
+}
+
+#[test]
+fn copiar_imagenes_desde_el_chat_y_el_visor() {
+    let mut h = abre([1080.0, 860.0], Modo::Tinta);
+    let copiada = |h: &mut Banco, que: &str| {
+        hasta(h, que, |v| v.avisos.iter().any(|a| a.0 == "Imagen copiada"));
+        h.state_mut().avisos.clear();
+    };
+    con_chat(&mut h, GRUPO);
+    elige(&mut h, |m| m.tipo == Tipo::Imagen && m.archivo.is_some() && !m.texto.is_empty());
+    h.event(egui::Event::Copy);
+    copiada(&mut h, "Ctrl+C con la foto elegida, aunque tenga texto");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "se ve en grande", |v| v.visor.is_some());
+    h.event(egui::Event::Copy);
+    copiada(&mut h, "Ctrl+C en el visor");
+    letra(&mut h, Key::C, "c");
+    copiada(&mut h, "C en el visor");
+    // Clic derecho: el menú, y Esc lo cierra sin cerrar la foto.
+    let c = egui::pos2(540.0, 430.0);
+    let clic = |h: &mut Banco, c: egui::Pos2, button: egui::PointerButton| {
+        h.event(egui::Event::PointerMoved(c));
+        h.run_steps(2);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: c, button, pressed, modifiers: Modifiers::NONE });
+            h.run_steps(2);
+        }
+    };
+    clic(&mut h, c, egui::PointerButton::Secondary);
+    captura(&mut h, "visor-menu");
+    t(&mut h, Key::Escape);
+    assert!(h.state().visor.is_some());
+    clic(&mut h, c, egui::PointerButton::Secondary);
+    clic(&mut h, c + egui::vec2(30.0, 16.0), egui::PointerButton::Primary);
+    copiada(&mut h, "«Copiar imagen» del menú");
+    t(&mut h, Key::Escape);
+    assert!(h.state().visor.is_none());
+    // Un sticker también, aunque sea WebP.
+    con_chat(&mut h, RAROS);
+    elige(&mut h, |m| m.tipo == Tipo::Sticker && !m.mio);
+    captura(&mut h, "sticker-cita");
+    letra(&mut h, Key::C, "c");
+    copiada(&mut h, "un sticker");
 }
 
 #[test]

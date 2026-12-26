@@ -431,7 +431,8 @@ pub fn opciones(m: &Mensaje) -> Vec<(String, Accion)> {
                         v.push((format!("{de}{}", b.texto), a));
                     }
                 }
-                if h.archivo.is_some() {
+                if let Some(a) = &h.archivo {
+                    v.push((format!("{de}{}", if de.is_empty() { "Copiar la foto" } else { "copiar la foto" }), Accion::CopiarImagen(a.clone())));
                     v.push((format!("{de}{}", if de.is_empty() { "Ver la foto" } else { "ver la foto" }), Accion::VerHoja(i)));
                 }
             }

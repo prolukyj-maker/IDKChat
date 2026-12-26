@@ -386,6 +386,12 @@ impl Ventana {
 
     // ── Lo que llega del motor ───────────────────────────────────────────
     fn escucha(&mut self, ctx: &egui::Context) {
+        while let Ok(r) = self.portapapeles.copiadas.try_recv() {
+            match r {
+                Ok(()) => self.avisa("Imagen copiada"),
+                Err(e) => self.avisa(format!("No se pudo copiar la imagen: {e}")),
+            }
+        }
         while let Some(e) = self.motor.siguiente() {
             match e {
                 Evento::Conexion(c) => {
@@ -1553,15 +1559,7 @@ impl Ventana {
             Accion::Editar => self.edita(&m),
             Accion::Reenviar => self.reenvio = Some(Reenvio::de(m)),
             Accion::GuardarSticker => self.motor.manda(Orden::GuardarSticker { chat, id }),
-            Accion::CopiarImagen => {
-                match m.archivo.as_ref().and_then(|r| std::fs::read(r).ok()).and_then(|d| image::load_from_memory(&d).ok()) {
-                    Some(i) => {
-                        self.portapapeles.copia_imagen(i.into_rgba8());
-                        self.avisa("Imagen copiada");
-                    }
-                    None => self.avisa("No se pudo copiar la imagen"),
-                }
-            }
+            Accion::CopiarImagen(r) => self.portapapeles.copia_archivo(r, ctx),
             Accion::IrA(id) => self.charla.ir_a = Some(id),
             Accion::Responder if self.no_se_escribe().is_some() => {
                 let m = self.no_se_escribe().unwrap_or_default();

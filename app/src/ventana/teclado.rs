@@ -128,6 +128,15 @@ pub(super) struct Pregunta {
     pub(super) orden: Orden,
 }
 
+/// Ctrl+C no llega como tecla: el sistema lo entrega ya como «copiar».
+fn pide_copia(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        let hay = i.events.len();
+        i.events.retain(|e| !matches!(e, egui::Event::Copy));
+        i.events.len() < hay
+    })
+}
+
 const RAPIDAS: [Key; 6] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
 const FILA: f32 = 36.0;
 
@@ -239,7 +248,7 @@ impl Ventana {
             return;
         }
         if self.visor.is_some() {
-            if let Some(c) = self.aj.atajos.pulsado(ctx, &[Grupo::Visor]) {
+            if let Some(c) = self.aj.atajos.pulsado(ctx, &[Grupo::Visor]).or_else(|| pide_copia(ctx).then_some(Cosa::VisorCopiar)) {
                 self.pide_visor(c);
             }
             return;
@@ -288,7 +297,7 @@ impl Ventana {
             self.haz(ctx, i, Accion::Reaccionar(if m.mi_reaccion == e { String::new() } else { e.to_owned() }));
             return;
         }
-        if let Some(c) = self.aj.atajos.pulsado(ctx, &[Grupo::Mensaje]) {
+        if let Some(c) = self.aj.atajos.pulsado(ctx, &[Grupo::Mensaje]).or_else(|| pide_copia(ctx).then_some(Cosa::Copiar)) {
             self.pide(ctx, c);
         }
     }
@@ -325,7 +334,11 @@ impl Ventana {
             Cosa::Destacar => si(Accion::Destacar(!m.destacado)),
             Cosa::Transcribir => si(Accion::Transcribir),
             Cosa::Reenviar => si(Accion::Reenviar),
-            Cosa::Copiar => hay.iter().find(|a| matches!(a, Accion::Copiar(_))).cloned().or_else(|| si(Accion::CopiarImagen)),
+            // De una foto se copia la foto; su texto está en el menú.
+            Cosa::Copiar => {
+                let foto = hay.iter().find(|a| matches!(a, Accion::CopiarImagen(_)) && m.tipo.tiene_archivo());
+                foto.or_else(|| hay.iter().find(|a| matches!(a, Accion::Copiar(_)))).cloned()
+            }
             Cosa::Guardar => si(Accion::GuardarComo),
             Cosa::AbrirFuera => si(Accion::Abrir),
             Cosa::IrCita => m.cita.as_ref().map(|c| Accion::IrA(c.id.clone())),
@@ -548,6 +561,7 @@ impl Ventana {
     fn pide_visor(&mut self, c: Cosa) {
         let Some(v) = &mut self.visor else { return };
         match c {
+            Cosa::VisorCopiar => v.pide.copiar = true,
             Cosa::VisorGuardar => v.pide.guardar = true,
             Cosa::VisorFuera => v.pide.abrir = true,
             Cosa::VisorPausa => v.pausa(),

@@ -23,10 +23,21 @@ pub enum Pegado {
 enum Copia {
     Texto(String),
     Imagen(usize, usize, Vec<u8>),
+    /// Una imagen guardada. Se abre en el hilo: una foto grande tarda. Luego
+    /// se despierta a la ventana para que diga cómo salió.
+    Archivo(PathBuf, egui::Context),
+}
+
+fn abre(r: &Path) -> Result<arboard::ImageData<'static>, String> {
+    let i = crate::imagenes::entera(&std::fs::read(r).map_err(|e| e.to_string())?)?;
+    let (a, b) = i.dimensions();
+    Ok(arboard::ImageData { width: a as usize, height: b as usize, bytes: i.into_raw().into() })
 }
 
 pub struct Portapapeles {
     copia: Sender<Copia>,
+    /// Cómo salió cada imagen que se mandó a copiar.
+    pub copiadas: Receiver<Result<(), String>>,
     lee: Option<Receiver<Option<Pegado>>>,
     carpeta: PathBuf,
     marcado: bool,
@@ -36,6 +47,7 @@ impl Portapapeles {
     /// `carpeta`: dónde guardar las imágenes pegadas.
     pub fn nuevo(carpeta: PathBuf) -> Self {
         let (copia, rx) = channel();
+        let (dice, copiadas) = channel();
         // Quien copia tiene que seguir vivo para entregarlo cuando otra app lo
         // pida: por eso el hilo y su conexión duran lo mismo que la ventana.
         std::thread::Builder::new()
@@ -43,11 +55,29 @@ impl Portapapeles {
             .spawn(move || {
                 let mut p = None;
                 while let Ok(c) = rx.recv() {
+                    // Las pruebas no tocan lo que la persona tenga copiado.
+                    if cfg!(test) {
+                        if let Copia::Archivo(r, _) = c {
+                            let _ = dice.send(abre(&r).map(|_| ()));
+                        }
+                        continue;
+                    }
                     if p.is_none() {
                         p = arboard::Clipboard::new().ok();
                     }
-                    let Some(p) = &mut p else { continue };
+                    let Some(p) = &mut p else {
+                        if let Copia::Archivo(_, ctx) = c {
+                            let _ = dice.send(Err("el sistema no dejó usar el portapapeles".into()));
+                            ctx.request_repaint();
+                        }
+                        continue;
+                    };
                     let r = match c {
+                        Copia::Archivo(r, ctx) => {
+                            let _ = dice.send(abre(&r).and_then(|i| p.set_image(i).map_err(|e| e.to_string())));
+                            ctx.request_repaint();
+                            continue;
+                        }
                         Copia::Texto(t) => p.set_text(t),
                         Copia::Imagen(width, height, d) => p.set_image(arboard::ImageData { width, height, bytes: d.into() }),
                     };
@@ -57,12 +87,11 @@ impl Portapapeles {
                 }
             })
             .expect("hilo del portapapeles");
-        Portapapeles { copia, lee: None, carpeta, marcado: false }
+        Portapapeles { copia, copiadas, lee: None, carpeta, marcado: false }
     }
 
-    pub fn copia_imagen(&self, i: image::RgbaImage) {
-        let (a, b) = i.dimensions();
-        let _ = self.copia.send(Copia::Imagen(a as usize, b as usize, i.into_raw()));
+    pub fn copia_archivo(&self, r: PathBuf, ctx: &egui::Context) {
+        let _ = self.copia.send(Copia::Archivo(r, ctx.clone()));
     }
 
     /// Antes de cada cuadro. El texto entra como si egui lo hubiera pegado;
