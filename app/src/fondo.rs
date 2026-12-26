@@ -8,7 +8,8 @@ use crate::ajustes::Ajustes;
 use crate::bandeja::Bandeja;
 use crate::burbuja::Nombres;
 use crate::notifica::Notifica;
-use idkchat_motor::{Chat, Conexion, Evento, Motor, Orden};
+use crate::responde::Recibido;
+use idkchat_motor::{Chat, Conexion, Entrega, Evento, Motor, Orden};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -21,10 +22,21 @@ use std::sync::{Arc, Mutex};
 pub enum Recado {
     Abrir,
     Chat(String),
+    /// Contestar desde el aviso.
+    Responde(Recibido),
+    Leido(String),
     CambiaAvisos,
     Salir,
     /// Solo para despertar: el motor tiene algo.
     Motor,
+}
+
+/// Qué viene después de esperar sin ventana.
+#[derive(Debug, PartialEq)]
+pub enum Sigue {
+    Ventana,
+    Responde(Recibido),
+    Salir,
 }
 
 type Timbre = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
@@ -105,8 +117,8 @@ impl Memoria {
         !self.salir && self.aj.segundo_plano && !matches!(self.conexion, Conexion::SinVincular { .. })
     }
 
-    /// Sin ventana: se duerme hasta que pase algo. `true` si hay que abrirla.
-    pub fn espera(&mut self) -> bool {
+    /// Sin ventana: se duerme hasta que haya que abrir una o salir.
+    pub fn espera(&mut self) -> Sigue {
         *self.buzon.timbre.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let tx = self.buzon.tx.clone();
         self.motor.al_recibir(Arc::new(move || {
@@ -119,21 +131,25 @@ impl Memoria {
             self.bandeja.pon(&self.chats, self.aj.avisar);
             match self.recados.recv() {
                 Ok(Recado::Motor) => self.escucha(),
-                Ok(Recado::Abrir) => return true,
+                Ok(Recado::Abrir) => return Sigue::Ventana,
                 Ok(Recado::Chat(j)) => {
                     self.abierto = j;
-                    return true;
+                    return Sigue::Ventana;
                 }
-                Ok(Recado::CambiaAvisos) => {
-                    self.aj.avisar = !self.aj.avisar;
-                    self.aj.guarda();
-                }
-                Ok(Recado::Salir) | Err(_) => return false,
+                Ok(Recado::Responde(r)) => return Sigue::Responde(r),
+                Ok(Recado::Leido(chat)) => self.motor.manda(Orden::Leido { chat }),
+                Ok(Recado::CambiaAvisos) => self.cambia_avisos(),
+                Ok(Recado::Salir) | Err(_) => return Sigue::Salir,
             }
         }
     }
 
-    fn escucha(&mut self) {
+    pub fn cambia_avisos(&mut self) {
+        self.aj.avisar = !self.aj.avisar;
+        self.aj.guarda();
+    }
+
+    pub fn escucha(&mut self) {
         while let Some(e) = self.motor.siguiente() {
             self.atiende(e);
         }
@@ -161,8 +177,10 @@ impl Memoria {
             Evento::Chats(c) => self.chats = c,
             Evento::Nuevo { chat, titulo, texto } if self.aj.avisar => {
                 let foto = self.fotos.get(&chat).cloned();
-                self.notifica.manda(chat, titulo, Nombres(&self.nombres).plano(&texto), foto);
+                self.notifica.manda(&self.aj, Recibido { chat, titulo, texto: Nombres(&self.nombres).plano(&texto) }, foto);
             }
+            // Se respondió desde un aviso y no hay ventana donde verlo.
+            Evento::Mensaje(m) if m.mio && m.entrega == Entrega::Fallo => self.notifica.dice("Tu mensaje no se envió", "Abre IDKChat para volver a intentarlo."),
             Evento::Contactos(v) => self.contactos = v,
             Evento::Stickers(v) => self.stickers = v,
             Evento::Nombres(v) => self.nombres.extend(v),
@@ -191,7 +209,7 @@ mod pruebas {
                 std::thread::sleep(Duration::from_millis(100));
                 b.manda(Recado::Abrir);
             });
-            assert!(m.espera());
+            assert_eq!(m.espera(), Sigue::Ventana);
             h.join().unwrap();
             if !m.chats.is_empty() {
                 break;
@@ -199,12 +217,26 @@ mod pruebas {
         }
         m.buzon.manda(Recado::CambiaAvisos);
         m.buzon.manda(Recado::Chat("a@s.whatsapp.net".into()));
-        assert!(m.espera(), "se pidió abrir un chat");
+        assert_eq!(m.espera(), Sigue::Ventana, "se pidió abrir un chat");
         assert_eq!(m.abierto, "a@s.whatsapp.net");
         assert!(!m.chats.is_empty() && m.yo.as_deref() == Some("Demo") && m.conexion == Conexion::Conectado);
         assert!(m.aj.avisar && m.sigue());
+        // Responder y marcar leído desde un aviso.
+        let con = m.chats.iter().find(|c| c.sin_leer > 0).expect("la demostración trae sin leer").jid.clone();
+        let r = Recibido { chat: con.clone(), titulo: "Ana".into(), texto: "hola".into() };
+        m.buzon.manda(Recado::Leido(con.clone()));
+        m.buzon.manda(Recado::Responde(r.clone()));
+        assert_eq!(m.espera(), Sigue::Responde(r));
+        for _ in 0..200 {
+            m.escucha();
+            if m.chats.iter().any(|c| c.jid == con && c.sin_leer == 0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(m.chats.iter().any(|c| c.jid == con && c.sin_leer == 0));
         m.buzon.manda(Recado::Salir);
-        assert!(!m.espera());
+        assert_eq!(m.espera(), Sigue::Salir);
     }
 
     #[test]

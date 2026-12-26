@@ -41,6 +41,8 @@ enum Interno {
     Asuntos(Vec<(String, String)>),
     Aviso(String),
     ReaccionFallida { chat: String, id: String },
+    /// WhatsApp aceptó lo que se le hizo a un chat.
+    Cambiado { chat: String, cambio: Cambio },
 }
 
 /// Un trozo del historial que manda el teléfono, ya decodificado.
@@ -60,7 +62,7 @@ struct ChatViejo {
     sin_leer: u32,
     fijado: bool,
     archivado: bool,
-    silenciado: bool,
+    silencio: Silencio,
     temporal: u32,
 }
 
@@ -592,7 +594,7 @@ fn lee_historial(x: &LazyHistorySync, yo: &str, itx: &mpsc::UnboundedSender<Inte
             sin_leer: c.unread_count.unwrap_or(0),
             fijado: c.pinned.unwrap_or(0) > 0,
             archivado: c.archived == Some(true),
-            silenciado: c.mute_end_time.unwrap_or(0) as i64 > ahora(),
+            silencio: Silencio::de_whatsapp(c.mute_end_time.unwrap_or(0) as i64),
             temporal: c.ephemeral_expiration.unwrap_or(0),
         });
         // Trozos pequeños: la ventana sigue respondiendo mientras se guardan.
@@ -865,6 +867,7 @@ impl Nucleo {
             Orden::Foto { jid } => self.pide_foto(jid, false)?,
             Orden::FotoGrande { jid } => self.pide_foto(jid, true)?,
             Orden::Leido { chat } => self.leido(chat)?,
+            Orden::Chat { chat, cambio } => self.cambia(chat, cambio)?,
             Orden::Escribiendo { chat, si } => {
                 if let (true, Some(j)) = (*self.conectado.borrow(), self.destino(&chat)?) {
                     let cli = self.cli.clone();
@@ -1235,6 +1238,29 @@ impl Nucleo {
         Ok(())
     }
 
+    /// Primero en WhatsApp: si no se pudo, aquí no debe parecer que sí.
+    fn cambia(&mut self, chat: String, cambio: Cambio) -> Db {
+        let Some(j) = self.destino(&chat)? else { return Ok(()) };
+        if !*self.conectado.borrow() {
+            self.tx.manda(Evento::Aviso("Sin conexión con WhatsApp: no se cambió nada".into()));
+            return Ok(());
+        }
+        let (cli, itx) = (self.cli.clone(), self.itx.clone());
+        tokio::spawn(async move {
+            let a = cli.chat_actions();
+            let r = match &cambio {
+                Cambio::Silencio(Silencio::No) => a.unmute_chat(&j).await,
+                Cambio::Silencio(Silencio::Siempre) => a.mute_chat(&j).await,
+                Cambio::Silencio(Silencio::Hasta(f)) => a.mute_chat_until(&j, f * 1000).await,
+            };
+            let _ = itx.send(match r {
+                Ok(()) => Interno::Cambiado { chat, cambio },
+                Err(e) => Interno::Aviso(format!("WhatsApp no aceptó el cambio: {e}")),
+            });
+        });
+        Ok(())
+    }
+
     fn pide_historial(&mut self, chat: &str) -> Db {
         let h = self.h.as_ref().expect("solo se llama con historial");
         let mas_viejo = h.mas_viejo(chat)?;
@@ -1279,6 +1305,7 @@ impl Nucleo {
             self.manda_contactos()?;
         }
         let Some(h) = &self.h else { return Ok(()) };
+        self.chats_sucios |= h.silencios_cumplidos()?;
         for (chat, id, archivo) in h.vencidos(ahora())? {
             borra_medio(&self.carpeta, archivo.map(PathBuf::from));
             self.chats_sucios = true;
@@ -1372,7 +1399,13 @@ impl Nucleo {
             }
             Event::PinUpdate(p) => self.marca(&p.jid, Marca::Fijado, p.action.pinned == Some(true))?,
             Event::ArchiveUpdate(p) => self.marca(&p.jid, Marca::Archivado, p.action.archived == Some(true))?,
-            Event::MuteUpdate(p) => self.marca(&p.jid, Marca::Silenciado, p.action.muted == Some(true))?,
+            Event::MuteUpdate(p) => {
+                let j = p.jid.to_non_ad_string();
+                if let Some(h) = self.h.as_ref().filter(|_| chat_admitido(&j)) {
+                    let s = if p.action.muted == Some(true) { Silencio::de_whatsapp(p.action.mute_end_timestamp.unwrap_or(-1)) } else { Silencio::No };
+                    self.chats_sucios |= h.silencia(&h.canonico(&j)?, s)?;
+                }
+            }
             Event::MarkChatAsReadUpdate(p) => {
                 if let Some(h) = &self.h
                     && !p.from_full_sync
@@ -1658,6 +1691,12 @@ impl Nucleo {
                     self.chats_sucios |= h.nombra(&j, &n, Origen::Guardado)?;
                 }
             }
+            Interno::Cambiado { chat, cambio } => {
+                if let Some(h) = &self.h {
+                    h.aplica(&chat, &cambio)?;
+                    self.chats_sucios = true;
+                }
+            }
             Interno::ReaccionFallida { chat, id } => {
                 if let Some(h) = &self.h {
                     h.reacciona(&chat, &id, &self.yo, "")?;
@@ -1690,7 +1729,7 @@ impl Nucleo {
                     h.pon_temporal(&j, c.temporal)?;
                     h.marca(&j, Marca::Fijado, c.fijado)?;
                     h.marca(&j, Marca::Archivado, c.archivado)?;
-                    h.marca(&j, Marca::Silenciado, c.silenciado)?;
+                    h.silencia(&j, c.silencio)?;
                 }
             }
             for mut m in l.mensajes {
@@ -1958,9 +1997,20 @@ mod pruebas {
         n.recibe(&llega(ANA, ANA, None, false, "A", wa::Message::text("hola"))).await.unwrap();
         assert_eq!(avisos(&rx), [("ana ✨".to_owned(), "hola".to_owned())], "uno solo aunque llegue repetido");
         n.recibe(&llega(ANA, YO, None, true, "B", wa::Message::text("mío"))).await.unwrap();
-        n.h.as_ref().unwrap().marca(ANA, crate::historial::Marca::Silenciado, true).unwrap();
+        n.interno(Interno::Cambiado { chat: ANA.into(), cambio: Cambio::Silencio(Silencio::Siempre) }).unwrap();
         n.recibe(&llega(ANA, ANA, None, false, "C", wa::Message::text("chss"))).await.unwrap();
         assert!(avisos(&rx).is_empty(), "ni lo propio ni lo silenciado");
+        // Un silencio cumplido vuelve a avisar aunque nadie lo quite.
+        n.interno(Interno::Cambiado { chat: ANA.into(), cambio: Cambio::Silencio(Silencio::Hasta(ahora() - 1)) }).unwrap();
+        n.recibe(&llega(ANA, ANA, None, false, "D", wa::Message::text("ya"))).await.unwrap();
+        assert_eq!(avisos(&rx).len(), 1);
+        n.chats_sucios = false;
+        n.limpia().unwrap();
+        assert!(n.chats_sucios, "la lista se entera");
+        // Sin conexión no se finge que se cambió.
+        n.conectado.send_replace(false);
+        n.orden(Orden::Chat { chat: ANA.into(), cambio: Cambio::Silencio(Silencio::Siempre) }).unwrap();
+        assert!(!n.h.as_ref().unwrap().silenciado(ANA).unwrap() && rx.try_iter().any(|e| matches!(e, Evento::Aviso(_))));
     }
 
     #[tokio::test(flavor = "multi_thread")]

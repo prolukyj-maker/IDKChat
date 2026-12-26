@@ -192,6 +192,42 @@ pub enum Conexion {
     Desconectado(String),
 }
 
+/// Hasta cuándo no avisa un chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Silencio {
+    #[default]
+    No,
+    Siempre,
+    /// Segundos Unix en que vuelve a avisar.
+    Hasta(i64),
+}
+impl Silencio {
+    /// Como lo da WhatsApp: negativo es para siempre, y según de dónde venga
+    /// está en segundos o en milisegundos.
+    pub fn de_whatsapp(fin: i64) -> Self {
+        match fin {
+            0 => Silencio::No,
+            f if f < 0 => Silencio::Siempre,
+            f if f > 100_000_000_000 => Silencio::Hasta(f / 1000),
+            f => Silencio::Hasta(f),
+        }
+    }
+    /// En la base: 0 no, 1 siempre, y si no, la hora en que termina.
+    pub(crate) fn numero(self) -> i64 {
+        match self {
+            Silencio::No => 0,
+            Silencio::Siempre => 1,
+            Silencio::Hasta(f) => f.max(2),
+        }
+    }
+}
+
+/// Algo que se le hace a un chat entero.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cambio {
+    Silencio(Silencio),
+}
+
 /// Lo que la ventana le pide al motor.
 #[derive(Clone, Debug)]
 pub enum Orden {
@@ -230,6 +266,8 @@ pub enum Orden {
     /// El chat abierto se está viendo con la ventana en primer plano.
     Leido { chat: String },
     Escribiendo { chat: String, si: bool },
+    /// Se hace en WhatsApp y, si sale bien, también aquí.
+    Chat { chat: String, cambio: Cambio },
     /// La ventana ganó o perdió el foco.
     Foco(bool),
     Desvincular,

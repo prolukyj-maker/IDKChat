@@ -62,6 +62,7 @@ cosas! {
     IrEscribir "ir_escribir" "Ir a escribir" General ["Ctrl+Down"];
     Tema "tema" "Cambiar entre tinta y papel" General [];
     Avisar "avisar" "Activar o apagar las notificaciones" General [];
+    Muestra "aviso_muestra" "Lo que enseñan las notificaciones" General [];
     Desvincular "desvincular" "Desvincular este equipo" General [];
     SegundoPlano "segundo_plano" "Seguir recibiendo al cerrar la ventana" General [];
     InicioSolo "inicio_solo" "Iniciar con el sistema" General [];
@@ -79,6 +80,7 @@ cosas! {
     AlFinal "al_final" "Ir al último mensaje" Chats ["Ctrl+End"];
     FotoChat "foto_chat" "Ver la foto del chat" Chats [];
     PedirViejos "pedir_viejos" "Pedir mensajes anteriores al teléfono" Chats [];
+    OpcionesChat "opciones_chat" "Opciones del chat" Chats ["Ctrl+M"];
     CerrarChat "cerrar_chat" "Cerrar el chat" Chats ["Ctrl+W"];
     Adjuntar "adjuntar" "Adjuntar archivos" Escribir ["Ctrl+O"];
     Emojis "emojis" "Emojis" Escribir ["Ctrl+E"];

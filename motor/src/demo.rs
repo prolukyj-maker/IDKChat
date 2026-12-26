@@ -134,7 +134,7 @@ impl Demo {
         let _ = self.h.usa_sticker(&self.dir.join("s.webp"), 1);
         let _ = self.h.marca(&m, Marca::Fijado, true);
         let _ = self.h.pon_sin_leer(&persona(2), 1);
-        let _ = self.h.marca(&persona(8), Marca::Silenciado, true);
+        let _ = self.h.silencia(&persona(8), Silencio::Siempre);
         let _ = self.h.marca(&persona(20), Marca::Archivado, true);
         if muchos > 0 {
             let j = persona(6);
@@ -185,6 +185,12 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
     // Lo que pasará solo dentro de un rato: respuestas y confirmaciones.
     let mut luego: VecDeque<(std::time::Instant, Orden)> = VecDeque::new();
     let en = |ms: u64| std::time::Instant::now() + Duration::from_millis(ms);
+    // Para probar los avisos: que llegue algo pasados esos milisegundos.
+    if let Some(ms) = std::env::var("IDKCHAT_LLEGA").ok().and_then(|v| v.parse::<u64>().ok()) {
+        for (k, t) in ["¿Estás?", "Es que <b>necesito</b> contarte algo"].into_iter().enumerate() {
+            luego.push_back((en(ms + 300 * k as u64), Orden::Texto { chat: persona(3), texto: t.into(), cita: None, menciones: vec![] }));
+        }
+    }
     loop {
         let o = match luego.front() {
             Some((t, _)) if *t <= std::time::Instant::now() => {
@@ -280,6 +286,10 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 }
             }
             Orden::Chats => d.chats(),
+            Orden::Chat { chat, cambio } => {
+                let _ = d.h.aplica(&chat, &cambio);
+                d.chats();
+            }
             Orden::Voz { chat, ruta, segundos, onda, .. } => {
                 let id = d.pon(&chat, None, ahora(), Contenido { tipo: Tipo::Voz, medio: Some(Medio { segundos, onda, mime: "audio/ogg".into(), ..Default::default() }), ..Default::default() });
                 let _ = d.h.pon_archivo(&chat, &id, &ruta);

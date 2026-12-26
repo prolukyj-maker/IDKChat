@@ -7,6 +7,7 @@ use crate::fondo::{Memoria, Recado};
 use crate::imagenes::Imagenes;
 use crate::notifica::Notifica;
 use crate::paneles::{Selector, aspa};
+use crate::responde::Recibido;
 use crate::portapapeles::{Pegado, Portapapeles};
 use crate::sonido::{Audio, Grabacion, Video};
 use crate::tema::{self, Modo, Paleta};
@@ -23,7 +24,10 @@ use std::time::{Duration, Instant};
 mod extras;
 #[cfg(test)]
 mod pruebas_teclado;
+mod chats;
 mod teclado;
+#[cfg(test)]
+pub(crate) use pruebas_teclado::captura_de;
 use extras::{EnChat, Panel, Reenvio, Visor};
 use teclado::{Comandos, Pregunta, Teclado, Zona, a_la_vista, botones, marco, mueve};
 
@@ -341,7 +345,7 @@ impl Ventana {
                 Evento::Nuevo { chat, titulo, texto } => {
                     if self.aj.avisar && !(self.foco && self.charla.jid == chat) {
                         let foto = self.fotos.get(&chat).cloned();
-                        self.notifica.manda(chat, titulo, Nombres(&self.nombres).plano(&texto), foto);
+                        self.notifica.manda(&self.aj, Recibido { chat, titulo, texto: Nombres(&self.nombres).plano(&texto) }, foto);
                     }
                 }
                 Evento::Contactos(v) => self.contactos = v,
@@ -457,8 +461,10 @@ impl Ventana {
                     self.guarda_ajustes();
                 }
                 Recado::Salir => self.sal(ctx),
-                Recado::Abrir | Recado::Chat(_) => {
-                    if let Recado::Chat(j) = r {
+                Recado::Leido(chat) => self.motor.manda(Orden::Leido { chat }),
+                // Con la ventana abierta, el mejor sitio para responder es el chat.
+                Recado::Abrir | Recado::Chat(_) | Recado::Responde(_) => {
+                    if let Recado::Chat(j) | Recado::Responde(Recibido { chat: j, .. }) = r {
                         self.visor = None;
                         self.abre_chat(&j);
                     }
@@ -628,13 +634,13 @@ impl Ventana {
             ui.painter().hline(b.center().x - 8.0..=b.center().x + 8.0, b.center().y + k as f32 * 5.5, Stroke::new(1.8, pal.texto));
         }
         egui::Popup::menu(&rb).align(egui::RectAlign::BOTTOM_END).show(|ui| {
-            ui.set_min_width(210.0);
+            ui.set_min_width(236.0);
             if let Some(y) = &self.yo {
                 ui.label(egui::RichText::new(if y.nombre.is_empty() { "Tu cuenta" } else { &y.nombre }).font(tema::fuerte(13.0)));
                 ui.separator();
             }
             let otro = if self.aj.modo == Modo::Tinta { "Pasar a papel" } else { "Pasar a tinta" };
-            let b = |t: &str| egui::Button::selectable(false, t.to_owned()).min_size(vec2(206.0, 28.0));
+            let b = |t: &str| egui::Button::selectable(false, t.to_owned()).min_size(vec2(232.0, 28.0));
             if ui.add(b(otro)).clicked() {
                 self.aj.modo = if self.aj.modo == Modo::Tinta { Modo::Papel } else { Modo::Tinta };
                 tema::aplica(ui.ctx(), self.aj.modo);
@@ -645,6 +651,9 @@ impl Ventana {
                 self.aj.avisar = !self.aj.avisar;
                 self.guarda_ajustes();
                 ui.close();
+            }
+            if ui.add(b(&format!("Los avisos enseñan: {}", self.aj.muestra.dicho()))).clicked() {
+                self.pide(ui.ctx(), crate::atajos::Cosa::Muestra);
             }
             if ui.add(b(if self.aj.segundo_plano { "Seguir al cerrar: sí" } else { "Seguir al cerrar: no" })).clicked() {
                 self.pide(ui.ctx(), crate::atajos::Cosa::SegundoPlano);
@@ -866,6 +875,14 @@ impl Ventana {
             p.line_segment([k + vec2(0.0, 1.0), k + vec2(0.0, 6.0)], s);
             fin -= 18.0;
         }
+        if c.silenciado {
+            // Un parlante tachado.
+            let k = pos2(fin - 7.0, y + 9.0);
+            let s = Stroke::new(1.5, tenue);
+            p.add(Shape::closed_line([(-5.0, -2.0), (-2.5, -2.0), (1.0, -5.0), (1.0, 5.0), (-2.5, 2.0), (-5.0, 2.0)].map(|(x, y)| k + vec2(x, y)).to_vec(), s));
+            p.line_segment([k + vec2(-6.0, 6.0), k + vec2(5.0, -6.0)], s);
+            fin -= 19.0;
+        }
         let mut x = izq;
         let borrador = self.borradores.get(&c.jid).filter(|_| !elegido);
         let (t, fuerte) = if let Some((quien, _)) = self.escribiendo.get(&c.jid) {
@@ -881,7 +898,9 @@ impl Ventana {
         };
         let g = corta(&t, if fuerte { tema::fuerte(13.0) } else { tema::normal(13.0) }, fin - x);
         p.galley(pos2(x, y), g, if fuerte { tinta } else { tenue });
-        resp.clicked()
+        let abre = resp.clicked();
+        resp.context_menu(|ui| self.menu_chat(ui, &c.jid));
+        abre
     }
 
     fn conversacion(&mut self, ui: &mut Ui, r: Rect, angosta: bool) {
@@ -925,7 +944,14 @@ impl Ventana {
         if rl.clicked() {
             self.en_chat = if self.en_chat.is_some() { None } else { Some(EnChat::nueva()) };
         }
-        let p = ui.painter().with_clip_rect(cab.with_max_x(lupa.x - 24.0));
+        // Lo que se le puede hacer al chat.
+        let mas = lupa - vec2(38.0, 0.0);
+        let rm = ui.interact(Rect::from_center_size(mas, vec2(36.0, 36.0)), ui.scope_id().with("opciones"), Sense::click()).on_hover_text("Opciones del chat").on_hover_cursor(egui::CursorIcon::PointingHand);
+        for k in -1..=1 {
+            ui.painter().circle_filled(mas + vec2(0.0, k as f32 * 6.0), 2.0, if rm.hovered() { pal.texto } else { pal.tenue });
+        }
+        egui::Popup::menu(&rm).align(egui::RectAlign::BOTTOM_END).show(|ui| self.menu_chat(ui, &jid));
+        let p = ui.painter().with_clip_rect(cab.with_max_x(mas.x - 24.0));
         p.text(pos2(tx, cab.center().y - if sub.is_empty() { 0.0 } else { 9.0 }), Align2::LEFT_CENTER, &nombre, tema::titulo(17.0), pal.texto);
         p.text(pos2(tx, cab.center().y + 12.0), Align2::LEFT_CENTER, sub, tema::normal(12.0), pal.tenue);
 

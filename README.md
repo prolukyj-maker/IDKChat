@@ -46,7 +46,11 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 - **Buscar:** arriba a la izquierda, en chats, contactos y mensajes; Ctrl+F
   dentro de un chat. Escribe un número con código de país para un chat nuevo.
 - **Stickers:** clic derecho en uno para guardarlo.
-- **Notificaciones** del escritorio; al tocar una se abre su chat.
+- **Notificaciones** del escritorio; al tocar una se abre su chat. «Responder»
+  abre una ventanita para contestar sin abrir todo, y «Marcar leído» hace eso.
+  En el menú se elige si enseñan el mensaje, solo de quién es o nada.
+- **Silenciar** un chat por 8 horas, una semana o siempre: clic derecho en la
+  lista, los tres puntos del chat o Ctrl+M.
 - **Segundo plano:** al cerrar la ventana sigue recibiendo, con su icono en la
   bandeja. Abrirlo otra vez muestra el que ya estaba. En el menú se cambia eso y
   se elige si inicia con el sistema. Ctrl+Q lo cierra del todo.

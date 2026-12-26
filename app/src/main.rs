@@ -19,12 +19,13 @@ mod instancia;
 mod notifica;
 mod paneles;
 mod portapapeles;
+mod responde;
 mod sonido;
 mod tema;
 mod ventana;
 
 use eframe::egui;
-use fondo::Memoria;
+use fondo::{Memoria, Sigue};
 use idkchat_motor::Motor;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -88,27 +89,35 @@ fn main() -> eframe::Result {
     unica.atiende(m.buzon.clone());
 
     // Una ventana tras otra, con las mismas conversaciones.
-    let mut abrir = !oculto;
+    let mut que = if oculto { m.espera() } else { Sigue::Ventana };
     loop {
-        if abrir {
-            let mut v = egui::ViewportBuilder::default().with_title("IDKChat").with_app_id("idkchat").with_inner_size([1080.0, 720.0]).with_min_inner_size([420.0, 420.0]).with_drag_and_drop(true);
+        let casa: Rc<RefCell<Option<Memoria>>> = Default::default();
+        let c = casa.clone();
+        let v = egui::ViewportBuilder::default().with_app_id("idkchat");
+        let opciones = |mut v: egui::ViewportBuilder| {
             if let Some(i) = icono.clone() {
                 v = v.with_icon(i);
             }
-            let op = eframe::NativeOptions { viewport: v, renderer: eframe::Renderer::Glow, run_and_return: true, ..Default::default() };
-            let casa: Rc<RefCell<Option<Memoria>>> = Default::default();
-            let c = casa.clone();
-            eframe::run_native("idkchat", op, Box::new(move |cc| Ok(Box::new(ventana::Ventana::nueva(cc, m, c)))))?;
-            m = match casa.borrow_mut().take() {
-                Some(m) if m.sigue() => m,
-                _ => return Ok(()),
-            };
-            libera();
+            eframe::NativeOptions { viewport: v, renderer: eframe::Renderer::Glow, run_and_return: true, ..Default::default() }
+        };
+        match que {
+            Sigue::Salir => return Ok(()),
+            Sigue::Ventana => {
+                let v = v.with_title("IDKChat").with_inner_size([1080.0, 720.0]).with_min_inner_size([420.0, 420.0]).with_drag_and_drop(true);
+                eframe::run_native("idkchat", opciones(v), Box::new(move |cc| Ok(Box::new(ventana::Ventana::nueva(cc, m, c)))))?;
+            }
+            Sigue::Responde(r) => {
+                // De tamaño fijo: así los escritorios en mosaico la dejan flotando.
+                let v = v.with_title("Responder - IDKChat").with_inner_size(responde::TAM).with_resizable(false);
+                eframe::run_native("idkchat", opciones(v), Box::new(move |cc| Ok(Box::new(responde::Responde::nueva(cc, m, c, r)))))?;
+            }
         }
-        if !m.espera() {
-            return Ok(());
-        }
-        abrir = true;
+        m = match casa.borrow_mut().take() {
+            Some(m) if m.sigue() => m,
+            _ => return Ok(()),
+        };
+        libera();
+        que = m.espera();
     }
 }
 

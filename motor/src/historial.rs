@@ -253,7 +253,21 @@ impl Historial {
         self.db.prepare_cached("SELECT lid FROM alias WHERE pn=? LIMIT 1")?.query_row([pn], |r| r.get(0)).optional()
     }
     pub fn silenciado(&self, chat: &str) -> Res<bool> {
-        Ok(self.db.prepare_cached("SELECT silenciado FROM chats WHERE jid=?")?.query_row([chat], |r| r.get(0)).optional()?.unwrap_or(false))
+        Ok(self.db.prepare_cached("SELECT silenciado=1 OR silenciado>unixepoch() FROM chats WHERE jid=?")?.query_row([chat], |r| r.get(0)).optional()?.unwrap_or(false))
+    }
+    pub fn silencia(&self, chat: &str, s: Silencio) -> Res<bool> {
+        Ok(self.db.execute("INSERT INTO chats(jid,silenciado) VALUES(?1,?2) ON CONFLICT(jid) DO UPDATE SET silenciado=?2 WHERE silenciado<>?2", params![chat, s.numero()])? > 0)
+    }
+    /// Devuelve si algún silencio se cumplió.
+    pub fn silencios_cumplidos(&self) -> Res<bool> {
+        Ok(self.db.prepare_cached("UPDATE chats SET silenciado=0 WHERE silenciado>1 AND silenciado<=unixepoch()")?.execute([])? > 0)
+    }
+    /// Lo que se le hizo a un chat, ya aceptado por WhatsApp.
+    pub fn aplica(&self, chat: &str, c: &Cambio) -> Res<()> {
+        match c {
+            Cambio::Silencio(s) => self.silencia(chat, *s)?,
+        };
+        Ok(())
     }
 
     // ── Mensajes ─────────────────────────────────────────────────────────
@@ -444,7 +458,7 @@ impl Historial {
     // ── Chats ────────────────────────────────────────────────────────────
     pub fn chats(&self) -> Res<Vec<Chat>> {
         let mut q = self.db.prepare_cached(
-            "SELECT c.jid,c.hora,c.sin_leer,c.fijado,c.silenciado,c.archivado,n.nombre,m.texto,m.tipo,m.mio,m.entrega,m.autor
+            "SELECT c.jid,c.hora,c.sin_leer,c.fijado,c.silenciado=1 OR c.silenciado>unixepoch(),c.archivado,n.nombre,m.texto,m.tipo,m.mio,m.entrega,m.autor
              FROM chats c LEFT JOIN nombres n ON n.jid=c.jid
              LEFT JOIN mensajes m ON m.chat=c.jid AND m.id=(SELECT id FROM mensajes WHERE chat=c.jid ORDER BY hora DESC,id DESC LIMIT 1)
              WHERE c.hora>0 ORDER BY c.fijado DESC,c.hora DESC,c.jid",
@@ -509,7 +523,6 @@ impl Historial {
     pub fn marca(&self, chat: &str, campo: Marca, si: bool) -> Res<bool> {
         let c = match campo {
             Marca::Fijado => "fijado",
-            Marca::Silenciado => "silenciado",
             Marca::Archivado => "archivado",
         };
         Ok(self.db.execute(&format!("INSERT INTO chats(jid,{c}) VALUES(?1,?2) ON CONFLICT(jid) DO UPDATE SET {c}=?2 WHERE {c}<>?2"), params![chat, si])? > 0)
@@ -614,7 +627,6 @@ impl Historial {
 #[derive(Clone, Copy, Debug)]
 pub enum Marca {
     Fijado,
-    Silenciado,
     Archivado,
 }
 

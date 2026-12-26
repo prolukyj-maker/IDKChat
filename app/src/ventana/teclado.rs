@@ -18,6 +18,8 @@ pub(super) enum Zona {
 pub(super) enum Haz {
     Cosa(Cosa),
     Chat(String),
+    /// Algo sobre un chat entero.
+    Cambio(String, idkchat_motor::Cambio),
     /// Sobre el mensaje con ese identificador.
     Mensaje(String, Accion),
     VerFoto(String),
@@ -36,6 +38,8 @@ pub(super) struct Comandos {
     pub(super) i: usize,
     /// Solo lo que se puede hacer con el mensaje elegido.
     pub(super) mensaje: bool,
+    /// Solo lo que se puede hacer con este chat.
+    pub(super) chat: Option<String>,
     mira: bool,
 }
 
@@ -356,6 +360,15 @@ impl Ventana {
                 self.buscar.clear();
                 self.a_zona(ctx, Zona::Lista);
             }
+            Cosa::Muestra => {
+                self.aj.muestra = self.aj.muestra.siguiente();
+                self.guarda_ajustes();
+                self.avisa(format!("Las notificaciones enseñan {}", self.aj.muestra.dicho()));
+            }
+            Cosa::OpcionesChat => match self.chat_en_mano() {
+                Some(j) => self.comandos = Some(Comandos { chat: Some(j), ..Default::default() }),
+                None => self.avisa("Elige un chat primero"),
+            },
             _ if !abierto => self.avisa("Abre un chat primero"),
             Cosa::BuscarAqui => self.en_chat = Some(EnChat::nueva()),
             Cosa::AlFinal => {
@@ -460,30 +473,40 @@ impl Ventana {
 
     pub(super) fn entradas(&self, p: &Comandos) -> Vec<Entrada> {
         let q = sin_tildes(p.buscar.trim());
+        if let Some(j) = &p.chat {
+            let mut v = self.entradas_chat(j);
+            v.retain(|e| coincide(&e.titulo, &q));
+            return v;
+        }
         let mut v = if p.mensaje || (self.zona == Zona::Mensajes && self.charla.elegido.is_some()) { self.entradas_mensaje() } else { vec![] };
         if !p.mensaje {
             let abierto = !self.charla.jid.is_empty();
             for c in Cosa::TODAS {
                 let chat = matches!(c, Cosa::BuscarAqui | Cosa::AlFinal | Cosa::FotoChat | Cosa::PedirViejos | Cosa::CerrarChat) || c.grupo() == Grupo::Escribir;
                 if !c.grupo().eq(&Grupo::Mensaje) && c.grupo() != Grupo::Visor && *c != Cosa::Comandos && (abierto || !chat) {
+                    let sino = |si: bool| Some(if si { "sí" } else { "no" });
                     let si = match c {
-                        Cosa::Avisar => Some(self.aj.avisar),
-                        Cosa::SegundoPlano => Some(self.aj.segundo_plano),
+                        Cosa::Avisar => sino(self.aj.avisar),
+                        Cosa::Muestra => Some(self.aj.muestra.dicho()),
+                        Cosa::SegundoPlano => sino(self.aj.segundo_plano),
                         Cosa::InicioSolo => match crate::instancia::inicia_solo() {
                             None => continue,
-                            x => x,
+                            Some(x) => sino(x),
                         },
                         _ => None,
                     };
                     let teclas = self.aj.atajos.visto(*c);
                     let al_lado = match si {
-                        Some(si) if teclas.is_empty() => if si { "sí" } else { "no" }.into(),
-                        Some(si) => format!("{}   {teclas}", if si { "sí" } else { "no" }),
+                        Some(si) if teclas.is_empty() => si.into(),
+                        Some(si) => format!("{si}   {teclas}"),
                         None => teclas,
                     };
                     v.push(Entrada { titulo: c.nombre().into(), al_lado, haz: Haz::Cosa(*c) });
                 }
             }
+        }
+        if let Some(j) = self.chat_en_mano().filter(|_| !p.mensaje) {
+            v.extend(self.entradas_chat(&j));
         }
         v.retain(|e| coincide(&e.titulo, &q));
         // Lo que empieza por lo escrito va primero.
@@ -507,6 +530,10 @@ impl Ventana {
         let Some(mut p) = self.comandos.take() else { return };
         let pal = self.pal();
         let v = self.entradas(&p);
+        let pista = match &p.chat {
+            Some(j) => format!("Qué hacer con {}", self.nombre_de(j)),
+            None => if p.mensaje { "Qué hacer con el mensaje" } else { "Un comando o un chat" }.into(),
+        };
         if let Some(i) = mueve(ctx, p.i, v.len(), false) {
             p.i = i;
             p.mira = true;
@@ -515,7 +542,7 @@ impl Ventana {
         let mut hace = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)).then_some(p.i);
         let r = egui::Modal::new(egui::Id::unique("comandos")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(14)).show(ctx, |ui| {
             ui.set_width(480.0f32.min(ctx.content_rect().width() - 60.0));
-            let e = ui.add(egui::TextEdit::singleline(&mut p.buscar).hint_text(egui::RichText::new(if p.mensaje { "Qué hacer con el mensaje" } else { "Un comando o un chat" }).color(pal.tenue)).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 8)));
+            let e = ui.add(egui::TextEdit::singleline(&mut p.buscar).hint_text(egui::RichText::new(pista).color(pal.tenue)).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 8)));
             e.request_focus();
             if e.changed() {
                 (p.i, p.mira) = (0, true);
@@ -541,31 +568,39 @@ impl Ventana {
         });
         if let Some(e) = hace.and_then(|i| v.into_iter().nth(i)) {
             suelta_foco(ctx);
-            match e.haz {
-                Haz::Cosa(c) => {
-                    if self.zona == Zona::Escribir {
-                        self.enfocar = true;
-                    }
-                    self.pide(ctx, c);
-                }
-                Haz::Chat(j) => {
-                    self.abre_chat(&j);
-                    self.chat_elegido = Some(j);
-                    self.lista_mira = true;
-                }
-                Haz::Mensaje(id, a) => {
-                    if let Some(i) = self.charla.filas.iter().position(|f| f.m.id == id) {
-                        self.haz(ctx, i, a);
-                    }
-                }
-                Haz::VerFoto(j) => self.pide_foto_grande(j),
-                Haz::Nombrar(j, n) => self.nombra(ctx, &j, &n),
-            }
+            self.haz_entrada(ctx, e.haz);
         } else if r.should_close() {
             suelta_foco(ctx);
             self.enfocar = self.zona == Zona::Escribir;
         } else {
             self.comandos = Some(p);
+        }
+    }
+
+    pub(super) fn haz_entrada(&mut self, ctx: &egui::Context, h: Haz) {
+        match h {
+            Haz::Cosa(c) => {
+                if self.zona == Zona::Escribir {
+                    self.enfocar = true;
+                }
+                self.pide(ctx, c);
+            }
+            Haz::Chat(j) => {
+                self.abre_chat(&j);
+                self.chat_elegido = Some(j);
+                self.lista_mira = true;
+            }
+            Haz::Mensaje(id, a) => {
+                if let Some(i) = self.charla.filas.iter().position(|f| f.m.id == id) {
+                    self.haz(ctx, i, a);
+                }
+            }
+            Haz::VerFoto(j) => self.pide_foto_grande(j),
+            Haz::Nombrar(j, n) => self.nombra(ctx, &j, &n),
+            Haz::Cambio(chat, cambio) => {
+                self.enfocar = self.zona == Zona::Escribir;
+                self.motor.manda(Orden::Chat { chat, cambio });
+            }
         }
     }
 

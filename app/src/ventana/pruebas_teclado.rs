@@ -49,6 +49,9 @@ fn escribe(h: &mut Banco, c: &str) {
     h.run_steps(3);
 }
 pub(super) fn captura(h: &mut Banco, nombre: &str) {
+    captura_de(h, nombre);
+}
+pub(crate) fn captura_de<T: eframe::App>(h: &mut Harness<'static, T>, nombre: &str) {
     if let Some(d) = std::env::var_os("IDKCHAT_CAPTURAS") {
         for _ in 0..12 {
             h.step();
@@ -282,4 +285,43 @@ fn subir_por_un_chat_largo_lo_mantiene_a_la_vista() {
     let v = h.state();
     assert_eq!(v.elegido(), Some(v.charla.filas.len() - 1));
     assert!(v.charla.abajo);
+}
+
+#[test]
+fn silenciar_un_chat_y_ocultar_los_avisos() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    // Con las teclas en la lista vale para el chat elegido, sin abrirlo.
+    t(&mut h, Key::ArrowDown);
+    let j = h.state().chat_elegido.clone().unwrap();
+    let mudo = |v: &Ventana, j: &str| v.chats.iter().find(|c| c.jid == j).unwrap().silenciado;
+    assert!(!mudo(h.state(), &j));
+    tecla(&mut h, CTRL, Key::M);
+    captura(&mut h, "opciones-chat-tinta");
+    escribe(&mut h, "semana");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "se silencia", |v| mudo(v, &j));
+    assert!(h.state().charla.jid.is_empty());
+    captura(&mut h, "silenciado-tinta");
+    tecla(&mut h, CTRL, Key::M);
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "vuelve a avisar", |v| !mudo(v, &j));
+    tecla(&mut h, CTRL, Key::K);
+    escribe(&mut h, "ensenan");
+    t(&mut h, Key::Enter);
+    assert_eq!(h.state().aj.muestra, crate::ajustes::Muestra::Nombre);
+    // Y con el ratón, desde la cabecera.
+    con_chat(&mut h, MORA);
+    h.state_mut().aj.modo = Modo::Papel;
+    let c = h.ctx.clone();
+    tema::aplica(&c, Modo::Papel);
+    let p = pos2(1080.0 - 70.0, CABECERA / 2.0);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerMoved(p));
+        h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+    captura(&mut h, "menu-chat-papel");
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label("Silenciar siempre").click();
+    hasta(&mut h, "se silencia con el ratón", |v| mudo(v, MORA));
 }
