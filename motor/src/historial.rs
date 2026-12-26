@@ -10,6 +10,10 @@ use whatsapp_rust::prelude::protobuf_codec;
 
 pub type Res<T> = rusqlite::Result<T>;
 
+/// Señales de `marcas`.
+pub const NO_LEIDO: &str = "no_leido";
+pub const FUERA: &str = "fuera";
+
 const ESQUEMA: &str = "
 CREATE TABLE IF NOT EXISTS mensajes(
   chat TEXT NOT NULL, id TEXT NOT NULL, autor TEXT NOT NULL, mio INTEGER NOT NULL,
@@ -30,6 +34,7 @@ CREATE TABLE IF NOT EXISTS reacciones(
   chat TEXT NOT NULL, id TEXT NOT NULL, autor TEXT NOT NULL, emoji TEXT NOT NULL,
   PRIMARY KEY(chat,id,autor)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS eliminados(chat TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(chat,id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS marcas(chat TEXT NOT NULL, que TEXT NOT NULL, PRIMARY KEY(chat,que)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS fotos(jid TEXT PRIMARY KEY, hora INTEGER NOT NULL, archivo TEXT) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS stickers(ruta TEXT PRIMARY KEY, usado INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL) WITHOUT ROWID;
@@ -202,7 +207,7 @@ impl Historial {
         if !habia {
             return Ok(false);
         }
-        for t in ["mensajes", "reacciones", "eliminados"] {
+        for t in ["mensajes", "reacciones", "eliminados", "marcas"] {
             self.db.execute(&format!("UPDATE OR IGNORE {t} SET chat=?2 WHERE chat=?1"), [lid, pn])?;
             self.db.execute(&format!("DELETE FROM {t} WHERE chat=?1"), [lid])?;
         }
@@ -262,12 +267,49 @@ impl Historial {
     pub fn silencios_cumplidos(&self) -> Res<bool> {
         Ok(self.db.prepare_cached("UPDATE chats SET silenciado=0 WHERE silenciado>1 AND silenciado<=unixepoch()")?.execute([])? > 0)
     }
-    /// Lo que se le hizo a un chat, ya aceptado por WhatsApp.
-    pub fn aplica(&self, chat: &str, c: &Cambio) -> Res<()> {
+    /// Lo que se le hizo a un chat, ya aceptado por WhatsApp. Devuelve los
+    /// archivos que se quedaron sin mensaje.
+    pub fn aplica(&self, chat: &str, c: &Cambio) -> Res<Vec<PathBuf>> {
         match c {
             Cambio::Silencio(s) => self.silencia(chat, *s)?,
+            Cambio::Fijado(si) => self.marca(chat, Marca::Fijado, *si)?,
+            Cambio::Archivado(si) => {
+                // Como en el teléfono: lo archivado deja de estar fijado.
+                (*si && self.marca(chat, Marca::Fijado, false)?) | self.marca(chat, Marca::Archivado, *si)?
+            }
+            Cambio::NoLeido(true) => self.pon_marca(chat, NO_LEIDO, true)?,
+            Cambio::NoLeido(false) => self.pon_sin_leer(chat, 0)?,
+            Cambio::Vaciar { hasta } => return self.vacia(chat, *hasta, false),
+            Cambio::Eliminar { hasta } => return self.vacia(chat, *hasta, true),
         };
-        Ok(())
+        Ok(vec![])
+    }
+    /// Señales que la versión 1.0.0 no conoce: van en su propia tabla para que
+    /// siga pudiendo abrir esta base.
+    pub fn pon_marca(&self, chat: &str, que: &str, si: bool) -> Res<bool> {
+        let q = if si { "INSERT OR IGNORE INTO marcas VALUES(?,?)" } else { "DELETE FROM marcas WHERE chat=? AND que=?" };
+        Ok(self.db.prepare_cached(q)?.execute([chat, que])? > 0)
+    }
+    pub fn marcado(&self, chat: &str, que: &str) -> Res<bool> {
+        self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM marcas WHERE chat=? AND que=?)")?.query_row([chat, que], |r| r.get(0))
+    }
+    fn vacia(&self, chat: &str, hasta: i64, eliminar: bool) -> Res<Vec<PathBuf>> {
+        let v = self
+            .db
+            .prepare("SELECT archivo FROM mensajes WHERE chat=? AND hora<=? AND archivo IS NOT NULL")?
+            .query_map(params![chat, hasta], |r| r.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<Res<_>>()?;
+        self.db.execute("DELETE FROM reacciones WHERE chat=?1 AND id IN (SELECT id FROM mensajes WHERE chat=?1 AND hora<=?2)", params![chat, hasta])?;
+        self.db.execute("DELETE FROM mensajes WHERE chat=? AND hora<=?", params![chat, hasta])?;
+        let queda: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM mensajes WHERE chat=?)", [chat], |r| r.get(0))?;
+        if !queda {
+            self.pon_sin_leer(chat, 0)?;
+            if eliminar {
+                // Sin hora no sale en la lista; vuelve si llega algo nuevo.
+                self.db.execute("UPDATE chats SET hora=0,fijado=0,archivado=0 WHERE jid=?", [chat])?;
+            }
+        }
+        Ok(v)
     }
 
     // ── Mensajes ─────────────────────────────────────────────────────────
@@ -328,6 +370,10 @@ impl Historial {
     /// El mensaje más antiguo guardado: (id, mío, hora).
     pub fn mas_viejo(&self, chat: &str) -> Res<Option<(String, bool, i64)>> {
         self.db.query_row("SELECT id,mio,hora FROM mensajes WHERE chat=? ORDER BY hora,id LIMIT 1", [chat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()
+    }
+    /// El más nuevo: (id, mío, hora, autor).
+    pub fn mas_nuevo(&self, chat: &str) -> Res<Option<(String, bool, i64, String)>> {
+        self.db.query_row("SELECT id,mio,hora,autor FROM mensajes WHERE chat=? ORDER BY hora DESC,id DESC LIMIT 1", [chat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()
     }
     pub fn crudo(&self, chat: &str, id: &str) -> Res<Option<Vec<u8>>> {
         Ok(self.db.prepare_cached("SELECT crudo FROM mensajes WHERE chat=? AND id=?")?.query_row([chat, id], |r| r.get(0)).optional()?.flatten())
@@ -458,7 +504,8 @@ impl Historial {
     // ── Chats ────────────────────────────────────────────────────────────
     pub fn chats(&self) -> Res<Vec<Chat>> {
         let mut q = self.db.prepare_cached(
-            "SELECT c.jid,c.hora,c.sin_leer,c.fijado,c.silenciado=1 OR c.silenciado>unixepoch(),c.archivado,n.nombre,m.texto,m.tipo,m.mio,m.entrega,m.autor
+            "SELECT c.jid,c.hora,c.sin_leer,c.fijado,c.silenciado=1 OR c.silenciado>unixepoch(),c.archivado,n.nombre,m.texto,m.tipo,m.mio,m.entrega,m.autor,
+               EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='no_leido'), EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='fuera')
              FROM chats c LEFT JOIN nombres n ON n.jid=c.jid
              LEFT JOIN mensajes m ON m.chat=c.jid AND m.id=(SELECT id FROM mensajes WHERE chat=c.jid ORDER BY hora DESC,id DESC LIMIT 1)
              WHERE c.hora>0 ORDER BY c.fijado DESC,c.hora DESC,c.jid",
@@ -484,6 +531,8 @@ impl Historial {
                         fijado: r.get(3)?,
                         silenciado: r.get(4)?,
                         archivado: r.get(5)?,
+                        marcado: r.get(12)?,
+                        fuera: r.get(13)?,
                         resumen,
                         ultimo_mio: r.get::<_, Option<bool>>(9)?.unwrap_or(false),
                         ultima_entrega: Entrega::de(r.get::<_, Option<i64>>(10)?.unwrap_or(2)),
@@ -511,7 +560,9 @@ impl Historial {
         self.db.execute("UPDATE chats SET sin_leer=sin_leer+1 WHERE jid=?", [chat]).map(|_| ())
     }
     pub fn pon_sin_leer(&self, chat: &str, n: u32) -> Res<bool> {
-        Ok(self.db.execute("UPDATE chats SET sin_leer=?2 WHERE jid=?1 AND sin_leer<>?2", params![chat, n])? > 0)
+        // Leerlo le quita también la señal que se le puso a mano.
+        let marca = n == 0 && self.pon_marca(chat, NO_LEIDO, false)?;
+        Ok(self.db.execute("UPDATE chats SET sin_leer=?2 WHERE jid=?1 AND sin_leer<>?2", params![chat, n])? > 0 || marca)
     }
     /// Los últimos recibidos sin leer, para confirmar su lectura: (id, autor).
     pub fn por_leer(&self, chat: &str) -> Res<Vec<(String, String)>> {
@@ -829,6 +880,44 @@ mod pruebas {
         assert_eq!((d.len(), d[0].id.as_str(), d.last().unwrap().id.as_str()), (19, "M181", "M199"));
     }
 
+    #[test]
+    fn vaciar_y_eliminar_un_chat() {
+        let h = Historial::en_memoria().unwrap();
+        for (i, t) in [(10, "a"), (20, "b"), (30, "c")] {
+            h.guarda(&msj(ANA, t, i, t)).unwrap();
+        }
+        h.pon_archivo(ANA, "a", Path::new("/x/a.jpg")).unwrap();
+        h.reacciona(ANA, "a", "yo", "👍").unwrap();
+        h.pon_sin_leer(ANA, 2).unwrap();
+        // Lo que llegó después de pedirlo se conserva.
+        assert_eq!(h.aplica(ANA, &Cambio::Eliminar { hasta: 20 }).unwrap(), [PathBuf::from("/x/a.jpg")]);
+        let c = h.chats().unwrap().remove(0);
+        assert_eq!((c.resumen.as_str(), c.sin_leer), ("c", 2));
+        // Vaciado sigue en la lista; eliminado, no, hasta que llegue algo.
+        h.aplica(ANA, &Cambio::Vaciar { hasta: 30 }).unwrap();
+        let c = h.chats().unwrap().remove(0);
+        assert_eq!((c.resumen.as_str(), c.sin_leer), ("", 0));
+        h.aplica(ANA, &Cambio::Eliminar { hasta: 30 }).unwrap();
+        assert!(h.chats().unwrap().is_empty());
+        h.guarda(&msj(ANA, "d", 40, "volví")).unwrap();
+        assert_eq!(h.chats().unwrap().len(), 1);
+    }
+    #[test]
+    fn senales_de_un_chat() {
+        let h = Historial::en_memoria().unwrap();
+        h.guarda(&msj(ANA, "a", 10, "a")).unwrap();
+        let c = |h: &Historial| h.chats().unwrap().remove(0);
+        for x in [Cambio::Fijado(true), Cambio::NoLeido(true), Cambio::Silencio(Silencio::Siempre)] {
+            h.aplica(ANA, &x).unwrap();
+        }
+        assert!(c(&h).fijado && c(&h).marcado && c(&h).silenciado && c(&h).sin_leer == 0);
+        h.aplica(ANA, &Cambio::Archivado(true)).unwrap();
+        assert!(c(&h).archivado && !c(&h).fijado);
+        assert!(h.pon_sin_leer(ANA, 0).unwrap(), "leerlo quita la señal");
+        assert!(!c(&h).marcado);
+        // WhatsApp da el fin en segundos, en milisegundos o negativo.
+        assert_eq!([0, -1, 1_900_000_000, 1_900_000_000_000].map(Silencio::de_whatsapp), [Silencio::No, Silencio::Siempre, Silencio::Hasta(1_900_000_000), Silencio::Hasta(1_900_000_000)]);
+    }
     #[test]
     fn resumen_de_chats() {
         let h = Historial::en_memoria().unwrap();

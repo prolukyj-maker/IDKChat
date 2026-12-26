@@ -14,6 +14,7 @@ struct Demo {
     tx: Emisor,
     dir: PathBuf,
     n: u32,
+    grupo: Grupo,
 }
 
 fn persona(i: u32) -> String {
@@ -149,6 +150,12 @@ impl Demo {
         }
     }
 
+    fn grupo(&mut self) {
+        let g = &mut self.grupo;
+        g.gente.sort_by_key(|p| (!p.admin, crate::historial::sin_tildes(&p.nombre)));
+        self.tx.manda(Evento::Miembros { chat: g.chat.clone(), quienes: g.gente.iter().filter(|p| !p.yo).map(|p| (p.jid.clone(), p.nombre.clone())).collect() });
+        self.tx.manda(Evento::Grupo(Box::new(g.clone())));
+    }
     fn chats(&self) {
         if let Ok(c) = self.h.chats() {
             self.tx.manda(Evento::Chats(c));
@@ -175,7 +182,17 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
         }
         return;
     }
-    let mut d = Demo { h: Historial::en_memoria().expect("base en memoria"), tx: tx.clone(), dir: dir.clone(), n: 0 };
+    let mut d = Demo { h: Historial::en_memoria().expect("base en memoria"), tx: tx.clone(), dir: dir.clone(), n: 0, grupo: Default::default() };
+    let gente = [(3, true), (1, false), (4, false), (7, false)].map(|(i, admin)| Persona { jid: persona(i), nombre: NOMBRES[i as usize].into(), admin, creador: i == 3, yo: false });
+    d.grupo = Grupo {
+        chat: GRUPO.into(),
+        nombre: "Proyecto final 🎬".into(),
+        descripcion: "Entrega el viernes. Aquí va todo: guion, tomas y quejas.".into(),
+        soy_admin: true,
+        puedo_editar: true,
+        puedo_agregar: true,
+        gente: gente.into_iter().chain([Persona { jid: YO.into(), nombre: "Tú".into(), admin: true, creador: false, yo: true }]).collect(),
+    };
     d.h.yo = YO.into();
     d.llena(modo.parse().unwrap_or(0));
     tx.manda(Evento::Yo { jid: YO.into(), nombre: "Demo".into() });
@@ -288,6 +305,9 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
             Orden::Chats => d.chats(),
             Orden::Chat { chat, cambio } => {
                 let _ = d.h.aplica(&chat, &cambio);
+                if let Cambio::Vaciar { hasta } | Cambio::Eliminar { hasta } = cambio {
+                    tx.manda(Evento::Vaciado { chat, hasta, eliminado: matches!(cambio, Cambio::Eliminar { .. }) });
+                }
                 d.chats();
             }
             Orden::Voz { chat, ruta, segundos, onda, .. } => {
@@ -328,7 +348,28 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 let v = d.h.busca(&texto, chat.as_deref()).unwrap_or_default();
                 tx.manda(Evento::Resultados { texto, chat, mensajes: v });
             }
-            Orden::Miembros { chat } => tx.manda(Evento::Miembros { chat, quienes: [1, 3, 4, 7].map(|i| (persona(i), NOMBRES[i as usize].to_owned())).to_vec() }),
+            Orden::Miembros { .. } | Orden::Grupo { .. } => d.grupo(),
+            Orden::CambiaGrupo { chat, cambio } => {
+                let g = &mut d.grupo;
+                match cambio {
+                    CambioGrupo::Nombre(n) => {
+                        let _ = d.h.nombra(&chat, &n, Origen::Guardado);
+                        g.nombre = n;
+                    }
+                    CambioGrupo::Foto(archivo) => tx.manda(Evento::Foto { jid: chat, archivo }),
+                    CambioGrupo::Agregar(v) => g.gente.extend(v.into_iter().map(|jid| Persona { nombre: d.h.nombre(&jid).unwrap_or_default(), jid, ..Default::default() })),
+                    CambioGrupo::Sacar(q) => g.gente.retain(|p| p.jid != q),
+                    CambioGrupo::Admin(q, si) => g.gente.iter_mut().filter(|p| p.jid == q).for_each(|p| p.admin = si),
+                    CambioGrupo::Enlace { nuevo } => tx.manda(Evento::Enlace { enlace: format!("https://chat.whatsapp.com/DEMO{}", if nuevo { "nuevo" } else { "" }) }),
+                    CambioGrupo::Salir => {
+                        g.gente.retain(|p| !p.yo);
+                        let _ = d.h.pon_marca(&chat, crate::historial::FUERA, true);
+                    }
+                }
+                d.grupo();
+                d.chats();
+            }
+            Orden::ChatDe { jid } => tx.manda(Evento::ChatListo { jid }),
             Orden::NuevoChat { numero } => tx.manda(Evento::ChatListo { jid: format!("{numero}@s.whatsapp.net") }),
             Orden::Stickers => tx.manda(Evento::Stickers(d.h.stickers().unwrap_or_default())),
             Orden::GuardarSticker { chat, id } => {

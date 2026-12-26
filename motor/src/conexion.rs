@@ -5,7 +5,7 @@
 //! escribe desde dos sitios a la vez y los mensajes conservan su orden.
 
 use crate::decodifica::{Decodificado, decodifica, recorta};
-use crate::historial::{Historial, Marca, Nuevo, Origen};
+use crate::historial::{FUERA, Historial, Marca, NO_LEIDO, Nuevo, Origen};
 use crate::modelo::*;
 use crate::{Emisor, ahora, chat_admitido, externo};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -33,7 +33,12 @@ enum Interno {
     Enviado { chat: String, id: String, res: Result<Option<Vec<u8>>, String> },
     Descargado { chat: String, id: String, res: Result<PathBuf, String> },
     Foto { jid: String, grande: bool, res: Result<Option<PathBuf>, String> },
-    Miembros { chat: String, quienes: Vec<(String, Option<String>)> },
+    Grupo(Box<GrupoCrudo>),
+    /// Ya se hizo algo en un grupo: hay que volver a mirarlo.
+    GrupoCambiado { chat: String, foto: bool, nota: Option<String> },
+    /// Salí de ese grupo.
+    Fuera(String),
+    Enlace(String),
     ChatNuevo { jid: String, lid: Option<String> },
     /// Un mensaje propio que WhatsApp confirmó borrado.
     Borrado { chat: String, id: String },
@@ -43,6 +48,19 @@ enum Interno {
     ReaccionFallida { chat: String, id: String },
     /// WhatsApp aceptó lo que se le hizo a un chat.
     Cambiado { chat: String, cambio: Cambio },
+}
+
+/// Un grupo como lo cuenta WhatsApp, sin nombres ni saber quién soy yo.
+#[derive(Default)]
+struct GrupoCrudo {
+    chat: String,
+    nombre: Option<String>,
+    descripcion: String,
+    /// Solo quien administra cambia el nombre y la foto.
+    cerrado: bool,
+    todos_agregan: bool,
+    /// (identidad, su otra identidad, administra, lo creó)
+    gente: Vec<(String, Option<String>, bool, bool)>,
 }
 
 /// Un trozo del historial que manda el teléfono, ya decodificado.
@@ -63,6 +81,7 @@ struct ChatViejo {
     fijado: bool,
     archivado: bool,
     silencio: Silencio,
+    marcado: bool,
     temporal: u32,
 }
 
@@ -594,6 +613,7 @@ fn lee_historial(x: &LazyHistorySync, yo: &str, itx: &mpsc::UnboundedSender<Inte
             sin_leer: c.unread_count.unwrap_or(0),
             fijado: c.pinned.unwrap_or(0) > 0,
             archivado: c.archived == Some(true),
+            marcado: c.marked_as_unread == Some(true),
             silencio: Silencio::de_whatsapp(c.mute_end_time.unwrap_or(0) as i64),
             temporal: c.ephemeral_expiration.unwrap_or(0),
         });
@@ -788,7 +808,10 @@ impl Nucleo {
                 self.manda_nombres(&v)?;
                 self.tx.manda(Evento::Resultados { texto, chat, mensajes: v });
             }
-            Orden::Miembros { chat } => self.pide_miembros(chat)?,
+            Orden::Miembros { chat } => self.pide_grupo(chat, false)?,
+            Orden::Grupo { chat } => self.pide_grupo(chat, true)?,
+            Orden::CambiaGrupo { chat, cambio } => self.cambia_grupo(chat, cambio)?,
+            Orden::ChatDe { jid } => self.tx.manda(Evento::ChatListo { jid: h.canonico(&jid)? }),
             Orden::NuevoChat { numero } => self.chat_nuevo(&numero),
             Orden::Stickers => self.tx.manda(Evento::Stickers(h.stickers()?)),
             Orden::QuitarSticker { ruta } => {
@@ -1106,8 +1129,15 @@ impl Nucleo {
         Ok(())
     }
 
-    fn pide_miembros(&mut self, chat: String) -> Db {
-        if !*self.conectado.borrow() || !chat.ends_with("@g.us") {
+    /// `avisa`: alguien está esperando verlo, así que un fallo se cuenta.
+    fn pide_grupo(&mut self, chat: String, avisa: bool) -> Db {
+        if !chat.ends_with("@g.us") {
+            return Ok(());
+        }
+        if !*self.conectado.borrow() {
+            if avisa {
+                self.tx.manda(Evento::Aviso("Sin conexión con WhatsApp".into()));
+            }
             return Ok(());
         }
         let Ok(j) = chat.parse::<Jid>() else { return Ok(()) };
@@ -1115,11 +1145,34 @@ impl Nucleo {
         tokio::spawn(async move {
             match cli.groups().fetch_metadata(&j).await {
                 Ok(m) => {
-                    let quienes = m.participants.into_iter().map(|p| (p.jid.to_non_ad_string(), p.phone_number.or(p.lid).map(|x| x.to_non_ad_string()))).collect();
-                    let _ = itx.send(Interno::Miembros { chat, quienes });
+                    let _ = itx.send(Interno::Grupo(Box::new(GrupoCrudo::de(chat, m))));
                 }
-                Err(e) => log::warn!("miembros: {e}"),
+                Err(e) => {
+                    log::warn!("grupo: {e}");
+                    if avisa {
+                        let _ = itx.send(Interno::Aviso("No se pudo consultar el grupo. Quizá ya no estás en él.".into()));
+                    }
+                }
             }
+        });
+        Ok(())
+    }
+
+    fn cambia_grupo(&mut self, chat: String, cambio: CambioGrupo) -> Db {
+        let Ok(j) = chat.parse::<Jid>() else { return Ok(()) };
+        if !j.is_group() {
+            return Ok(());
+        }
+        if !*self.conectado.borrow() {
+            self.tx.manda(Evento::Aviso("Sin conexión con WhatsApp: no se cambió nada".into()));
+            return Ok(());
+        }
+        let (cli, itx) = (self.cli.clone(), self.itx.clone());
+        tokio::spawn(async move {
+            let _ = itx.send(match administra(&cli, &j, &chat, cambio).await {
+                Ok(i) => i,
+                Err(e) => Interno::Aviso(format!("WhatsApp no aceptó el cambio: {e}")),
+            });
         });
         Ok(())
     }
@@ -1205,6 +1258,18 @@ impl Nucleo {
     fn leido(&mut self, chat: String) -> Db {
         let h = self.h.as_ref().expect("solo se llama con historial");
         let v = h.por_leer(&chat)?;
+        // Una señal puesta a mano se quita también en el teléfono.
+        if h.marcado(&chat, NO_LEIDO)?
+            && *self.conectado.borrow()
+            && let Some(j) = self.destino(&chat)?
+        {
+            let (cli, rango) = (self.cli.clone(), h.mas_nuevo(&chat)?.and_then(|u| hasta_aqui(&j, &u)));
+            tokio::spawn(async move {
+                if let Err(e) = cli.chat_actions().mark_chat_as_read(&j, true, rango).await {
+                    log::warn!("quitar la señal de no leído: {e}");
+                }
+            });
+        }
         if v.is_empty() {
             if h.pon_sin_leer(&chat, 0)? {
                 self.chats_sucios = true;
@@ -1245,6 +1310,14 @@ impl Nucleo {
             self.tx.manda(Evento::Aviso("Sin conexión con WhatsApp: no se cambió nada".into()));
             return Ok(());
         }
+        if cambio == Cambio::NoLeido(false) {
+            return self.leido(chat);
+        }
+        let h = self.h.as_ref().expect("solo se llama con historial");
+        // Hasta dónde vale el cambio: lo que aquí todavía no se vio no se toca.
+        let ult = h.mas_nuevo(&chat)?;
+        let rango = ult.as_ref().and_then(|u| hasta_aqui(&j, u));
+        let fijado = h.chats()?.iter().any(|c| c.jid == chat && c.fijado);
         let (cli, itx) = (self.cli.clone(), self.itx.clone());
         tokio::spawn(async move {
             let a = cli.chat_actions();
@@ -1252,6 +1325,19 @@ impl Nucleo {
                 Cambio::Silencio(Silencio::No) => a.unmute_chat(&j).await,
                 Cambio::Silencio(Silencio::Siempre) => a.mute_chat(&j).await,
                 Cambio::Silencio(Silencio::Hasta(f)) => a.mute_chat_until(&j, f * 1000).await,
+                Cambio::Fijado(true) => a.pin_chat(&j).await,
+                Cambio::Fijado(false) => a.unpin_chat(&j).await,
+                Cambio::Archivado(true) => {
+                    if fijado {
+                        let _ = a.unpin_chat(&j).await;
+                    }
+                    a.archive_chat(&j, rango).await
+                }
+                Cambio::Archivado(false) => a.unarchive_chat(&j, rango).await,
+                Cambio::NoLeido(si) => a.mark_chat_as_read(&j, !si, rango).await,
+                // Lo destacado y lo descargado en el teléfono no se toca.
+                Cambio::Vaciar { .. } => a.clear_chat_with_options(&j, Default::default(), rango).await,
+                Cambio::Eliminar { .. } => a.delete_chat(&j, false, rango).await,
             };
             let _ = itx.send(match r {
                 Ok(()) => Interno::Cambiado { chat, cambio },
@@ -1388,14 +1474,7 @@ impl Nucleo {
                 }
             }
             Event::GroupUpdate(g) => {
-                let (cli, itx, j) = (self.cli.clone(), self.itx.clone(), g.group_jid.clone());
-                tokio::spawn(async move {
-                    if let Ok(m) = cli.groups().fetch_metadata(&j).await
-                        && let Some(s) = m.subject
-                    {
-                        let _ = itx.send(Interno::Asuntos(vec![(j.to_non_ad_string(), s)]));
-                    }
-                });
+                self.pide_grupo(g.group_jid.to_non_ad_string(), false)?;
             }
             Event::PinUpdate(p) => self.marca(&p.jid, Marca::Fijado, p.action.pinned == Some(true))?,
             Event::ArchiveUpdate(p) => self.marca(&p.jid, Marca::Archivado, p.action.archived == Some(true))?,
@@ -1411,8 +1490,16 @@ impl Nucleo {
                     && !p.from_full_sync
                 {
                     let c = h.canonico(&p.jid.to_non_ad_string())?;
-                    self.chats_sucios |= h.pon_sin_leer(&c, u32::from(p.action.read != Some(true)))?;
+                    self.chats_sucios |= if p.action.read == Some(true) { h.pon_sin_leer(&c, 0)? } else { h.pon_marca(&c, NO_LEIDO, true)? };
                 }
+            }
+            Event::ClearChatUpdate(p) => {
+                let hasta = p.action.message_range.as_option().and_then(|r| r.last_message_timestamp).unwrap_or(p.timestamp.as_secs());
+                self.borrado_fuera(&p.jid, Cambio::Vaciar { hasta })?;
+            }
+            Event::DeleteChatUpdate(p) => {
+                let hasta = p.action.message_range.as_option().and_then(|r| r.last_message_timestamp).unwrap_or(p.timestamp.as_secs());
+                self.borrado_fuera(&p.jid, Cambio::Eliminar { hasta })?;
             }
             Event::PictureUpdate(p) => {
                 if let Some(h) = &self.h {
@@ -1449,6 +1536,31 @@ impl Nucleo {
         let j = j.to_non_ad_string();
         if let Some(h) = self.h.as_ref().filter(|_| chat_admitido(&j)) {
             self.chats_sucios |= h.marca(&h.canonico(&j)?, campo, si)?;
+        }
+        Ok(())
+    }
+
+    /// Se vació o se eliminó desde el teléfono.
+    fn borrado_fuera(&mut self, j: &Jid, c: Cambio) -> Db {
+        let j = j.to_non_ad_string();
+        match self.h.as_ref().filter(|_| chat_admitido(&j)) {
+            Some(h) => {
+                let chat = h.canonico(&j)?;
+                self.aplica(chat, c)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// WhatsApp ya lo hizo: aquí también, y que la ventana se entere.
+    fn aplica(&mut self, chat: String, c: Cambio) -> Db {
+        let Some(h) = &self.h else { return Ok(()) };
+        for a in h.aplica(&chat, &c)? {
+            borra_medio(&self.carpeta, Some(a));
+        }
+        self.chats_sucios = true;
+        if let Cambio::Vaciar { hasta } | Cambio::Eliminar { hasta } = c {
+            self.tx.manda(Evento::Vaciado { chat, hasta, eliminado: matches!(c, Cambio::Eliminar { .. }) });
         }
         Ok(())
     }
@@ -1635,22 +1747,58 @@ impl Nucleo {
                     Err(motivo) => self.tx.manda(Evento::DescargaFallida { chat, id, motivo }),
                 }
             }
-            Interno::Miembros { chat, quienes } => {
+            Interno::Grupo(g) => {
                 let Some(h) = &self.h else { return Ok(()) };
-                let mut v = vec![];
-                for (j, otro) in quienes {
-                    if let Some(o) = &otro {
-                        h.une(&j, o)?;
-                        h.une(o, &j)?;
-                    }
-                    if h.canonico(&j)? != self.yo {
-                        let n = h.nombre(&j)?;
-                        v.push((j, n));
-                    }
+                let GrupoCrudo { chat, nombre, descripcion, cerrado, todos_agregan, gente } = *g;
+                if let Some(n) = &nombre {
+                    self.chats_sucios |= h.nombra(&chat, n, Origen::Guardado)?;
                 }
-                v.sort_by_key(|x| crate::historial::sin_tildes(&x.1));
-                self.tx.manda(Evento::Miembros { chat, quienes: v });
+                let mut v = vec![];
+                for (jid, otro, admin, creador) in gente {
+                    if let Some(o) = &otro {
+                        h.une(&jid, o)?;
+                        h.une(o, &jid)?;
+                    }
+                    let yo = h.canonico(&jid)? == self.yo;
+                    v.push(Persona { nombre: if yo { "Tú".into() } else { h.nombre(&jid)? }, jid, admin, creador, yo });
+                }
+                v.sort_by_key(|p| (!p.admin, crate::historial::sin_tildes(&p.nombre)));
+                let soy = v.iter().find(|p| p.yo);
+                self.chats_sucios |= h.pon_marca(&chat, FUERA, soy.is_none() && !v.is_empty())?;
+                let soy_admin = soy.is_some_and(|p| p.admin);
+                let mut m: Vec<_> = v.iter().filter(|p| !p.yo).map(|p| (p.jid.clone(), p.nombre.clone())).collect();
+                m.sort_by_key(|x| crate::historial::sin_tildes(&x.1));
+                self.tx.manda(Evento::Miembros { chat: chat.clone(), quienes: m });
+                self.tx.manda(Evento::Grupo(Box::new(Grupo {
+                    nombre: h.nombre(&chat)?,
+                    chat,
+                    descripcion,
+                    soy_admin,
+                    puedo_editar: soy_admin || (soy.is_some() && !cerrado),
+                    puedo_agregar: soy_admin || (soy.is_some() && todos_agregan),
+                    gente: v,
+                })));
             }
+            Interno::GrupoCambiado { chat, foto, nota } => {
+                if let Some(n) = nota {
+                    self.tx.manda(Evento::Aviso(n));
+                }
+                if let Some(h) = self.h.as_ref().filter(|_| foto) {
+                    let vieja = h.foto(&chat)?.and_then(|f| f.1);
+                    h.pon_foto(&chat, 0, vieja.as_deref())?;
+                    let _ = std::fs::remove_file(self.carpeta.join("fotos").join(format!("{}-grande.jpg", huella(&chat))));
+                    self.pide_foto(chat.clone(), false)?;
+                }
+                self.pide_grupo(chat, false)?;
+            }
+            Interno::Fuera(chat) => {
+                if let Some(h) = &self.h {
+                    h.pon_marca(&chat, FUERA, true)?;
+                    self.chats_sucios = true;
+                    self.tx.manda(Evento::Aviso("Saliste del grupo. Sus mensajes siguen aquí hasta que elimines el chat.".into()));
+                }
+            }
+            Interno::Enlace(enlace) => self.tx.manda(Evento::Enlace { enlace }),
             Interno::ChatNuevo { jid, lid } => {
                 let Some(h) = &self.h else { return Ok(()) };
                 if let Some(l) = lid {
@@ -1692,10 +1840,7 @@ impl Nucleo {
                 }
             }
             Interno::Cambiado { chat, cambio } => {
-                if let Some(h) = &self.h {
-                    h.aplica(&chat, &cambio)?;
-                    self.chats_sucios = true;
-                }
+                self.aplica(chat, cambio)?;
             }
             Interno::ReaccionFallida { chat, id } => {
                 if let Some(h) = &self.h {
@@ -1730,6 +1875,9 @@ impl Nucleo {
                     h.marca(&j, Marca::Fijado, c.fijado)?;
                     h.marca(&j, Marca::Archivado, c.archivado)?;
                     h.silencia(&j, c.silencio)?;
+                    if c.marcado {
+                        h.pon_marca(&j, NO_LEIDO, true)?;
+                    }
                 }
             }
             for mut m in l.mensajes {
@@ -1750,6 +1898,98 @@ impl Nucleo {
         }
         Ok(())
     }
+}
+
+impl GrupoCrudo {
+    fn de(chat: String, m: whatsapp_rust::GroupMetadata) -> Self {
+        GrupoCrudo {
+            chat,
+            nombre: m.subject,
+            descripcion: m.description.unwrap_or_default(),
+            cerrado: m.is_locked,
+            todos_agregan: m.member_add_mode == Some(whatsapp_rust::MemberAddMode::AllMemberAdd),
+            gente: m
+                .participants
+                .into_iter()
+                .map(|p| {
+                    use whatsapp_rust::ParticipantType as T;
+                    (p.jid.to_non_ad_string(), p.phone_number.or(p.lid).map(|x| x.to_non_ad_string()), p.participant_type.is_admin(), p.participant_type == T::SuperAdmin)
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Lo que hace quien administra un grupo.
+async fn administra(cli: &Arc<Client>, j: &Jid, chat: &str, c: CambioGrupo) -> Result<Interno, String> {
+    let g = cli.groups();
+    let e = |e: whatsapp_rust::GroupError| e.to_string();
+    let quien = |q: &str| q.parse::<Jid>().map_err(|e| e.to_string());
+    let (mut nota, mut foto) = (None, false);
+    let r = match c {
+        CambioGrupo::Nombre(n) => {
+            g.set_subject(j, whatsapp_rust::GroupSubject::new(n.trim()).map_err(|_| "ese nombre es demasiado largo".to_owned())?).await.map_err(e)?;
+            vec![]
+        }
+        CambioGrupo::Foto(ruta) => {
+            let d = tokio::task::spawn_blocking(move || foto_cuadrada(&ruta)).await.map_err(|e| e.to_string())??;
+            g.set_profile_picture(j, d).await.map_err(e)?;
+            foto = true;
+            vec![]
+        }
+        CambioGrupo::Agregar(v) => g.add_participants(j, &v.iter().map(|q| quien(q)).collect::<Result<Vec<_>, _>>()?).await.map_err(e)?,
+        CambioGrupo::Sacar(q) => g.remove_participants(j, &[quien(&q)?]).await.map_err(e)?,
+        CambioGrupo::Admin(q, true) => g.promote_participants(j, &[quien(&q)?]).await.map_err(e)?,
+        CambioGrupo::Admin(q, false) => g.demote_participants(j, &[quien(&q)?]).await.map_err(e)?,
+        CambioGrupo::Enlace { nuevo } => return g.get_invite_link(j, nuevo).await.map(Interno::Enlace).map_err(e),
+        CambioGrupo::Salir => {
+            g.leave(j).await.map_err(e)?;
+            return Ok(Interno::Fuera(chat.to_owned()));
+        }
+    };
+    if let Some(f) = r.iter().find(|p| !p.is_ok()) {
+        nota = Some(no_se_pudo(f.error.as_deref().unwrap_or("")));
+    }
+    Ok(Interno::GrupoCambiado { chat: chat.to_owned(), foto, nota })
+}
+
+/// Por qué no se pudo con una persona, según el código de WhatsApp.
+fn no_se_pudo(codigo: &str) -> String {
+    match codigo {
+        "401" => "Esa persona te tiene bloqueado".into(),
+        "403" => "Esa persona no deja que la agreguen: mándale el enlace del grupo".into(),
+        "404" => "Esa persona ya no está en el grupo o no tiene WhatsApp".into(),
+        "408" => "Salió hace poco: solo puede volver con el enlace".into(),
+        "409" => "Ya está en el grupo".into(),
+        c => format!("WhatsApp no aceptó el cambio (código {c})"),
+    }
+}
+
+/// Una imagen cualquiera, como la quiere WhatsApp para la foto de un grupo.
+fn foto_cuadrada(ruta: &Path) -> Result<Vec<u8>, String> {
+    use image::ImageDecoder;
+    let mal = |e: image::ImageError| format!("no se pudo leer la imagen ({e})");
+    let mut d = image::ImageReader::open(ruta).and_then(|r| r.with_guessed_format()).map_err(|e| e.to_string())?.into_decoder().map_err(mal)?;
+    let giro = d.orientation().map_err(mal)?;
+    let mut i = image::DynamicImage::from_decoder(d).map_err(mal)?;
+    i.apply_orientation(giro);
+    let l = i.width().min(i.height());
+    if l == 0 {
+        return Err("la imagen está vacía".into());
+    }
+    let i = i.crop_imm((i.width() - l) / 2, (i.height() - l) / 2, l, l);
+    let i = if l > 640 { i.resize_exact(640, 640, image::imageops::FilterType::Triangle) } else { i };
+    let mut v = std::io::Cursor::new(vec![]);
+    i.to_rgb8().write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut v, 88)).map_err(mal)?;
+    Ok(v.into_inner())
+}
+
+/// Un cambio sobre un chat vale hasta su último mensaje de aquí: el teléfono
+/// conserva lo que llegó después.
+fn hasta_aqui(j: &Jid, (id, mio, hora, autor): &(String, bool, i64, String)) -> Option<whatsapp_rust::SyncActionMessageRange> {
+    let autor: Option<Jid> = autor.parse().ok().filter(|_| j.is_group() && !mio);
+    let r = MessageRef::new(j, MessageId::new(id).ok()?, autor.as_ref(), *mio).ok()?;
+    Some(whatsapp_rust::message_range(*hora, None, [(r, *hora)]))
 }
 
 /// Lo descargable de un mensaje reenviado, para poder bajarlo de nuevo.
@@ -2011,6 +2251,79 @@ mod pruebas {
         n.conectado.send_replace(false);
         n.orden(Orden::Chat { chat: ANA.into(), cambio: Cambio::Silencio(Silencio::Siempre) }).unwrap();
         assert!(!n.h.as_ref().unwrap().silenciado(ANA).unwrap() && rx.try_iter().any(|e| matches!(e, Evento::Aviso(_))));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_grupo_con_quien_administra() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, _e) = nucleo(d.path()).await;
+        n.recibe(&llega(GRUPO, ANA, None, false, "A", wa::Message::text("hola"))).await.unwrap();
+        let g = |yo: Option<bool>, cerrado| {
+            let mut gente = vec![("888@lid".to_owned(), Some("573002@s.whatsapp.net".to_owned()), false, false), (ANA_LID.to_owned(), Some(ANA.to_owned()), true, true)];
+            gente.extend(yo.map(|a| ("777@lid".to_owned(), Some(YO.to_owned()), a, false)));
+            Interno::Grupo(Box::new(GrupoCrudo { chat: GRUPO.into(), nombre: Some("Paseo".into()), cerrado, gente, ..Default::default() }))
+        };
+        let sale = |rx: &std::sync::mpsc::Receiver<Evento>| rx.try_iter().filter_map(|e| if let Evento::Grupo(g) = e { Some(*g) } else { None }).last().unwrap();
+        n.interno(g(Some(false), true)).unwrap();
+        let x = sale(&rx);
+        assert_eq!((x.nombre.as_str(), x.gente[0].nombre.as_str(), x.gente[0].creador), ("Paseo", "ana ✨", true), "quien administra va primero");
+        assert!(x.gente.iter().any(|p| p.yo && p.nombre == "Tú") && !x.soy_admin && !x.puedo_editar && !x.puedo_agregar);
+        n.interno(g(Some(true), true)).unwrap();
+        let x = sale(&rx);
+        assert!(x.soy_admin && x.puedo_editar && x.puedo_agregar);
+        let fuera = |n: &Nucleo| n.h.as_ref().unwrap().chats().unwrap()[0].fuera;
+        assert!(!fuera(&n));
+        n.interno(g(None, false)).unwrap();
+        assert!(fuera(&n) && !sale(&rx).puedo_editar, "me sacaron");
+        n.interno(g(Some(false), false)).unwrap();
+        assert!(!fuera(&n) && sale(&rx).puedo_editar);
+        n.interno(Interno::Fuera(GRUPO.into())).unwrap();
+        assert!(fuera(&n));
+        n.orden(Orden::ChatDe { jid: ANA_LID.into() }).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::ChatListo { jid } if jid == ANA)));
+        // Sin conexión no se cambia nada.
+        n.conectado.send_replace(false);
+        n.orden(Orden::CambiaGrupo { chat: GRUPO.into(), cambio: CambioGrupo::Salir }).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::Aviso(_))));
+        assert!(no_se_pudo("403").contains("enlace"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lo_que_se_borra_en_el_telefono_se_borra_aqui() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, _e) = nucleo(d.path()).await;
+        n.h.as_ref().unwrap().une(ANA_LID, ANA).unwrap();
+        n.recibe(&llega(ANA, ANA, None, false, "A", wa::Message::text("hola"))).await.unwrap();
+        // Lo que bajó la app se va; un archivo tuyo, no.
+        let (suyo, mio) = (d.path().join("medios/x.jpg"), d.path().join("mio.jpg"));
+        std::fs::create_dir_all(d.path().join("medios")).unwrap();
+        for (id, a) in [("S", &suyo), ("M", &mio)] {
+            std::fs::write(a, "x").unwrap();
+            n.recibe(&llega(ANA, ANA, None, false, id, wa::Message::text("con archivo"))).await.unwrap();
+            n.h.as_ref().unwrap().pon_archivo(ANA, id, a).unwrap();
+        }
+        n.borrado_fuera(&ANA_LID.parse().unwrap(), Cambio::Eliminar { hasta: ahora() - 100 }).unwrap();
+        assert!(n.h.as_ref().unwrap().existe(ANA, "A").unwrap(), "lo posterior se conserva");
+        n.borrado_fuera(&ANA_LID.parse().unwrap(), Cambio::Eliminar { hasta: ahora() }).unwrap();
+        assert!(n.h.as_ref().unwrap().chats().unwrap().is_empty());
+        assert!(!suyo.exists() && mio.exists());
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::Vaciado { chat, eliminado: true, .. } if chat == ANA)));
+        // Hasta dónde llega un borrado pedido desde aquí.
+        let r = hasta_aqui(&GRUPO.parse().unwrap(), &("Z".into(), false, 50, ANA.into())).unwrap();
+        assert_eq!((r.last_message_timestamp, r.messages.len()), (Some(50), 1));
+    }
+
+    #[test]
+    fn la_foto_de_un_grupo_sale_cuadrada() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().join("ancha.png");
+        image::RgbaImage::from_pixel(1600, 900, image::Rgba([9, 9, 9, 128])).save(&r).unwrap();
+        let v = foto_cuadrada(&r).unwrap();
+        assert_eq!(image::guess_format(&v).unwrap(), image::ImageFormat::Jpeg);
+        let i = image::load_from_memory(&v).unwrap();
+        assert_eq!((i.width(), i.height()), (640, 640));
+        std::fs::write(&r, "no es una imagen").unwrap();
+        assert!(foto_cuadrada(&r).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

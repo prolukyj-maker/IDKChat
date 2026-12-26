@@ -136,13 +136,27 @@ impl Ventana {
     // ── Adjuntar y enviar ────────────────────────────────────────────────
     /// Abre el diálogo del sistema para elegir archivos.
     pub(super) fn elige_archivos(&mut self, ctx: &egui::Context) {
+        self.elige(ctx, None);
+    }
+    /// La foto nueva de un grupo.
+    pub(super) fn elige_foto(&mut self, ctx: &egui::Context, grupo: String) {
+        self.elige(ctx, Some(grupo));
+    }
+    fn elige(&mut self, ctx: &egui::Context, grupo: Option<String>) {
         if self.elegir.is_some() {
             return;
         }
+        let foto = grupo.is_some();
+        self.foto_para = grupo;
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(rfd::FileDialog::new().set_title("Elegir archivos").pick_files().unwrap_or_default());
+            let d = rfd::FileDialog::new();
+            let _ = tx.send(if foto {
+                d.set_title("Foto del grupo").add_filter("Imágenes", &["jpg", "jpeg", "png"]).pick_file().into_iter().collect()
+            } else {
+                d.set_title("Elegir archivos").pick_files().unwrap_or_default()
+            });
             ctx.request_repaint();
         });
         self.elegir = Some(rx);

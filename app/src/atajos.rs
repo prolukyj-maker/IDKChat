@@ -81,6 +81,7 @@ cosas! {
     FotoChat "foto_chat" "Ver la foto del chat" Chats [];
     PedirViejos "pedir_viejos" "Pedir mensajes anteriores al teléfono" Chats [];
     OpcionesChat "opciones_chat" "Opciones del chat" Chats ["Ctrl+M"];
+    InfoGrupo "info_grupo" "Información del grupo" Chats ["Ctrl+I"];
     CerrarChat "cerrar_chat" "Cerrar el chat" Chats ["Ctrl+W"];
     Adjuntar "adjuntar" "Adjuntar archivos" Escribir ["Ctrl+O"];
     Emojis "emojis" "Emojis" Escribir ["Ctrl+E"];

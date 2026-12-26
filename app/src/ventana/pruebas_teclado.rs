@@ -172,7 +172,7 @@ fn paleta_de_comandos() {
     // Con un mensaje elegido ofrece sus acciones, y Esc devuelve ahí.
     elige(&mut h, |m| m.tipo == Tipo::Imagen);
     letra(&mut h, Key::M, "m");
-    assert!(h.state().comandos.as_ref().is_some_and(|c| c.mensaje && c.buscar.is_empty()));
+    assert!(h.state().comandos.as_ref().is_some_and(|c| c.pagina == super::teclado::Pagina::Mensaje && c.buscar.is_empty()));
     let v = h.state();
     let n: Vec<_> = v.entradas(v.comandos.as_ref().unwrap()).into_iter().map(|e| e.titulo).collect();
     assert!(n.iter().any(|x| x == "Ver en grande") && n.iter().any(|x| x == "Reenviar"), "{n:?}");
@@ -303,6 +303,7 @@ fn silenciar_un_chat_y_ocultar_los_avisos() {
     assert!(h.state().charla.jid.is_empty());
     captura(&mut h, "silenciado-tinta");
     tecla(&mut h, CTRL, Key::M);
+    escribe(&mut h, "quitar el sil");
     t(&mut h, Key::Enter);
     hasta(&mut h, "vuelve a avisar", |v| !mudo(v, &j));
     tecla(&mut h, CTRL, Key::K);
@@ -324,4 +325,111 @@ fn silenciar_un_chat_y_ocultar_los_avisos() {
     use egui_kittest::kittest::Queryable;
     h.get_by_label("Silenciar siempre").click();
     hasta(&mut h, "se silencia con el ratón", |v| mudo(v, MORA));
+}
+
+/// Abre las opciones del chat en mano, busca una y la pide.
+fn opcion(h: &mut Banco, q: &str) {
+    tecla(h, CTRL, Key::M);
+    escribe(h, q);
+    t(h, Key::Enter);
+}
+
+#[test]
+fn gestionar_un_chat() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    let c = |v: &Ventana, j: &str| v.chats.iter().find(|c| c.jid == j).cloned();
+    let bruno = "573000000001@s.whatsapp.net";
+    con_chat(&mut h, bruno);
+    opcion(&mut h, "fijar");
+    hasta(&mut h, "se fija", |v| c(v, bruno).unwrap().fijado);
+    // Marcarlo sin leer lo cierra: abierto se leería otra vez.
+    opcion(&mut h, "no leido");
+    hasta(&mut h, "queda sin leer", |v| v.charla.jid.is_empty() && c(v, bruno).unwrap().marcado);
+    h.run_steps(5);
+    captura(&mut h, "marcado-tinta");
+    tecla(&mut h, CTRL, Key::Num2);
+    assert!(h.state().visibles().iter().any(|i| h.state().chats[*i].jid == bruno));
+    tecla(&mut h, CTRL, Key::Num1);
+    con_chat(&mut h, bruno);
+    hasta(&mut h, "se lee al abrirlo", |v| !c(v, bruno).unwrap().marcado);
+    opcion(&mut h, "archivar");
+    hasta(&mut h, "se archiva", |v| c(v, bruno).unwrap().archivado);
+    // Vaciar y eliminar preguntan, y cancelar no hace nada.
+    opcion(&mut h, "vaciar");
+    captura(&mut h, "vaciar-tinta");
+    t(&mut h, Key::Enter);
+    h.run_steps(5);
+    assert!(h.state().pregunta.is_none() && !h.state().charla.filas.is_empty());
+    for (q, quedan) in [("vaciar", true), ("eliminar", false)] {
+        opcion(&mut h, q);
+        assert!(h.state().pregunta.is_some());
+        tecla(&mut h, Modifiers::SHIFT, Key::Tab);
+        t(&mut h, Key::Enter);
+        hasta(&mut h, q, |v| c(v, bruno).is_some() == quedan && v.charla.filas.is_empty() && v.charla.jid.is_empty() != quedan);
+    }
+}
+
+#[test]
+fn no_se_fijan_mas_de_tres() {
+    let mut h = abre([1080.0, 720.0], Modo::Papel);
+    for i in 1..4 {
+        let j = format!("57300000000{i}@s.whatsapp.net");
+        h.state_mut().cambia_chat(j, idkchat_motor::Cambio::Fijado(true));
+        h.run_steps(5);
+        std::thread::sleep(Duration::from_millis(40));
+        h.run_steps(5);
+    }
+    hasta(&mut h, "hay tres", |v| v.chats.iter().filter(|c| c.fijado).count() == 3);
+    assert!(h.state().avisos.iter().any(|a| a.0.contains("solo deja fijar")));
+}
+
+#[test]
+fn administrar_un_grupo_con_el_teclado() {
+    let mut h = abre([1080.0, 720.0], Modo::Papel);
+    con_chat(&mut h, GRUPO);
+    tecla(&mut h, CTRL, Key::I);
+    hasta(&mut h, "llega el grupo", |v| v.grupos.contains_key(GRUPO));
+    captura(&mut h, "grupo-papel");
+    let gente = |v: &Ventana| v.grupos[GRUPO].gente.clone();
+    // Agregar a alguien.
+    t(&mut h, Key::Enter);
+    escribe(&mut h, "zoe");
+    captura(&mut h, "agregar-papel");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "entra Zoe", |v| gente(v).iter().any(|p| p.jid.starts_with("573009999999")));
+    // Que Bruno administre: persona, acción, y de vuelta al grupo.
+    escribe(&mut h, "bruno");
+    t(&mut h, Key::Enter);
+    captura(&mut h, "persona-papel");
+    t(&mut h, Key::Escape);
+    assert_eq!(h.state().comandos.as_ref().unwrap().pagina, super::teclado::Pagina::Grupo(GRUPO.into()), "Esc vuelve un paso");
+    escribe(&mut h, "bruno");
+    t(&mut h, Key::Enter);
+    escribe(&mut h, "administre");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "Bruno administra", |v| gente(v).iter().any(|p| p.nombre == "Bruno Salas" && p.admin));
+    // A quien lo creó no se le ofrece sacarlo.
+    escribe(&mut h, "kenji");
+    t(&mut h, Key::Enter);
+    let v = h.state();
+    assert!(!v.entradas(v.comandos.as_ref().unwrap()).iter().any(|e| e.titulo.starts_with("Sacar")));
+    t(&mut h, Key::Escape);
+    // El nombre.
+    escribe(&mut h, "cambiar el nombre");
+    t(&mut h, Key::Enter);
+    tecla(&mut h, CTRL, Key::A);
+    escribe(&mut h, "Corto final");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "cambia de nombre", |v| v.chats.iter().any(|c| c.nombre == "Corto final"));
+    escribe(&mut h, "copiar el enlace");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "copia el enlace", |v| v.avisos.iter().any(|a| a.0.contains("Enlace copiado")));
+    // Salir pregunta; al salir, se puede eliminar.
+    escribe(&mut h, "salir");
+    t(&mut h, Key::Enter);
+    tecla(&mut h, Modifiers::SHIFT, Key::Tab);
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "sale", |v| v.chats.iter().any(|c| c.jid == GRUPO && c.fuera));
+    let v = h.state().entradas_chat(GRUPO);
+    assert!(v.iter().any(|e| e.titulo.starts_with("Eliminar")) && !v.iter().any(|e| e.titulo.starts_with("Salir")));
 }

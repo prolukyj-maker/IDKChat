@@ -158,6 +158,9 @@ pub struct Ventana {
     /// No caben la lista y la conversación a la vez.
     angosta: bool,
     elegir: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
+    /// Lo que se está eligiendo es la foto de este grupo, no un adjunto.
+    foto_para: Option<String>,
+    grupos: HashMap<String, idkchat_motor::Grupo>,
     qr: Option<(String, egui::TextureHandle)>,
     /// Desde cuándo se espera el primer QR.
     sin_qr: Instant,
@@ -290,6 +293,8 @@ impl Ventana {
             foco_antes: None,
             angosta: false,
             elegir: None,
+            foto_para: None,
+            grupos: HashMap::new(),
             qr: None,
             sin_qr: Instant::now(),
         };
@@ -353,6 +358,14 @@ impl Ventana {
                 Evento::Miembros { chat, quienes } => {
                     self.miembros.insert(chat, quienes);
                 }
+                Evento::Grupo(g) => {
+                    self.grupos.insert(g.chat.clone(), *g);
+                }
+                Evento::Enlace { enlace } => {
+                    ctx.copy_text(enlace);
+                    self.avisa("Enlace copiado: quien lo tenga puede entrar al grupo");
+                }
+                Evento::Vaciado { chat, hasta, eliminado } => self.vaciado(&chat, hasta, eliminado),
                 Evento::ChatListo { jid } => {
                     self.buscar.clear();
                     self.abre_chat(&jid);
@@ -447,7 +460,14 @@ impl Ventana {
             match rx.try_recv() {
                 Ok(r) => {
                     self.elegir = None;
-                    self.adjunta(r);
+                    match (self.foto_para.take(), r) {
+                        (None, r) => self.adjunta(r),
+                        (Some(chat), mut r) => {
+                            if let Some(f) = r.pop() {
+                                self.motor.manda(Orden::CambiaGrupo { chat, cambio: idkchat_motor::CambioGrupo::Foto(f) });
+                            }
+                        }
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.elegir = None,
                 Err(_) => ctx.request_repaint_after(Duration::from_millis(150)),
@@ -811,7 +831,7 @@ impl Ventana {
                 let c = &self.chats[*i];
                 match self.filtro {
                     Filtro::Todos => !c.archivado,
-                    Filtro::SinLeer => c.sin_leer > 0 && !c.archivado,
+                    Filtro::SinLeer => (c.sin_leer > 0 || c.marcado) && !c.archivado,
                     Filtro::Grupos => c.grupo && !c.archivado,
                     Filtro::Archivados => c.archivado,
                 }
@@ -842,7 +862,7 @@ impl Ventana {
         let p = ui.painter();
         let (izq, der) = (caja.left() + 68.0, caja.right() - 11.0);
         let hora = ui.fonts_mut(|f| f.layout_no_wrap(burbuja::cuando(c.hora, ahora()), tema::normal(11.5), Color32::PLACEHOLDER));
-        let resalta = c.sin_leer > 0 && !c.silenciado;
+        let resalta = (c.sin_leer > 0 || c.marcado) && !c.silenciado;
         p.galley(pos2(der - hora.size().x, caja.top() + 13.0), hora.clone(), if resalta { tinta } else { tenue });
         let corta = |t: &str, f, ancho: f32| {
             let mut j = egui::text::LayoutJob::simple_singleline(t.to_owned(), f, Color32::PLACEHOLDER);
@@ -855,6 +875,10 @@ impl Ventana {
         // Segunda línea: escribiendo, borrador o el último mensaje.
         let y = caja.top() + 35.0;
         let mut fin = der;
+        if c.sin_leer == 0 && c.marcado {
+            p.circle(pos2(der - 10.0, y + 9.0), 6.0, if c.silenciado { Color32::TRANSPARENT } else { tinta }, Stroke::new(1.2, tinta));
+            fin = der - 24.0;
+        }
         if c.sin_leer > 0 {
             let t = if c.sin_leer > 99 { "99+".into() } else { c.sin_leer.to_string() };
             let g = ui.fonts_mut(|f| f.layout_no_wrap(t, tema::fuerte(11.0), Color32::PLACEHOLDER));
@@ -952,6 +976,12 @@ impl Ventana {
         }
         egui::Popup::menu(&rm).align(egui::RectAlign::BOTTOM_END).show(|ui| self.menu_chat(ui, &jid));
         let p = ui.painter().with_clip_rect(cab.with_max_x(mas.x - 24.0));
+        if jid.ends_with("@g.us") {
+            let ri = ui.interact(cab.with_min_x(tx).with_max_x(mas.x - 24.0), ui.scope_id().with("info"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Información del grupo");
+            if ri.clicked() {
+                self.abre_pagina(teclado::Pagina::Grupo(jid.clone()));
+            }
+        }
         p.text(pos2(tx, cab.center().y - if sub.is_empty() { 0.0 } else { 9.0 }), Align2::LEFT_CENTER, &nombre, tema::titulo(17.0), pal.texto);
         p.text(pos2(tx, cab.center().y + 12.0), Align2::LEFT_CENTER, sub, tema::normal(12.0), pal.tenue);
 
@@ -1166,10 +1196,10 @@ impl Ventana {
             }
         }
         // Leído solo si de verdad se está viendo.
-        if c.abajo && !c.hay_despues && self.foco && self.chats.iter().any(|x| x.jid == c.jid && x.sin_leer > 0) {
+        if c.abajo && !c.hay_despues && self.foco && self.chats.iter().any(|x| x.jid == c.jid && (x.sin_leer > 0 || x.marcado)) {
             self.motor.manda(Orden::Leido { chat: c.jid.clone() });
             if let Some(x) = self.chats.iter_mut().find(|x| x.jid == c.jid) {
-                x.sin_leer = 0;
+                (x.sin_leer, x.marcado) = (0, false);
             }
             self.cuenta_sin_leer(ui.ctx());
         }
@@ -1177,7 +1207,7 @@ impl Ventana {
         self.gifs.retain(|_, v| foco && v.visto.elapsed() < Duration::from_millis(400));
         match cara {
             Some((0, j, _)) => self.pide_foto_grande(j),
-            Some((1, j, _)) => self.abre_chat(&j),
+            Some((1, j, _)) => self.motor.manda(Orden::ChatDe { jid: j }),
             Some((_, j, n)) => self.nombra(ui.ctx(), &j, &n),
             None => {}
         }

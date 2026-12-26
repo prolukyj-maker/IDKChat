@@ -51,6 +51,10 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   En el menú se elige si enseñan el mensaje, solo de quién es o nada.
 - **Silenciar** un chat por 8 horas, una semana o siempre: clic derecho en la
   lista, los tres puntos del chat o Ctrl+M.
+- **Chats:** en ese mismo menú se fijan, archivan, marcan como no leídos, vacían
+  y eliminan. Lo que borra pregunta antes, y vale también en el teléfono.
+- **Grupos:** toca su nombre o pulsa Ctrl+I para ver quién está, agregar o sacar
+  gente, nombrar administradores, cambiar nombre y foto, copiar el enlace o salir.
 - **Segundo plano:** al cerrar la ventana sigue recibiendo, con su icono en la
   bandeja. Abrirlo otra vez muestra el que ya estaba. En el menú se cambia eso y
   se elige si inicia con el sistema. Ctrl+Q lo cierra del todo.

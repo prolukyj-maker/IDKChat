@@ -176,6 +176,10 @@ pub struct Chat {
     pub fijado: bool,
     pub silenciado: bool,
     pub archivado: bool,
+    /// Señalado como no leído, sin mensajes nuevos.
+    pub marcado: bool,
+    /// Un grupo del que ya no soy parte.
+    pub fuera: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -226,6 +230,51 @@ impl Silencio {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cambio {
     Silencio(Silencio),
+    Fijado(bool),
+    Archivado(bool),
+    /// Señalarlo para después, o quitarle la señal y lo que tenga sin leer.
+    NoLeido(bool),
+    /// Borra los mensajes hasta esa hora y deja el chat. Es en todos los
+    /// dispositivos de la cuenta, no en los de la otra persona.
+    Vaciar { hasta: i64 },
+    /// Además quita el chat de la lista.
+    Eliminar { hasta: i64 },
+}
+
+/// Quien está en un grupo.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Persona {
+    /// Como la llama el grupo: sirve para pedir cambios sobre ella.
+    pub jid: String,
+    pub nombre: String,
+    pub admin: bool,
+    pub creador: bool,
+    pub yo: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Grupo {
+    pub chat: String,
+    pub nombre: String,
+    pub descripcion: String,
+    pub soy_admin: bool,
+    /// Cambiar el nombre y la foto.
+    pub puedo_editar: bool,
+    pub puedo_agregar: bool,
+    /// Primero quienes administran, y luego por nombre.
+    pub gente: Vec<Persona>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CambioGrupo {
+    Nombre(String),
+    Foto(PathBuf),
+    Agregar(Vec<String>),
+    Sacar(String),
+    Admin(String, bool),
+    /// `nuevo`: el que había deja de servir.
+    Enlace { nuevo: bool },
+    Salir,
 }
 
 /// Lo que la ventana le pide al motor.
@@ -268,6 +317,11 @@ pub enum Orden {
     Escribiendo { chat: String, si: bool },
     /// Se hace en WhatsApp y, si sale bien, también aquí.
     Chat { chat: String, cambio: Cambio },
+    /// Pide lo que se sabe de un grupo; responde `Evento::Grupo`.
+    Grupo { chat: String },
+    CambiaGrupo { chat: String, cambio: CambioGrupo },
+    /// El chat de una persona que puede venir como @lid; responde `ChatListo`.
+    ChatDe { jid: String },
     /// La ventana ganó o perdió el foco.
     Foco(bool),
     Desvincular,
@@ -298,6 +352,11 @@ pub enum Evento {
     /// Personas guardadas en el teléfono: (JID, nombre).
     Contactos(Vec<(String, String)>),
     ChatListo { jid: String },
+    Grupo(Box<Grupo>),
+    /// El enlace para entrar a un grupo.
+    Enlace { enlace: String },
+    /// Se borraron los mensajes hasta esa hora.
+    Vaciado { chat: String, hasta: i64, eliminado: bool },
     Stickers(Vec<PathBuf>),
     FotoGrande { jid: String, archivo: PathBuf },
     Quitado { chat: String, id: String },
