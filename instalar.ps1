@@ -34,6 +34,8 @@ function Instalar-IDKChat {
         # terminar se vuelve a abrir.
         $abierto = @(Get-Process -Name IDKChat -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $programa })
         if ($abierto) {
+            # Para dejarlo como estaba: con ventana o solo en la bandeja.
+            $conVentana = @($abierto | Where-Object { $_.MainWindowHandle -ne 0 }).Count -gt 0
             Write-Host 'Cerrando el que está abierto...'
             Start-Process $nuevo -ArgumentList '--salir' -Wait
             $abierto | Wait-Process -Timeout 20 -ErrorAction SilentlyContinue
@@ -78,6 +80,8 @@ if (-not (Get-ChildItem -Force $carpeta)) { Set-Location $env:TEMP; Remove-Item 
         foreach ($n in 'NoModify', 'NoRepair') { New-ItemProperty -Force -Path $clave -Name $n -Value 1 -PropertyType DWord | Out-Null }
 
         # FFmpeg es lo que deja oír audios y ver videos. Si falla, el chat igual sirve.
+        # Lo instalado hace un rato no se ve en una terminal que ya estaba abierta.
+        $env:Path += ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
         if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
             if (Get-Command winget -ErrorAction SilentlyContinue) {
                 Write-Host 'Instalando FFmpeg, para los audios y los videos...'
@@ -86,7 +90,11 @@ if (-not (Get-ChildItem -Force $carpeta)) { Set-Location $env:TEMP; Remove-Item 
             }
             else { Write-Warning 'Para oír audios y ver videos instala FFmpeg: https://ffmpeg.org/download.html' }
         }
-        if ($abierto) { Start-Process $programa; Write-Host 'Listo. IDKChat quedó actualizado.' }
+        $env:Path += ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+        if ($abierto) {
+            if ($conVentana) { Start-Process $programa } else { Start-Process $programa -ArgumentList '--oculto' }
+            Write-Host 'Listo. IDKChat quedó actualizado y abierto otra vez.'
+        }
         else { Write-Host 'Listo. Abre IDKChat desde el menú Inicio.' }
     }
     catch {

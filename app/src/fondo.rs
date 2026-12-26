@@ -259,7 +259,7 @@ mod pruebas {
         let mut m = Memoria::nueva(Motor::demo(), Ajustes::default());
         m.aj.avisar = false;
         // El motor tarda lo que tarde: se le abre y se le vuelve a dejar solo.
-        for _ in 0..100 {
+        for _ in 0..600 {
             let b = m.buzon.clone();
             let h = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(100));
