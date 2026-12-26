@@ -259,7 +259,7 @@ mod pruebas {
         let mut m = Memoria::nueva(Motor::demo(), Ajustes::default());
         m.aj.avisar = false;
         // El motor tarda lo que tarde: se le abre y se le vuelve a dejar solo.
-        for _ in 0..100 {
+        for _ in 0..600 {
             let b = m.buzon.clone();
             let h = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(100));
@@ -298,7 +298,9 @@ mod pruebas {
     #[test]
     fn los_avisos_se_juntan_y_se_quitan_al_leer() {
         use idkchat_motor::{Interes, Por};
-        const G: &str = "1200000000000002@g.us";
+        // Uno que la demostración no tiene: su lista diría que ya se leyó, y
+        // llega antes o después según lo rápido que sea el equipo.
+        const G: &str = "1200000000009999@g.us";
         let mut m = Memoria::nueva(Motor::demo(), Ajustes::default());
         m.aj.pausa = 1;
         let nuevo = |t: &str, por| Evento::Nuevo { chat: G.into(), titulo: "Los Panas".into(), autor: "Beto".into(), quien: "beto".into(), texto: t.into(), nombra: vec![], por, interes: Interes::Todo };

@@ -188,7 +188,7 @@ fn en_segundo_plano_recibe_sin_pedirla() {
         assert_eq!(m.espera(), Sigue::Ventana);
         h.join().unwrap();
     };
-    for _ in 0..100 {
+    for _ in 0..600 {
         espera(&mut m, 60);
         if !m.chats.is_empty() {
             break;

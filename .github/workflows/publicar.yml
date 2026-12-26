@@ -66,6 +66,8 @@ jobs:
       - name: Pruebas
         run: cargo test --locked --workspace --profile entrega
       - name: Avisos de verdad
+        # Aunque falle una prueba: así se sabe todo lo que falla de una vez.
+        if: ${{ !cancelled() }}
         # Wine no los tiene: solo se pueden probar en un Windows.
         run: cargo test --locked --profile entrega -p idkchat un_aviso_se_pone -- --ignored
       - name: Compilar
@@ -95,6 +97,11 @@ jobs:
           if (-not $p.HasExited) { throw 'No se cerró para actualizar' }
           Start-Sleep 3
           if (-not (Get-Process IDKChat -ErrorAction SilentlyContinue)) { throw 'No se volvió a abrir' }
+          # Estas máquinas no tienen tarjeta gráfica: solo se anota qué dice.
+          $w = Start-Process "$c\IDKChat.exe" -ArgumentList '--demo' -RedirectStandardError ventana.txt -PassThru
+          Start-Sleep 8
+          "Con ventana, terminado: $($w.HasExited)"; Get-Content ventana.txt
+          if (-not $w.HasExited) { Stop-Process $w.Id }
           & powershell -NoProfile -ExecutionPolicy Bypass -File "$c\quitar.ps1"
           if (Test-Path "$c\IDKChat.exe") { throw 'No se quitó' }
           Stop-Process $servidor.Id

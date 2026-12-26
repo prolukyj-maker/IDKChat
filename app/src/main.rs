@@ -54,7 +54,24 @@ fn carpeta() -> PathBuf {
     }
 }
 
-fn main() -> eframe::Result {
+/// En Windows no hay terminal donde leer lo que pasó: sale en un recuadro.
+fn dice_error(t: &str) {
+    eprintln!("{t}");
+    #[cfg(windows)]
+    win::recuadro(t);
+}
+
+fn main() -> std::process::ExitCode {
+    match corre() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            dice_error(&format!("No se pudo abrir la ventana de IDKChat. Hace falta una tarjeta gráfica con OpenGL y su controlador al día.\n\n{e}"));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn corre() -> eframe::Result {
     // Los avisos de la librería pueden llevar números: solo con RUST_LOG.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off")).init();
     let mut datos = carpeta();
@@ -83,14 +100,14 @@ fn main() -> eframe::Result {
     // La demostración cuenta como otra carpeta: puede estar abierta a la vez.
     let quien = if demo { datos.join("demo") } else { datos.clone() };
     if !demo && let Err(e) = std::fs::create_dir_all(&datos) {
-        eprintln!("No se pudo usar {}: {e}", datos.display());
+        dice_error(&format!("No se pudo usar {}: {e}", datos.display()));
         std::process::exit(1);
     }
     let mut unica = match instancia::llega(&instancia::carpeta(&datos), &quien) {
         Ok(instancia::Llegada::Primera(i)) => i,
         Ok(instancia::Llegada::YaEstaba) => return Ok(()),
         Err(e) => {
-            eprintln!("IDKChat ya está abierto y no responde, o no se pudo comprobar: {e}");
+            dice_error(&format!("IDKChat ya está abierto y no responde, o no se pudo comprobar: {e}"));
             std::process::exit(1);
         }
     };
@@ -100,7 +117,7 @@ fn main() -> eframe::Result {
         match Motor::iniciar(datos.clone()) {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("No se pudo usar {}: {e}", datos.display());
+                dice_error(&format!("No se pudo usar {}: {e}", datos.display()));
                 std::process::exit(1);
             }
         }

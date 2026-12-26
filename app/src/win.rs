@@ -260,6 +260,11 @@ fn icono(marca: bool) -> windows::core::Result<HICON> {
     unsafe { CreateIcon(None, N as i32, N as i32, 1, 32, mascara.as_ptr(), color.as_ptr()) }
 }
 
+pub fn recuadro(t: &str) {
+    // SAFETY: los textos viven durante la llamada.
+    unsafe { MessageBoxW(None, &HSTRING::from(t), w!("IDKChat"), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+}
+
 /// Le pide a cualquier IDKChat abierto que se cierre del todo.
 pub fn que_salgan() {
     let mut v = None;
