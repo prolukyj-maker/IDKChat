@@ -11,6 +11,27 @@ use idkchat_motor::especial::{Boton, Botonera, Dato, Encuesta, Extra, Hace, Hoja
 use idkchat_motor::{Mensaje, Tipo};
 use std::sync::Arc;
 
+/// El número y su moneda, sobre el mismo renglón.
+struct Monto {
+    numero: Arc<Galley>,
+    moneda: Arc<Galley>,
+    tam: Vec2,
+}
+impl Monto {
+    fn nuevo(ui: &Ui, numero: &str, moneda: &str, t: f32) -> Self {
+        let numero = letras(ui, numero, tema::titulo(t), f32::INFINITY, 1);
+        let moneda = letras(ui, moneda, tema::fuerte(t * 0.42), f32::INFINITY, 1);
+        let w = numero.size().x + if moneda.size().x > 0.0 { moneda.size().x + t * 0.18 } else { 0.0 };
+        Monto { tam: vec2(w, numero.size().y), numero, moneda }
+    }
+    fn pinta(&self, p: &Painter, c: egui::Pos2, color: Color32) {
+        let base = |g: &Galley| g.rows.first().and_then(|r| r.glyphs.first()).map_or(0.0, |x| x.pos.y);
+        let r = Rect::from_center_size(c, self.tam);
+        p.galley(r.min, self.numero.clone(), color);
+        p.galley(pos2(r.right() - self.moneda.size().x, r.top() + base(&self.numero) - base(&self.moneda)), self.moneda.clone(), color);
+    }
+}
+
 const ANCHO: f32 = 290.0;
 const ENTRE: f32 = 6.0;
 
@@ -24,6 +45,9 @@ enum Que {
     Foto(usize, f32),
     /// Un renglón de un recibo: lo que es y lo que vale.
     Dato(Arc<Galley>, Arc<Galley>),
+    /// Un cobro o un comprobante, como un tiquete: qué es, cuánto y, en el
+    /// talón, para quién.
+    Tiquete { que: Arc<Galley>, sello: Option<Arc<Galley>>, monto: Monto, talon: Option<Arc<Galley>> },
     /// La vista de un enlace: título y demás, junto a la miniatura.
     Vista { textos: Vec<(Arc<Galley>, bool)>, foto: bool, accion: Option<Accion> },
     Mapa,
@@ -169,7 +193,7 @@ pub fn mide(ui: &Ui, m: &Mensaje, util: f32, texto: f32, hoja: usize, k: f32, no
                 return p;
             }
             let mut a = Columna::con(w, k);
-            cabeza(ui, &mut a, h, 0);
+            cabeza(ui, &mut a, h, 0, nombre);
             p.arriba = Some(a).filter(|a| !a.trozos.is_empty());
             let mut c = Columna::con(w, k);
             pon_datos(ui, &mut c, h, nombre);
@@ -257,9 +281,49 @@ fn pon_botones(ui: &Ui, c: &mut Columna, m: &Mensaje, h: &Hoja, i: usize) {
     }
 }
 
+/// Con cantidad y sin foto, lo que se ve es la cantidad.
+fn es_tiquete(h: &Hoja) -> bool {
+    !h.rotulo.is_empty() && !h.monto.is_empty() && h.foto.is_empty() && h.clave.is_empty()
+}
+/// Lo que va en el talón: a quién se le pide, quién cobra…
+fn talon(h: &Hoja) -> Option<&Dato> {
+    h.datos.first().filter(|d| es_tiquete(h) && !d.jid.is_empty() && !d.que.is_empty())
+}
+/// «Vencida» era como se guardaban antes las de adorno, y no lo están.
+fn estado(h: &Hoja) -> &str {
+    if h.estado == "Vencida" { "" } else { &h.estado }
+}
+
+fn tiquete(ui: &Ui, c: &mut Columna, h: &Hoja, nombre: &dyn Fn(&str) -> String) {
+    let (k, w) = (c.k, c.tam.x);
+    let sello = Some(estado(h)).filter(|t| !t.is_empty()).map(|t| letras(ui, &t.to_uppercase(), tema::fuerte(10.5 * k), w * 0.5, 1));
+    let que = letras(ui, &h.rotulo, tema::fuerte(12.0 * k), w - 28.0 - sello.as_ref().map_or(0.0, |s| s.size().x + 24.0), 1);
+    // El número grande y la moneda al lado, más pequeña.
+    let (n, moneda) = h.monto.rsplit_once(' ').unwrap_or((&h.monto, ""));
+    let mut monto = Monto::nuevo(ui, n, moneda, 44.0 * k);
+    if monto.tam.x > w - 44.0 {
+        monto = Monto::nuevo(ui, n, moneda, 44.0 * k * (w - 44.0) / monto.tam.x);
+    }
+    let talon = talon(h).map(|d| {
+        let t = match (d.que.as_str(), nombre(&d.jid)) {
+            ("Se le pide a", n) if n == "Tú" => "Te la enviaron a ti".to_owned(),
+            ("Se le pide a", n) => format!("Solicitud enviada a {n}"),
+            (que, n) => format!("{que}: {n}"),
+        };
+        letras(ui, &t, tema::fuerte(12.5 * k), w - 40.0, 1)
+    });
+    let alto = que.size().y + 14.0 + monto.tam.y + 22.0 + talon.as_ref().map_or(0.0, |t| t.size().y + 18.0);
+    c.pon(alto, Que::Tiquete { que, sello, monto, talon });
+}
+
 /// Foto, qué es, cuánto y cómo se llama.
-fn cabeza(ui: &Ui, c: &mut Columna, h: &Hoja, i: usize) {
+fn cabeza(ui: &Ui, c: &mut Columna, h: &Hoja, i: usize, nombre: &dyn Fn(&str) -> String) {
     let k = c.k;
+    if es_tiquete(h) {
+        tiquete(ui, c, h, nombre);
+        c.texto(ui, &h.titulo, tema::fuerte(14.5 * k), false);
+        return;
+    }
     if !h.foto.is_empty() || !h.clave.is_empty() {
         let (a, b) = if h.ancho > 0 && h.alto > 0 { (h.ancho, h.alto) } else { medidas(&h.foto) };
         // Sin cómo bajar la completa, estirar la miniatura solo la ensucia.
@@ -267,7 +331,7 @@ fn cabeza(ui: &Ui, c: &mut Columna, h: &Hoja, i: usize) {
         c.pon((ancho * b as f32 / a as f32).clamp(ancho * 0.4, ancho * 1.1), Que::Foto(i, ancho));
     }
     if !h.rotulo.is_empty() {
-        c.texto(ui, &[h.rotulo.as_str(), &h.estado].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · "), tema::normal(12.0 * k), true);
+        c.texto(ui, &[h.rotulo.as_str(), estado(h)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · "), tema::normal(12.0 * k), true);
     }
     c.texto(ui, &h.monto, tema::fuerte(21.0 * k), false);
     c.texto(ui, &h.titulo, tema::fuerte(14.5 * k), false);
@@ -280,7 +344,7 @@ fn medidas(d: &[u8]) -> (u32, u32) {
 }
 
 fn pon_datos(ui: &Ui, c: &mut Columna, h: &Hoja, nombre: &dyn Fn(&str) -> String) {
-    for d in &h.datos {
+    for d in h.datos.iter().skip(usize::from(talon(h).is_some())) {
         let (que, vale) = renglon(d, nombre);
         let v = letras(ui, &vale, tema::fuerte(12.5 * c.k), c.tam.x * 0.62, 3);
         let q = letras(ui, &que, tema::normal(12.5 * c.k), (c.tam.x - v.size().x - 12.0).max(60.0), 3);
@@ -329,7 +393,7 @@ fn vista(ui: &Ui, m: &Mensaje, h: &Hoja, w: f32, k: f32) -> Columna {
 fn tarjeta(ui: &Ui, m: &Mensaje, h: &Hoja, i: usize, n: usize, w: f32, k: f32, nombre: &dyn Fn(&str) -> String) -> Columna {
     let mut c = Columna::con(w, k);
     c.pon(26.0, Que::Pasa(i, n));
-    cabeza(ui, &mut c, h, i);
+    cabeza(ui, &mut c, h, i, nombre);
     c.texto(ui, &h.texto, tema::normal(13.5 * k), false);
     pon_datos(ui, &mut c, h, nombre);
     c.texto(ui, &h.pie, tema::normal(12.0 * k), true);
@@ -474,6 +538,33 @@ impl Columna {
                         acc = Some(Accion::VerHoja(*n));
                     }
                 }
+                Que::Tiquete { que, sello, monto, talon } => {
+                    // Al revés que el globo: resalta sin usar colores.
+                    let papel = if m.mio { cx.pal.realce } else { cx.pal.panel };
+                    p.rect_filled(r, 5, tinta);
+                    let corte = talon.as_ref().map(|t| r.bottom() - t.size().y - 18.0);
+                    let arriba = r.with_max_y(corte.unwrap_or(r.bottom()));
+                    let c = pos2(r.center().x, arriba.bottom() - 13.0 - monto.tam.y / 2.0);
+                    impacto(p, arriba, c, monto.tam, papel.gamma_multiply(0.2));
+                    p.galley(r.min + vec2(14.0, 9.0), que.clone(), papel);
+                    if let Some(s) = sello {
+                        let caja = Rect::from_min_size(pos2(r.right() - s.size().x - 24.0, r.top() + 8.0), s.size() + vec2(14.0, 4.0));
+                        p.rect_filled(caja, 3, papel);
+                        p.galley(caja.min + vec2(7.0, 2.0), s.clone(), tinta);
+                    }
+                    monto.pinta(p, c, papel);
+                    if let (Some(y), Some(t)) = (corte, talon) {
+                        tema::pinta_trama(p, cx.trama, Rect::from_min_max(pos2(r.left() + 2.0, y), r.max - vec2(2.0, 2.0)), 12.0, papel.gamma_multiply(0.16));
+                        p.extend(Shape::dashed_line(&[pos2(r.left() + 12.0, y), pos2(r.right() - 10.0, y)], Stroke::new(1.5, papel), 5.0, 4.0));
+                        for x in [r.left(), r.right()] {
+                            p.circle_filled(pos2(x, y), 6.5, papel);
+                        }
+                        // Detrás de las letras no hay puntos: se leen limpias.
+                        let k = Rect::from_center_size(pos2(r.center().x, (y + r.bottom()) / 2.0), t.size());
+                        p.rect_filled(k.expand2(vec2(8.0, 2.0)), 3, tinta);
+                        p.galley(k.min, t.clone(), papel);
+                    }
+                }
                 Que::Dato(q, v) => {
                     p.galley(r.min, q.clone(), suave);
                     p.galley(pos2(r.right() - v.size().x, r.top()), v.clone(), tinta);
@@ -527,6 +618,21 @@ impl Columna {
             }
         }
         acc
+    }
+}
+
+/// Líneas de impacto de manga, desde afuera hacia la cantidad y sin tocarla.
+fn impacto(p: &Painter, r: Rect, c: egui::Pos2, libre: Vec2, color: Color32) {
+    let p = p.with_clip_rect(p.clip_rect().intersect(r));
+    let radio = libre / 2.0 + vec2(18.0, 6.0);
+    for i in 0..44 {
+        // Irregulares pero siempre iguales: nada de azar al redibujar.
+        let k = ((i * 7919 + 13) % 97) as f32 / 97.0;
+        let d = Vec2::angled((i as f32 + k * 0.7) / 44.0 * std::f32::consts::TAU);
+        let punta = c + vec2(d.x * radio.x, d.y * radio.y) * (1.0 + k * 0.35);
+        let lejos = c + d * r.width();
+        let n = d.rot90() * (2.0 + k * 7.0);
+        p.add(Shape::convex_polygon(vec![punta, lejos + n, lejos - n], color, Stroke::NONE));
     }
 }
 

@@ -256,6 +256,9 @@ impl Demo {
             ("Traigan saco, que en la terraza hace frío.", Hoja { rotulo: "Evento".into(), titulo: "Noche de películas".into(), datos: vec![cuando("Empieza", ya + 86400 * 2), cuando("Termina", ya + 86400 * 2 + 10800), d("Dónde", "Terraza de la torre B")], pie: "Di si vas desde tu teléfono".into(), botones: vec![b("Unirse", Hace::Enlace("https://call.whatsapp.com/video/demo".into()))], ..Default::default() }),
             ("Te guardamos un cupo", Hoja { rotulo: "Invitación a un grupo".into(), titulo: "Clientes de La 14".into(), datos: vec![cuando("Vence", ya + 86400 * 3)], botones: vec![b("Entrar al grupo", Hace::Entrar { grupo: CLIENTES.into(), codigo: "demo".into(), vence: ya + 86400 * 3 })], ..Default::default() }),
         ];
+        // Un premio de un juego: el bot lo manda como si se cobrara a sí mismo.
+        let premio = Hoja { rotulo: "Solicitud de pago".into(), monto: "110 IDK".into(), datos: vec![quien("Se le pide a", "", &j)], ..Default::default() };
+        let fichas = [("🎣 Tu pesca terminó sin peces pero con una pequeña pieza de plata.\n\nGanaste *110 IDKCoins*. 🪙\nCartera: *110 IDKCoins*", premio)].into_iter().chain(fichas);
         for (texto, mut h) in fichas {
             let todo = [&if h.monto.is_empty() { h.rotulo.clone() } else { format!("{}: {}", h.rotulo, h.monto) }, &h.titulo, &texto.to_owned()].into_iter().filter(|t| !t.is_empty()).cloned().collect::<Vec<_>>().join("\n");
             h.texto = texto.into();
@@ -279,6 +282,14 @@ impl Demo {
         pon(self, false, Tipo::Interactivo, "Calculadora de propina\nCuenta\nPropina\nTotal", Extra::Html, html.as_bytes(), vec![]);
         pon(self, false, Tipo::UnaVez, "", Extra::UnaVez { que: Tipo::Imagen, estado: UnaVez::Telefono }, &[1], vec![]);
         pon(self, false, Tipo::UnaVez, "", Extra::UnaVez { que: Tipo::Video, estado: UnaVez::Telefono }, &[], vec![]);
+        // Stickers que responden a un enlace con foto.
+        for (k, mio) in [(0, false), (1, true)] {
+            let cita = Some(Cita { id: "ENLACE".into(), autor: j.clone(), texto: "https://tienda.ejemplo.com/catalogo/oficial".into(), mini: Self::mini(600, 600), ..Default::default() });
+            let id = self.pon(&j, (!mio).then_some(j.as_str()), ya - 9700 + k * 20, Contenido { tipo: Tipo::Sticker, cita, medio: Some(Medio { mime: "image/webp".into(), ..Default::default() }), ..Default::default() });
+            let ruta = self.dir.join("s.webp");
+            let _ = std::fs::write(&ruta, STICKER);
+            let _ = self.h.pon_archivo(&j, &id, &ruta);
+        }
     }
 
     fn grupo(&mut self, chat: &str) {
@@ -500,7 +511,7 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 tx.manda(Evento::Pagina { chat, hay_mas: v.len() == 60, mensajes: v, anteriores: true });
             }
             Orden::Texto { chat, texto, cita, menciones } => {
-                let cita = cita.and_then(|i| d.h.mensaje(&chat, &i).ok().flatten()).map(|m| Cita { id: m.id, autor: m.autor, texto: if m.texto.is_empty() { m.tipo.resumen().into() } else { m.texto }, dichos: Some(m.nombra.iter().map(Nombrado::escrito).collect()), nombra: vec![] });
+                let cita = cita.and_then(|i| d.h.mensaje(&chat, &i).ok().flatten()).map(|m| Cita { id: m.id, autor: m.autor, texto: if m.texto.is_empty() { m.tipo.resumen().into() } else { m.texto }, dichos: Some(m.nombra.iter().map(Nombrado::escrito).collect()), ..Default::default() });
                 d.n += 1;
                 let id = format!("DEMO{:06}", d.n);
                 let _ = d.h.guarda(&Nuevo { chat: chat.clone(), id: id.clone(), autor: YO.into(), mio: true, hora: ahora(), entrega: Entrega::Pendiente, contenido: Contenido { texto, cita, nombra: Some(menciones), ..Default::default() } });

@@ -1208,7 +1208,7 @@ impl Nucleo {
         x.stanza_id = Some(id.clone());
         x.participant = Some(m.autor.clone());
         x.quoted_message = MessageField::some(con_menciones(previa.clone(), nombra.clone()));
-        Ok(Some((Cita { id, autor: m.autor, texto: recorta(&previa, 280), dichos: Some(nombra), nombra: vec![] }, x)))
+        Ok(Some((Cita { id, autor: m.autor, texto: recorta(&previa, 280), dichos: Some(nombra), ..Default::default() }, x)))
     }
 
     fn nuevo_envio(&mut self, chat: String, mut c: crate::decodifica::Contenido, archivo: Option<PathBuf>, que: Que, cita: Option<String>) -> Db {

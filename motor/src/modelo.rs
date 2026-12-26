@@ -165,6 +165,10 @@ pub struct Cita {
     pub dichos: Option<Vec<String>>,
     /// Lo mismo, ya sabiendo quién es quién.
     pub nombra: Vec<Nombrado>,
+    /// Miniatura de lo citado, si tiene foto.
+    pub mini: Vec<u8>,
+    /// Lo citado, si es un sticker que está aquí. Se llena al leer.
+    pub archivo: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

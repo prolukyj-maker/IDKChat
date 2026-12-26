@@ -1376,6 +1376,8 @@ fn recibos_invitaciones_y_vistas_de_enlaces() {
     for (modo, n) in [(Modo::Tinta, "tinta"), (Modo::Papel, "papel")] {
         let mut h = abre([1080.0, 860.0], modo);
         con_chat(&mut h, RAROS);
+        elige(&mut h, |m| m.tipo == Tipo::Sticker && m.mio);
+        captura(&mut h, &format!("cita-{n}"));
         for (k, que) in ["Solicitud de pago", "Comprobante", "Producto", "Invitación a un grupo", "menú nuevo", "bot de la tienda"].into_iter().enumerate() {
             elige(&mut h, |m| m.texto.contains(que));
             captura(&mut h, &format!("recibo-{n}-{k}"));

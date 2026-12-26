@@ -138,14 +138,45 @@ pub fn decodifica(m: &wa::Message) -> Decodificado {
 
 fn cita(x: &wa::ContextInfo) -> Option<Cita> {
     let id = x.stanza_id.clone().filter(|i| !i.is_empty())?;
-    let (texto, dichos) = match x.quoted_message.as_option().map(decodifica) {
+    let mut mini = vec![];
+    let (texto, dichos) = match x.quoted_message.as_option().map(decodifica).map(|d| {
+        if let Decodificado::Contenido(c) = &d {
+            mini = achica(match &c.extra {
+                Extra::Botones(b) if c.mini.is_empty() => b.hojas.first().map(|h| &h.foto[..]).unwrap_or_default(),
+                _ => &c.mini,
+            });
+        }
+        d
+    }) {
         // Muchos teléfonos citan solo el texto, sin decir a quién nombra: con
         // una lista vacía no se puede afirmar que no nombre a nadie.
         Some(Decodificado::Contenido(c)) if !c.texto.is_empty() => (c.texto, c.nombra.filter(|n| !n.is_empty())),
         Some(Decodificado::Contenido(c)) => (c.tipo.resumen().to_owned(), None),
         _ => (String::new(), None),
     };
-    Some(Cita { id, autor: x.participant.clone().unwrap_or_default(), texto: recorta(&texto, 280), dichos, nombra: vec![] })
+    Some(Cita { id, autor: x.participant.clone().unwrap_or_default(), texto: recorta(&texto, 280), dichos, mini, ..Default::default() })
+}
+
+/// La miniatura de una cita: se ve muy pequeña y va en cada respuesta, así que
+/// se guarda en lo mínimo.
+fn achica(d: &[u8]) -> Vec<u8> {
+    const LADO: u32 = 128;
+    if d.is_empty() || d.len() > 64 * 1024 {
+        return vec![];
+    }
+    let abre = || image::ImageReader::new(std::io::Cursor::new(d)).with_guessed_format().ok();
+    // Primero las medidas: abrir una enorme gastaría mucha memoria.
+    let Some((a, b)) = abre().and_then(|r| r.into_dimensions().ok()).filter(|(a, b)| *a <= 4096 && *b <= 4096) else { return vec![] };
+    if d.len() <= 6 * 1024 {
+        return d.to_vec();
+    }
+    let Some(i) = abre().and_then(|r| r.decode().ok()) else { return vec![] };
+    let i = if a.max(b) > LADO { i.thumbnail(LADO, LADO) } else { i }.into_rgb8();
+    let mut v = vec![];
+    if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut v, 78).encode_image(&i).is_err() {
+        return vec![];
+    }
+    v
 }
 
 /// Corta por caracteres, nunca a mitad de uno ni de una mención: media

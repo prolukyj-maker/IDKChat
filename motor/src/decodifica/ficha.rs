@@ -205,12 +205,11 @@ pub(super) fn contenido(b: &wa::Message) -> Option<Contenido> {
             h.monto = por_mil(x.amount1000.map(|v| v.min(i64::MAX as u64) as i64), x.currency_code_iso4217.as_deref());
         }
         let vence = segundos(x.expiry_timestamp.unwrap_or(0));
-        if (1..=1_200_000_000).contains(&vence) {
-            h.estado = "Vencida".into();
-        }
+        // Los bots la usan de adorno, con una fecha imposible: el teléfono no
+        // dice que venció, y aquí tampoco. Pero no hay nada que pagar.
+        let adorno = (1..=1_200_000_000).contains(&vence);
         h.datos = d.quien("Se le pide a", x.request_from.as_deref()).hora("Vence", Some(vence)).0;
-        // Los bots la usan de recibo, sin nada que pagar.
-        if !h.monto.is_empty() && h.estado.is_empty() {
+        if !h.monto.is_empty() && !adorno {
             h.botones.push(en_telefono("Pagar"));
         }
         let t = nota(&mut c, &x.note_message);
@@ -640,11 +639,11 @@ mod pruebas {
         assert_eq!((c.tipo, c.texto.as_str()), (Tipo::Interactivo, "Solicitud de pago: 800 IDK\nLa mitad"));
         let h = &hojas(&c)[0];
         assert_eq!((h.texto.as_str(), h.datos[0].jid.as_str(), h.datos[1].hora, h.botones.len()), ("La mitad", "573001@s.whatsapp.net", 1_900_000_000, 1));
-        // Los bots la mandan en cero y vencida, como adorno: nada que pagar.
+        // En cero y con una fecha imposible es un adorno: nada que pagar.
         (x.amount, x.expiry_timestamp) = (dinero_wa(0, 1, "XXX"), Some(1));
         m.request_payment_message = MessageField::some(x);
         let h = hojas(&como(&m))[0].clone();
-        assert_eq!((h.monto.as_str(), h.estado.as_str(), h.botones.len(), h.datos.len()), ("", "Vencida", 0, 1));
+        assert_eq!((h.monto.as_str(), h.estado.as_str(), h.botones.len(), h.datos.len()), ("", "", 0, 1));
 
         let mut k = wa::MessageKey::default();
         k.id = Some("R".into());
@@ -697,6 +696,35 @@ mod pruebas {
         let mut m = wa::Message::default();
         m.group_invite_message = MessageField::some(x);
         assert_eq!(hojas(&como(&m))[0].botones[0].hace, Hace::Entrar { grupo: "12@g.us".into(), codigo: "K".into(), vence: 1_900_000_000 });
+    }
+
+    #[test]
+    fn la_cita_lleva_su_foto_en_pequeno() {
+        let mut t = w::ExtendedTextMessage::default();
+        t.text = Some("https://ejemplo.com/a".into());
+        (t.matched_text, t.title) = (t.text.clone(), Some("T".into()));
+        let ruido = image::RgbImage::from_fn(300, 200, |x, y| image::Rgb([(x * 7 ^ y * 13) as u8; 3]));
+        let mut grande = vec![];
+        image::codecs::jpeg::JpegEncoder::new(&mut grande).encode_image(&ruido).unwrap();
+        assert!((6 * 1024..64 * 1024).contains(&grande.len()));
+        let con = |mini: Vec<u8>| {
+            let mut t = t.clone();
+            t.jpeg_thumbnail = Some(mini);
+            let mut q = wa::Message::default();
+            q.extended_text_message = MessageField::some(t);
+            let mut x = wa::ContextInfo::default();
+            (x.stanza_id, x.quoted_message) = (Some("Q".into()), MessageField::some(q));
+            let mut s = w::StickerMessage::default();
+            s.context_info = MessageField::some(x);
+            let mut m = wa::Message::default();
+            m.sticker_message = MessageField::some(s);
+            como(&m).cita.unwrap()
+        };
+        let c = con(grande.clone());
+        assert_eq!(c.texto, "https://ejemplo.com/a");
+        assert_eq!(image::load_from_memory(&c.mini).unwrap().width(), 128);
+        assert_eq!(con(jpeg(72, 48)).mini, jpeg(72, 48), "la que ya es pequeña queda igual");
+        assert!(con(b"no es una foto".to_vec()).mini.is_empty());
     }
 
     #[test]

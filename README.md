@@ -97,7 +97,8 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   y a los contactos se les escribe. Las páginas HTML se abren en el navegador,
   aisladas: sin archivos, sin cuenta y sin Internet.
 - **Mensajes de bots:** solicitudes y comprobantes de pago, pedidos, productos,
-  eventos, llamadas, cuentas divididas e invitaciones se leen como un recibo, y
+  eventos, llamadas, cuentas divididas e invitaciones se leen como un recibo (lo
+  que lleva un monto, como un tiquete), y
   de un anuncio o un enlace se ve a qué sitio lleva de verdad. A un grupo se entra
   desde su invitación. Pagar se hace en el teléfono.
 - **Una sola vista:** si WhatsApp lo entrega aquí, se abre una vez, le avisa a

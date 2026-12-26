@@ -162,13 +162,17 @@ fn cita_json(c: &Cita) -> String {
     if let Some(d) = &c.dichos {
         j["nombra"] = d.clone().into();
     }
+    if !c.mini.is_empty() {
+        j["mini"] = c.mini.iter().map(|b| format!("{b:02x}")).collect::<String>().into();
+    }
     j.to_string()
 }
 fn cita_de(j: &str) -> Option<Cita> {
     let v: serde_json::Value = serde_json::from_str(j).ok()?;
     let t = |k: &str| v[k].as_str().unwrap_or("").to_owned();
     let dichos = v["nombra"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(str::to_owned).collect());
-    Some(Cita { id: t("id"), autor: t("autor"), texto: t("texto"), dichos, nombra: vec![] })
+    let mini = v["mini"].as_str().unwrap_or("").as_bytes().chunks_exact(2).filter_map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok()).collect();
+    Some(Cita { id: t("id"), autor: t("autor"), texto: t("texto"), dichos, mini, ..Default::default() })
 }
 
 const CAMPOS: &str = "chat,id,autor,mio,hora,tipo,texto,medio,cita,editado,entrega,caduca,mini,archivo,(SELECT destacado FROM anotados a WHERE a.chat=mensajes.chat AND a.id=mensajes.id),(SELECT transcrito FROM anotados a WHERE a.chat=mensajes.chat AND a.id=mensajes.id)";
@@ -385,7 +389,25 @@ impl Historial {
             m.nombra = self.quienes(&m.chat, &m.texto, d.as_ref().map(|d| &d.0[..]))?;
             if let Some(c) = &mut m.cita {
                 c.nombra = self.quienes(&m.chat, &c.texto, c.dichos.as_deref())?;
+                if c.mini.is_empty() {
+                    self.ilustra(&m.chat, c)?;
+                }
             }
+        }
+        Ok(())
+    }
+    /// La foto de lo citado, si el original sigue aquí: así también la tienen
+    /// mis respuestas y las guardadas antes.
+    fn ilustra(&self, chat: &str, c: &mut Cita) -> Res<()> {
+        let q = "SELECT tipo,mini,archivo FROM mensajes WHERE chat=? AND id=? AND tipo NOT IN('eliminado','una_vez')";
+        let x = self.db.prepare_cached(q)?.query_row([chat, &c.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, Option<String>>(2)?))).optional()?;
+        let Some((tipo, mini, archivo)) = x else { return Ok(()) };
+        c.mini = mini.unwrap_or_default();
+        c.archivo = archivo.filter(|_| Tipo::de_clave(&tipo) == Tipo::Sticker).map(PathBuf::from).filter(|a| a.is_file());
+        if c.mini.is_empty()
+            && let Extra::Botones(b) = self.extra(chat, &c.id)?
+        {
+            c.mini = b.hojas.into_iter().next().map(|h| h.foto).unwrap_or_default();
         }
         Ok(())
     }
@@ -1321,6 +1343,24 @@ mod pruebas {
         h.guarda(&Nuevo { id: "Q".into(), chat: ANA.into(), ..n }).unwrap();
         h.quita(ANA, "Q").unwrap();
         assert_eq!(quedan(), 0);
+    }
+
+    #[test]
+    fn la_foto_de_una_cita_se_guarda_o_sale_del_original() {
+        let h = Historial::en_memoria().unwrap();
+        let mut foto = msj(ANA, "F", 1, "");
+        (foto.contenido.tipo, foto.contenido.mini) = (Tipo::Imagen, vec![0, 255, 16]);
+        h.guarda(&foto).unwrap();
+        let cita = |id: &str, mini: &[u8]| Some(Cita { id: id.into(), mini: mini.to_vec(), ..Default::default() });
+        for (id, c) in [("A", cita("F", &[])), ("B", cita("otro", &[7, 171])), ("C", cita("otro", &[]))] {
+            let mut n = msj(ANA, id, 2, "x");
+            n.contenido.cita = c;
+            h.guarda(&n).unwrap();
+        }
+        let mini = |id: &str| h.mensaje(ANA, id).unwrap().unwrap().cita.unwrap().mini;
+        assert_eq!((mini("A"), mini("B"), mini("C")), (vec![0, 255, 16], vec![7, 171], vec![]));
+        h.elimina(ANA, "F").unwrap();
+        assert!(mini("A").is_empty(), "si se eliminó, no se enseña");
     }
 
     #[test]

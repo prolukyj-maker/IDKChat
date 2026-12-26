@@ -48,7 +48,7 @@ struct Medida {
     globo: Vec2,
     dia: Option<Arc<Galley>>,
     autor: Option<Arc<Galley>>,
-    cita: Option<(Arc<Galley>, Arc<Galley>, f32)>,
+    cita: Option<Citado>,
     medio: Option<Vec2>,
     detalle: Option<(Arc<Galley>, Arc<Galley>)>,
     texto: Option<Arc<Galley>>,
@@ -60,6 +60,16 @@ struct Medida {
     reacciones: Option<Arc<Galley>>,
     partes: Partes,
 }
+
+/// Lo citado: quién, qué y su foto al final.
+struct Citado {
+    quien: Arc<Galley>,
+    que: Arc<Galley>,
+    foto: bool,
+    tam: Vec2,
+}
+/// Lado de la foto de una cita.
+const FOTO_CITA: f32 = 46.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Accion {
@@ -379,10 +389,15 @@ impl Fila {
 
         let partes = especial::mide(ui, m, util, texto.as_ref().map(|t| t.size().x).unwrap_or(0.0), self.hoja, k, &|j| nombres.de(j));
         let cita = m.cita.as_ref().map(|c| {
-            let quien = una_linea(ui, &nombres.de(&c.autor), tema::fuerte(12.0 * k), util - 22.0, 1);
-            let que = una_linea(ui, &if c.texto.is_empty() { "Mensaje".to_owned() } else { nombres.plano(&c.texto, &c.nombra) }, tema::normal(12.5 * k), util - 22.0, 3);
+            let foto = !c.mini.is_empty() || c.archivo.is_some();
+            // Un sticker no tiene globo: la cita no lo hace ver enorme.
+            let cabe = if sticker { util.min(290.0) } else { util } - 22.0 - if foto { FOTO_CITA + 8.0 } else { 0.0 };
+            let quien = una_linea(ui, &nombres.de(&c.autor), tema::fuerte(12.0 * k), cabe, 1);
+            let que = una_linea(ui, &if c.texto.is_empty() { "Mensaje".to_owned() } else { nombres.plano(&c.texto, &c.nombra) }, tema::normal(12.5 * k), cabe, 3);
+            let w = quien.size().x.max(que.size().x) + 22.0;
             let alto = quien.size().y + que.size().y + 10.0;
-            (quien, que, alto)
+            let tam = if foto { vec2(w + FOTO_CITA + 8.0, alto.max(FOTO_CITA)) } else { vec2(w, alto) };
+            Citado { quien, que, foto, tam }
         });
 
         // Ancho del contenido.
@@ -392,9 +407,9 @@ impl Fila {
             w = w.max(a.size().x);
             h += a.size().y + 3.0;
         }
-        if let Some((a, b, alto)) = &cita {
-            w = w.max(a.size().x.max(b.size().x) + 22.0);
-            h += alto + 6.0;
+        if let Some(c) = &cita {
+            w = w.max(c.tam.x);
+            h += c.tam.y + 6.0;
         }
         if let Some(x) = medio {
             w = w.max(match &detalle {
@@ -432,7 +447,7 @@ impl Fila {
             None => h += 15.0 + partes.abajo.as_ref().map(|a| a.tam.y + 3.0).unwrap_or(0.0),
         }
         w = w.max(ancho_hora);
-        let globo = if sticker { vec2(148.0, h + if cita.is_some() { 6.0 } else { 0.0 }) } else { vec2(w, h) + relleno * 2.0 };
+        let globo = if sticker { vec2(cita.as_ref().map_or(148.0, |c| c.tam.x.max(148.0)), h + if cita.is_some() { 6.0 } else { 0.0 }) } else { vec2(w, h) + relleno * 2.0 };
 
         let reacciones = (!m.reacciones.is_empty()).then(|| {
             let t = m.reacciones.iter().map(|(e, n)| if *n > 1 { format!("{e} {n}") } else { e.clone() }).collect::<Vec<_>>().join("  ");
@@ -501,20 +516,33 @@ impl Fila {
             p.galley(c, a.clone(), tinta);
             c.y += a.size().y + 3.0;
         }
-        if let Some((a, b, alto)) = &x.cita {
-            let caja = Rect::from_min_size(c, vec2(if sticker { 220.0 } else { dentro.width() }, *alto));
+        if let (Some(k), Some(cita)) = (&x.cita, &m.cita) {
+            let alto = k.tam.y;
+            let caja = Rect::from_min_size(c, vec2(dentro.width(), alto));
             let rc = ui.interact(caja, id.with("cita"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             p.rect_filled(caja, 3, tinta.gamma_multiply(if rc.hovered() { 0.14 } else { 0.08 }));
-            p.rect_filled(Rect::from_min_size(caja.min, vec2(3.0, *alto)), 1, tinta);
-            p.galley(caja.min + vec2(11.0, 4.0), a.clone(), tinta);
-            p.galley(caja.min + vec2(11.0, 5.0 + a.size().y), b.clone(), suave);
+            p.rect_filled(Rect::from_min_size(caja.min, vec2(3.0, alto)), 1, tinta);
+            p.galley(caja.min + vec2(11.0, 4.0), k.quien.clone(), tinta);
+            p.galley(caja.min + vec2(11.0, 5.0 + k.quien.size().y), k.que.clone(), suave);
+            if k.foto {
+                let r = caja.with_min_x(caja.right() - FOTO_CITA);
+                let i = match &cita.archivo {
+                    Some(a) => cx.imagenes.archivo(a, 160.0),
+                    None => cx.imagenes.pide(Fuente::Dentro(format!("{}|{}|cita", m.chat, m.id)), 160.0, || Some(cita.mini.clone())),
+                };
+                if let Some((t, tam)) = i.map(|i| (i.cuadro(ui.ctx()), i.tam)) {
+                    pinta_foto(&p, r, t, tam, 3, cita.archivo.is_some());
+                }
+            }
             if rc.clicked() {
-                acc = m.cita.as_ref().map(|c| Accion::IrA(c.id.clone()));
+                acc = Some(Accion::IrA(cita.id.clone()));
             }
             c.y += alto + 6.0;
         }
+        // Con una cita más ancha, el sticker va a su lado del chat.
+        let corre = if sticker && m.mio { g.width() - 148.0 } else { 0.0 };
         if let Some(t) = x.medio {
-            let caja = Rect::from_min_size(c, vec2(if x.detalle.is_some() { dentro.width() } else { t.x }, t.y));
+            let caja = Rect::from_min_size(c + vec2(corre, 0.0), vec2(if x.detalle.is_some() { dentro.width() } else { t.x }, t.y));
             let rm = ui.interact(caja, id.with("medio"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             if matches!(m.tipo, Tipo::Voz | Tipo::Audio) {
                 self.pinta_audio(ui, &p, caja, cx, tinta, suave, id, &rm, &mut acc);
@@ -577,7 +605,7 @@ impl Fila {
         let marcas = m.mio && m.tipo != Tipo::Eliminado;
         let ancho = x.hora.size().x + if marcas { 21.0 } else { 0.0 };
         let sobre_foto = x.hora_al_lado && x.texto.is_none();
-        let fin = if sobre_foto { g.max - vec2(if sticker { 2.0 } else { relleno.x + 8.0 }, if sticker { 0.0 } else { relleno.y + 7.0 }) } else { dentro.max };
+        let fin = if sobre_foto { g.max - vec2(if sticker { g.width() - corre - 148.0 + 2.0 } else { relleno.x + 8.0 }, if sticker { 0.0 } else { relleno.y + 7.0 }) } else { dentro.max };
         let ph = fin - vec2(ancho, x.hora.size().y);
         let color = if sobre_foto {
             let caja = Rect::from_min_max(ph, fin).expand2(vec2(7.0, 3.0));
@@ -588,7 +616,7 @@ impl Fila {
         };
         p.galley(ph, x.hora.clone(), color);
         if marcas {
-            pinta_entrega(&p, pos2(fin.x - 16.0, ph.y + x.hora.size().y / 2.0), m.entrega, color, if sobre_foto { Color32::WHITE } else { tinta });
+            pinta_entrega(&p, pos2(fin.x - 16.0, ph.y + x.hora.size().y / 2.0), m.entrega, color, if sticker { pal.texto } else if sobre_foto { Color32::WHITE } else { tinta });
         }
         if m.entrega == Entrega::Fallo && m.mio {
             let c = pos2(g.left() - 18.0, g.center().y);
