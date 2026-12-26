@@ -7,6 +7,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod arrastre;
+mod atajos;
 mod burbuja;
 mod formato;
 mod imagenes;

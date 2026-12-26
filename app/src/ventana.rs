@@ -1,5 +1,6 @@
 //! La ventana: vincular, chats a la izquierda y conversación a la derecha.
 
+use crate::atajos::Atajos;
 use crate::burbuja::{self, Accion, Contexto, Fila, Nombres, Oyendo, Sitio};
 use crate::imagenes::Imagenes;
 use crate::notifica::Notifica;
@@ -16,7 +17,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod extras;
+#[cfg(test)]
+mod pruebas_teclado;
+mod teclado;
 use extras::{EnChat, Panel, Reenvio, Visor};
+use teclado::{Comandos, Pregunta, Teclado, Zona, a_la_vista, botones, marco, mueve};
 
 const ANCHO_LISTA: f32 = 336.0;
 const ALTO_CHAT: f32 = 68.0;
@@ -53,6 +58,10 @@ struct Charla {
     ir_a: Option<String>,
     resaltado: Option<(String, Instant)>,
     abajo: bool,
+    /// El mensaje elegido con el teclado.
+    elegido: Option<String>,
+    /// Hay que traerlo a la vista.
+    mira: bool,
 }
 
 struct Yo {
@@ -122,6 +131,22 @@ pub struct Ventana {
     avisos: Vec<(String, Instant)>,
     foco: bool,
     confirma_desvincular: bool,
+    pregunta: Option<Pregunta>,
+    atajos: Atajos,
+    zona: Zona,
+    comandos: Option<Comandos>,
+    teclado: Option<Teclado>,
+    /// El chat elegido con el teclado, que no siempre es el abierto.
+    chat_elegido: Option<String>,
+    lista_mira: bool,
+    /// Cuál de los resultados de buscar está elegido.
+    hallado: usize,
+    enfocar_buscar: bool,
+    id_buscar: Option<egui::Id>,
+    /// Qué tenía el foco al terminar el cuadro anterior.
+    foco_antes: Option<egui::Id>,
+    /// No caben la lista y la conversación a la vez.
+    angosta: bool,
     elegir: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
     qr: Option<(String, egui::TextureHandle)>,
     /// Desde cuándo se espera el primer QR.
@@ -241,6 +266,18 @@ impl Ventana {
             avisos: vec![],
             foco: true,
             confirma_desvincular: false,
+            pregunta: None,
+            atajos: Atajos::de(&guardado["atajos"]),
+            zona: Zona::Lista,
+            comandos: None,
+            teclado: None,
+            chat_elegido: None,
+            lista_mira: false,
+            hallado: 0,
+            enfocar_buscar: false,
+            id_buscar: None,
+            foco_antes: None,
+            angosta: false,
             elegir: None,
             qr: None,
             sin_qr: Instant::now(),
@@ -256,7 +293,7 @@ impl Ventana {
     fn guarda_ajustes(&self) {
         if let Some(a) = &self.ajustes {
             let m = if self.modo == Modo::Papel { "papel" } else { "tinta" };
-            let _ = std::fs::write(a, serde_json::json!({ "modo": m, "avisar": self.avisar, "velocidad": self.vel, "emojis": self.selector.recientes }).to_string());
+            let _ = std::fs::write(a, serde_json::json!({ "modo": m, "avisar": self.avisar, "velocidad": self.vel, "emojis": self.selector.recientes, "atajos": self.atajos.guarda() }).to_string());
         }
     }
 
@@ -480,6 +517,7 @@ impl Ventana {
             return;
         }
         self.cierra_chat();
+        self.zona = Zona::Escribir;
         self.charla = Charla { jid: jid.to_owned(), cargando: true, bajar: true, ..Default::default() };
         self.texto = self.borradores.remove(jid).unwrap_or_default();
         self.enfocar = true;
@@ -597,7 +635,8 @@ impl Ventana {
         let dentro = Rect::from_min_max(caja.min + vec2(32.0, 8.0), caja.max - vec2(10.0, 6.0));
         ui.scope_builder(UiBuilder::new().max_rect(dentro), |ui| ui.add(egui::TextEdit::singleline(&mut self.buscar).id(id).frame(egui::Frame::NONE).hint_text(egui::RichText::new("Buscar o escribir un número").color(pal.tenue)).desired_width(dentro.width())));
         ui.advance_cursor_after_rect(caja);
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+        self.id_buscar = Some(id);
+        if std::mem::take(&mut self.enfocar_buscar) {
             ui.memory_mut(|m| m.request_focus(id));
         }
 
@@ -645,23 +684,32 @@ impl Ventana {
             return;
         }
         let filtro = self.filtro;
-        let ver: Vec<usize> = (0..self.chats.len())
-            .filter(|i| {
-                let c = &self.chats[*i];
-                match filtro {
-                    Filtro::Todos => !c.archivado,
-                    Filtro::SinLeer => c.sin_leer > 0 && !c.archivado,
-                    Filtro::Grupos => c.grupo && !c.archivado,
-                    Filtro::Archivados => c.archivado,
-                }
-            })
-            .collect();
-        // Alt+↑/↓ cambia de chat sin soltar el teclado.
-        let salto = ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowDown) as i32 - i.consume_key(Modifiers::ALT, Key::ArrowUp) as i32);
-        if salto != 0 && !ver.is_empty() {
-            let i = ver.iter().position(|i| self.chats[*i].jid == self.charla.jid).map(|p| p as i32 + salto).unwrap_or(0).clamp(0, ver.len() as i32 - 1);
-            let j = self.chats[ver[i as usize]].jid.clone();
-            self.abre_chat(&j);
+        let ver = self.visibles();
+        // Con las teclas en la lista: moverse, abrir, o escribir para buscar.
+        let activa = self.zona == Zona::Lista && !self.tapado() && ui.memory(|m| m.focused().is_none());
+        let mut abre = None;
+        if activa && !ver.is_empty() {
+            let i = self.chat_elegido.as_ref().and_then(|j| ver.iter().position(|i| self.chats[*i].jid == *j));
+            if let Some(n) = mueve(ui.ctx(), i.unwrap_or(0), ver.len(), true) {
+                self.chat_elegido = Some(self.chats[ver[if i.is_none() { 0 } else { n }]].jid.clone());
+                self.lista_mira = true;
+            }
+            if let Some(i) = i
+                && ui.input_mut(|e| e.consume_key(Modifiers::NONE, Key::Enter) | e.consume_key(Modifiers::NONE, Key::ArrowRight))
+            {
+                abre = Some(self.chats[ver[i]].jid.clone());
+            }
+        }
+        if activa {
+            let t: String = ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::Text(t) = e { Some(t.as_str()) } else { None }).collect());
+            if !t.trim().is_empty() {
+                self.buscar.push_str(&t);
+                let mut e = egui::text_edit::TextEditState::default();
+                e.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(self.buscar.chars().count()))));
+                e.store(ui.ctx(), id);
+                self.enfocar_buscar = true;
+                ui.ctx().request_repaint();
+            }
         }
         if ver.is_empty() {
             let t = if self.sincronizando.is_some() {
@@ -678,21 +726,46 @@ impl Ventana {
             ui.vertical_centered(|ui| ui.label(egui::RichText::new(t).color(pal.tenue)));
             return;
         }
-        let mut abre = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ALTO_CHAT, ver.len(), |ui, rango| {
+        let mut area = egui::ScrollArea::vertical().auto_shrink(false);
+        let desplazada = egui::Id::unique("desplazamiento de la lista");
+        let alto = ui.available_height();
+        if std::mem::take(&mut self.lista_mira)
+            && let Some(i) = self.chat_elegido.as_ref().and_then(|j| ver.iter().position(|i| self.chats[*i].jid == *j))
+        {
+            let y = i as f32 * ALTO_CHAT;
+            area = area.vertical_scroll_offset(a_la_vista(ui.data(|d| d.get_temp(desplazada)).unwrap_or(0.0), alto, y, y + ALTO_CHAT));
+        }
+        let s = area.show_rows(ui, ALTO_CHAT, ver.len(), |ui, rango| {
             for i in rango {
                 let c = self.chats[ver[i]].clone();
-                if self.un_chat(ui, &c, "") {
+                let marcado = self.zona == Zona::Lista && self.chat_elegido.as_ref() == Some(&c.jid);
+                if self.un_chat(ui, &c, "", marcado) {
                     abre = Some(c.jid);
                 }
             }
         });
+        ui.data_mut(|d| d.insert_temp(desplazada, s.state.clamped_offset().y));
         if let Some(j) = abre {
             self.abre_chat(&j);
         }
     }
 
-    fn un_chat(&mut self, ui: &mut Ui, c: &Chat, sal: &str) -> bool {
+    /// Los chats de la lista con el filtro puesto, por su posición.
+    fn visibles(&self) -> Vec<usize> {
+        (0..self.chats.len())
+            .filter(|i| {
+                let c = &self.chats[*i];
+                match self.filtro {
+                    Filtro::Todos => !c.archivado,
+                    Filtro::SinLeer => c.sin_leer > 0 && !c.archivado,
+                    Filtro::Grupos => c.grupo && !c.archivado,
+                    Filtro::Archivados => c.archivado,
+                }
+            })
+            .collect()
+    }
+
+    fn un_chat(&mut self, ui: &mut Ui, c: &Chat, sal: &str, marcado: bool) -> bool {
         let pal = self.pal();
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ALTO_CHAT), Sense::hover());
         if !ui.is_rect_visible(r) {
@@ -706,6 +779,10 @@ impl Ventana {
             ui.painter().rect_filled(caja, 4, pal.realce);
         } else if resp.hovered() {
             ui.painter().rect_filled(caja, 4, pal.linea.gamma_multiply(0.55));
+        }
+        if marcado {
+            // Por dentro y con aire, para que se note también sobre el abierto.
+            marco(ui.painter(), caja.shrink(if elegido { 4.0 } else { 1.5 }), tinta);
         }
         self.avatar(ui, pos2(caja.left() + 33.0, caja.center().y), 22.0, &c.jid, &c.nombre, elegido);
         let p = ui.painter();
@@ -800,8 +877,8 @@ impl Ventana {
         let sl = Stroke::new(1.8, if rl.hovered() || self.en_chat.is_some() { pal.texto } else { pal.tenue });
         ui.painter().circle_stroke(lupa - vec2(1.5, 1.5), 5.5, sl);
         ui.painter().line_segment([lupa + vec2(2.6, 2.6), lupa + vec2(7.0, 7.0)], sl);
-        if rl.clicked() || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
-            self.en_chat = if rl.clicked() && self.en_chat.is_some() { None } else { Some(EnChat::nueva()) };
+        if rl.clicked() {
+            self.en_chat = if self.en_chat.is_some() { None } else { Some(EnChat::nueva()) };
         }
         let p = ui.painter().with_clip_rect(cab.with_max_x(lupa.x - 24.0));
         p.text(pos2(tx, cab.center().y - if sub.is_empty() { 0.0 } else { 9.0 }), Align2::LEFT_CENTER, &nombre, tema::titulo(17.0), pal.texto);
@@ -854,10 +931,22 @@ impl Ventana {
             fijo = Some(self.ultimo_desplazamiento(&u));
         }
         c.quieto = false;
+        let con_teclas = self.zona == Zona::Mensajes;
+        if std::mem::take(&mut c.mira)
+            && fijo.is_none()
+            && let Some(i) = c.elegido.as_ref().and_then(|e| c.filas.iter().position(|f| f.m.id == *e))
+        {
+            // Con el primero se enseña lo de más arriba, que carga más viejos.
+            let a = if i == 0 { 0.0 } else { tope[i] + hueco - 8.0 };
+            fijo = Some(a_la_vista(self.ultimo_desplazamiento(&u), r.height(), a, tope[i + 1] + hueco + 12.0));
+        }
         if let Some(id) = c.ir_a.take() {
             match c.filas.iter().position(|f| f.m.id == id) {
                 Some(i) => {
                     fijo = Some((tope[i] - r.height() * 0.35).max(0.0));
+                    if con_teclas {
+                        c.elegido = Some(id.clone());
+                    }
                     c.resaltado = Some((id, Instant::now()));
                 }
                 None if c.cargando => c.ir_a = Some(id),
@@ -869,7 +958,7 @@ impl Ventana {
         }
         // Pegada al final, salvo que se le pida ir a otra parte: si no, el
         // propio egui la devuelve abajo en ese mismo cuadro.
-        area = area.stick_to_bottom(!c.hay_despues && fijo.is_none_or(|f| f > total));
+        area = area.stick_to_bottom(!c.hay_despues && fijo.is_none_or(|f| f > total) && !con_teclas);
         if let Some(f) = fijo {
             area = area.vertical_scroll_offset(f.min((total - r.height()).max(0.0)));
         }
@@ -941,6 +1030,7 @@ impl Ventana {
                     imagenes: &mut self.imagenes,
                     bajando: self.bajando.contains(&k),
                     fallo: self.fallos.get(&k).map(String::as_str),
+                    elegido: con_teclas && c.elegido.as_ref() == Some(&f.m.id),
                     resaltado: c.resaltado.as_ref().is_some_and(|x| x.0 == f.m.id),
                 };
                 if let Some(a) = f.pinta(ui, caja, &mut cx) {
@@ -1101,7 +1191,11 @@ impl Ventana {
             }
             Accion::Copiar(t) => ctx.copy_text(t),
             Accion::Reaccionar(emoji) => self.motor.manda(Orden::Reaccionar { chat, id, emoji }),
-            Accion::Eliminar => self.motor.manda(Orden::EliminarParaTodos { chat, id }),
+            // Lo que nunca salió se descarta sin más.
+            Accion::Eliminar if m.entrega == idkchat_motor::Entrega::Fallo => self.motor.manda(Orden::EliminarParaTodos { chat, id }),
+            Accion::Eliminar => {
+                self.pregunta = Some(Pregunta { titulo: "¿Eliminar este mensaje?".into(), texto: "Se elimina para todos en el chat. No se puede deshacer.".into(), boton: "Eliminar", orden: Orden::EliminarParaTodos { chat, id } });
+            }
             Accion::Reintentar => self.motor.manda(Orden::Reintentar { chat, id }),
             Accion::GuardarComo => {
                 if let Some(r) = m.archivo {
@@ -1170,14 +1264,8 @@ impl Ventana {
         let s = Stroke::new(2.0, if rb.hovered() { pal.texto } else { pal.tenue });
         ui.painter().line_segment([base - vec2(8.0, 0.0), base + vec2(8.0, 0.0)], s);
         ui.painter().line_segment([base - vec2(0.0, 8.0), base + vec2(0.0, 8.0)], s);
-        if rb.clicked() && self.elegir.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let ctx = ui.ctx().clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(rfd::FileDialog::new().set_title("Elegir archivos").pick_files().unwrap_or_default());
-                ctx.request_repaint();
-            });
-            self.elegir = Some(rx);
+        if rb.clicked() {
+            self.elige_archivos(ui.ctx());
         }
 
         // Emojis y stickers.
@@ -1188,7 +1276,7 @@ impl Ventana {
         ui.painter().circle_filled(c + vec2(-3.4, -2.6), 1.4, color);
         ui.painter().circle_filled(c + vec2(3.4, -2.6), 1.4, color);
         ui.painter().add(Shape::line((0..=8).map(|i| c + vec2(0.0, 0.6) + egui::Vec2::angled((20.0 + i as f32 * 17.5f32).to_radians()) * 5.0).collect(), Stroke::new(1.7, color)));
-        if rb.clicked() || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::E)) {
+        if rb.clicked() {
             if self.panel.take().is_none() {
                 let p = self.selector.pestana;
                 self.selector.abre(p);
@@ -1213,8 +1301,12 @@ impl Ventana {
                 self.edita(&m);
             }
         }
+        // Retroceso sin texto quita el último adjunto.
+        if con_foco && self.texto.is_empty() && !self.adjuntos.is_empty() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace)) {
+            self.adjuntos.pop();
+        }
         // Escribir sin haber tocado el cuadro también cuenta.
-        if ui.memory(|m| m.focused().is_none()) && self.panel.is_none() && self.reenvio.is_none() && self.visor.is_none() && !egui::Popup::is_any_open(ui.ctx()) {
+        if self.zona == Zona::Escribir && !self.tapado() && ui.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(ui.ctx()) {
             let t: String = ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::Text(t) | egui::Event::Paste(t) = e { Some(t.as_str()) } else { None }).collect());
             if !t.is_empty() {
                 self.texto.push_str(&t);
@@ -1405,11 +1497,11 @@ impl Ventana {
             ui.label("Tendrás que volver a vincularlo para usar IDKChat aquí. Tu historial guardado se conserva.");
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.button("Desvincular").clicked() {
+                let (si, no) = botones(ui, "Desvincular");
+                if si {
                     self.motor.manda(Orden::Desvincular);
-                    self.confirma_desvincular = false;
                 }
-                if ui.button("Cancelar").clicked() {
+                if si || no {
                     self.confirma_desvincular = false;
                 }
             });
@@ -1469,7 +1561,8 @@ impl eframe::App for Ventana {
         let ctx = ui.ctx().clone();
         // Antes de dibujar: el propio Esc cierra el menú en este cuadro.
         self.habia_menu = egui::Popup::is_any_open(&ctx);
-        let habia_menu = self.habia_menu || self.confirma_desvincular || self.panel.is_some() || self.reenvio.is_some() || self.en_chat.is_some() || self.grabacion.is_some();
+        let antes = self.foco_antes;
+        let habia_menu = self.habia_menu || self.tapado() || self.en_chat.is_some();
         self.imagenes.atiende(&ctx);
         self.escucha(&ctx);
         self.sigue_audio(&ctx);
@@ -1481,14 +1574,17 @@ impl eframe::App for Ventana {
         let r = ui.max_rect();
         if matches!(self.conexion, Conexion::SinVincular { .. }) || (self.yo.is_none() && self.chats.is_empty()) {
             self.vincular(ui, r);
+            self.pinta_foco(&ctx);
             self.pinta_avisos(ui, r);
             return;
         }
         self.recibe_soltado(&ctx);
+        self.angosta = r.width() < ANGOSTA;
+        self.teclas(&ctx);
         let abierto = !self.charla.jid.is_empty();
         let con_visor = self.visor.is_some();
         ui.add_enabled_ui(true, |ui| {
-            if r.width() < ANGOSTA {
+            if self.angosta {
                 if abierto { self.conversacion(ui, r, true) } else { self.lista(ui, r) }
             } else {
                 let w = ANCHO_LISTA.min(r.width() * 0.4);
@@ -1511,15 +1607,30 @@ impl eframe::App for Ventana {
         }
         self.pregunta_desvincular(&ctx);
         self.pregunta_reenvio(&ctx);
+        self.pinta_pregunta(&ctx);
+        self.pinta_comandos(&ctx);
+        self.pinta_teclado(&ctx);
+        self.pinta_foco(&ctx);
         self.pinta_avisos(ui, r);
         // Esc deshace lo último: cita, adjunto y luego cierra el chat.
         if ctx.input(|i| i.key_pressed(Key::Escape)) && !con_visor && !habia_menu {
+            let otro = antes.is_some_and(|f| f != egui::Id::unique("redactor") && Some(f) != self.id_buscar);
             if !self.buscar.is_empty() {
                 self.buscar.clear();
+                self.a_zona(&ctx, Zona::Lista);
+            } else if abierto && (otro || self.zona != Zona::Escribir) {
+                // Primero se vuelve a escribir; cerrar el chat es otro Esc.
+                self.a_zona(&ctx, Zona::Escribir);
             } else if self.editando.take().is_some() {
                 self.texto.clear();
             } else if self.cita.take().is_none() {
-                if self.adjuntos.is_empty() { self.cierra_chat() } else { self.adjuntos.clear() }
+                if self.adjuntos.is_empty() {
+                    self.chat_elegido = Some(self.charla.jid.clone()).filter(|j| !j.is_empty()).or(self.chat_elegido.take());
+                    self.cierra_chat();
+                    self.a_zona(&ctx, Zona::Lista);
+                } else {
+                    self.adjuntos.clear();
+                }
             }
         }
     }

@@ -143,6 +143,11 @@ impl Imagenes {
     pub fn archivo(&mut self, r: &std::path::Path, lado: f32) -> Option<&Imagen> {
         self.pide(Fuente::Archivo(r.to_owned()), lado, || None)
     }
+    /// Ya hay alguna versión de ese archivo lista para dibujar.
+    #[cfg(test)]
+    pub fn lista(&self, r: &std::path::Path) -> bool {
+        self.todas.iter().any(|(k, e)| k.0 == Fuente::Archivo(r.to_owned()) && k.1 >= 1024 && matches!(e, Estado::Lista(_)))
+    }
     pub fn olvida(&mut self, r: &std::path::Path) {
         self.todas.retain(|k, _| k.0 != Fuente::Archivo(r.to_owned()));
     }

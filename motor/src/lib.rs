@@ -66,7 +66,10 @@ impl Motor {
 
     /// Motor de mentira con chats inventados: para ver la ventana sin cuenta.
     pub fn demo() -> Motor {
-        let dir = std::env::temp_dir().join(format!("idkchat-demo-{}", std::process::id()));
+        // Una por motor: cada uno borra la suya al terminar.
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("idkchat-demo-{}-{n}", std::process::id()));
         let _ = crear_privada(&dir);
         let d = dir.clone();
         Self::con(dir, move |tx, rx| demo::corre(d, tx, rx))

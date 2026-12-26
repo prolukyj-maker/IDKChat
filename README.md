@@ -23,8 +23,9 @@ todo se elimina esa carpeta.
   - `historial.rs`, la base y la importación. `demo.rs`, el motor de mentira.
 - `app/`: la ventana (egui). `tema.rs` colores y tramas, `burbuja.rs` los
   mensajes, `formato.rs` sus estilos, `imagenes.rs` fotos y stickers,
-  `sonido.rs` audio, video y grabación, `portapapeles.rs` y `arrastre.rs`
-  copiar, pegar y soltar, `ventana.rs` y `ventana/extras.rs` lo demás.
+  `sonido.rs` audio, video y grabación, `atajos.rs` las teclas, `portapapeles.rs` y `arrastre.rs`
+  copiar, pegar y soltar. `ventana.rs` y su carpeta, lo demás: `teclado.rs`
+  las zonas, la paleta y la ayuda.
 
 Para usar un fork propio de `whatsapp-rust`, está el `[patch.crates-io]` listo
 en `Cargo.toml`. La versión va fijada a propósito.
@@ -61,9 +62,19 @@ mensaje: se copia entero.
 
 ## Teclas
 
-Enter envía, Mayús+Enter baja de línea, ↑ corrige el último mensaje, Ctrl+K
-busca, Ctrl+F busca en el chat, Ctrl+E abre los emojis, Alt+↑/↓ cambia de chat,
-doble clic responde, ←/→ pasa las fotos, Esc cancela.
+Todo se puede hacer sin ratón. **F1** muestra la ayuda y ahí mismo se cambian
+los atajos; **Ctrl+K** abre la paleta de comandos, que también busca chats.
+
+- **Moverse:** Ctrl+L va a los chats, Ctrl+↑ a los mensajes y Ctrl+↓ a escribir;
+  F6 pasa de una zona a otra. Con ↑ ↓ se elige y con Enter se abre.
+- **Con un mensaje elegido:** R responde, X reacciona (1 a 6, las de siempre),
+  E edita, F reenvía, C copia, G guarda, Q va a lo citado, Supr elimina y M
+  enseña todo lo que se puede hacer.
+- **Escribir:** Enter envía, Mayús+Enter baja de línea, ↑ corrige lo último,
+  Ctrl+O adjunta, Ctrl+E emojis, Ctrl+Mayús+E stickers, Ctrl+R graba.
+- **Chats:** Alt+↑/↓ cambia de chat, Alt+Mayús+↓ va al siguiente sin leer,
+  Ctrl+F busca en el chat y Ctrl+Mayús+F en todos.
+- **Esc** siempre vuelve un paso atrás.
 
 ## Pruebas y registro
 

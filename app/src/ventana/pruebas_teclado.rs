@@ -1,0 +1,285 @@
+//! La ventana de verdad, sin pantalla y con el motor de mentira, manejada
+//! solo con teclas. Con `IDKCHAT_CAPTURAS=carpeta` guarda además imágenes.
+
+use super::*;
+use crate::atajos::Cosa;
+use egui_kittest::Harness;
+
+type Banco = Harness<'static, Ventana>;
+
+pub(super) fn abre(tam: [f32; 2], modo: Modo) -> Banco {
+    let mut h = Harness::builder().with_size(tam).with_step_dt(0.05).build_eframe(move |cc| {
+        let mut v = Ventana::nueva(cc, Motor::demo(), None);
+        v.modo = modo;
+        // Nada de avisos en el escritorio de quien prueba.
+        v.avisar = false;
+        tema::aplica(&cc.egui_ctx, modo);
+        v
+    });
+    hasta(&mut h, "llegan los chats", |v| !v.chats.is_empty());
+    h
+}
+/// Dibuja hasta que se cumpla, dándole tiempo al motor.
+pub(super) fn hasta(h: &mut Banco, que: &str, f: impl Fn(&Ventana) -> bool) {
+    for _ in 0..600 {
+        h.step();
+        if f(h.state()) {
+            h.run_steps(3);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("nunca pasó: {que}");
+}
+fn tecla(h: &mut Banco, m: Modifiers, k: Key) {
+    h.key_press_modifiers(m, k);
+    h.run_steps(3);
+}
+fn t(h: &mut Banco, k: Key) {
+    tecla(h, Modifiers::NONE, k);
+}
+/// Una letra llega como en la vida real: la tecla y lo que escribe.
+fn letra(h: &mut Banco, k: Key, c: &str) {
+    // En el mismo cuadro, que es como las entrega el sistema.
+    h.input_mut().events.extend([egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }, egui::Event::Text(c.into())]);
+    h.run_steps(3);
+}
+fn escribe(h: &mut Banco, c: &str) {
+    h.event(egui::Event::Text(c.into()));
+    h.run_steps(3);
+}
+pub(super) fn captura(h: &mut Banco, nombre: &str) {
+    if let Some(d) = std::env::var_os("IDKCHAT_CAPTURAS") {
+        for _ in 0..12 {
+            h.step();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        h.render().expect("se pudo dibujar").save(PathBuf::from(d).join(format!("{nombre}.png"))).expect("se pudo guardar");
+    }
+}
+fn con_chat(h: &mut Banco, jid: &str) {
+    h.state_mut().abre_chat(jid);
+    hasta(h, "se abre el chat", |v| !v.charla.filas.is_empty());
+}
+const MORA: &str = "573000000000@s.whatsapp.net";
+const GRUPO: &str = "1200000000000001@g.us";
+const CTRL: Modifiers = Modifiers::COMMAND;
+
+fn elige(h: &mut Banco, f: impl Fn(&Mensaje) -> bool) {
+    tecla(h, CTRL, Key::ArrowUp);
+    let v = h.state_mut();
+    v.charla.elegido = v.charla.filas.iter().rev().find(|x| f(&x.m)).map(|x| x.m.id.clone());
+    assert!(v.charla.elegido.is_some());
+    v.charla.mira = true;
+    h.run_steps(2);
+}
+
+#[test]
+fn de_la_lista_al_chat_y_a_enviar() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    // Recién abierta, las flechas ya mueven la lista.
+    t(&mut h, Key::ArrowDown);
+    t(&mut h, Key::ArrowDown);
+    let j = h.state().chats[1].jid.clone();
+    assert_eq!(h.state().chat_elegido.as_ref(), Some(&j));
+    captura(&mut h, "lista-tinta");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "se abre", |v| v.charla.jid == j && !v.charla.filas.is_empty());
+    assert_eq!(h.state().zona, Zona::Escribir);
+    escribe(&mut h, "hola");
+    assert_eq!(h.state().texto, "hola");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "se envía", |v| v.texto.is_empty() && v.charla.filas.iter().any(|f| f.m.mio && f.m.texto == "hola"));
+    tecla(&mut h, Modifiers::ALT, Key::ArrowDown);
+    hasta(&mut h, "cambia de chat", |v| v.charla.jid != j && !v.charla.jid.is_empty());
+    // Escribir estando en la lista, busca.
+    tecla(&mut h, CTRL, Key::L);
+    letra(&mut h, Key::K, "k");
+    escribe(&mut h, "enji");
+    assert_eq!(h.state().buscar, "kenji");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "abre lo buscado", |v| v.charla.jid.starts_with("573000000003"));
+    assert!(h.state().buscar.is_empty());
+}
+
+#[test]
+fn elegir_un_mensaje_y_hacer_cosas_con_el() {
+    let mut h = abre([1080.0, 720.0], Modo::Papel);
+    con_chat(&mut h, MORA);
+    tecla(&mut h, CTRL, Key::ArrowUp);
+    let ult = h.state().charla.filas.last().unwrap().m.id.clone();
+    assert_eq!((h.state().zona, h.state().charla.elegido.clone()), (Zona::Mensajes, Some(ult.clone())));
+    t(&mut h, Key::ArrowUp);
+    assert_ne!(h.state().charla.elegido, Some(ult));
+    t(&mut h, Key::ArrowDown);
+    // Más abajo del último está escribir.
+    t(&mut h, Key::ArrowDown);
+    assert_eq!(h.state().zona, Zona::Escribir);
+
+    elige(&mut h, |m| m.texto.contains("mirador?") && !m.mio);
+    captura(&mut h, "mensaje-papel");
+    let id = h.state().charla.elegido.clone().unwrap();
+    letra(&mut h, Key::Num1, "1");
+    let suya = |v: &Ventana| v.charla.filas.iter().find(|f| f.m.id == id).unwrap().m.mi_reaccion.clone();
+    hasta(&mut h, "reacciona", |v| suya(v) == "👍");
+    letra(&mut h, Key::Num1, "1");
+    hasta(&mut h, "la quita", |v| suya(v).is_empty());
+    // Responder no debe escribir la letra del atajo.
+    letra(&mut h, Key::R, "r");
+    assert_eq!(h.state().cita.as_ref().map(|m| m.id.clone()), Some(id));
+    assert_eq!((h.state().texto.as_str(), h.state().zona), ("", Zona::Escribir));
+    escribe(&mut h, "voy");
+    assert_eq!(h.state().texto, "voy");
+}
+
+#[test]
+fn eliminar_pregunta_y_cancelar_es_lo_que_tiene_el_foco() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, GRUPO);
+    elige(&mut h, |m| m.mio);
+    let id = h.state().charla.elegido.clone().unwrap();
+    let tipo = |v: &Ventana| v.charla.filas.iter().find(|f| f.m.id == id).unwrap().m.tipo;
+    t(&mut h, Key::Delete);
+    assert!(h.state().pregunta.is_some());
+    captura(&mut h, "pregunta-tinta");
+    t(&mut h, Key::Enter);
+    assert!(h.state().pregunta.is_none());
+    h.run_steps(10);
+    assert_eq!(tipo(h.state()), Tipo::Texto);
+    t(&mut h, Key::Delete);
+    tecla(&mut h, Modifiers::SHIFT, Key::Tab);
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "se elimina", |v| tipo(v) == Tipo::Eliminado);
+}
+
+#[test]
+fn paleta_de_comandos() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, GRUPO);
+    tecla(&mut h, CTRL, Key::K);
+    assert!(h.state().comandos.is_some());
+    captura(&mut h, "paleta-tinta");
+    escribe(&mut h, "papel");
+    t(&mut h, Key::Enter);
+    assert!(h.state().modo == Modo::Papel && h.state().comandos.is_none());
+    tecla(&mut h, CTRL, Key::K);
+    escribe(&mut h, "mora");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "abre el chat", |v| v.charla.jid == MORA && !v.charla.filas.is_empty());
+    // Con un mensaje elegido ofrece sus acciones, y Esc devuelve ahí.
+    elige(&mut h, |m| m.tipo == Tipo::Imagen);
+    letra(&mut h, Key::M, "m");
+    assert!(h.state().comandos.as_ref().is_some_and(|c| c.mensaje && c.buscar.is_empty()));
+    let v = h.state();
+    let n: Vec<_> = v.entradas(v.comandos.as_ref().unwrap()).into_iter().map(|e| e.titulo).collect();
+    assert!(n.iter().any(|x| x == "Ver en grande") && n.iter().any(|x| x == "Reenviar"), "{n:?}");
+    captura(&mut h, "acciones-papel");
+    t(&mut h, Key::Escape);
+    assert!(h.state().comandos.is_none());
+    assert_eq!(h.state().zona, Zona::Mensajes);
+}
+
+#[test]
+fn ayuda_y_cambiar_un_atajo() {
+    let mut h = abre([1080.0, 720.0], Modo::Papel);
+    t(&mut h, Key::F1);
+    captura(&mut h, "ayuda-papel");
+    escribe(&mut h, "tinta y papel");
+    t(&mut h, Key::Enter);
+    assert_eq!(h.state().teclado.as_ref().unwrap().espera, Some(Cosa::Tema));
+    // Una letra suelta estorbaría al escribir: no se acepta.
+    letra(&mut h, Key::T, "t");
+    assert!(h.state().teclado.as_ref().unwrap().espera.is_some());
+    tecla(&mut h, CTRL, Key::T);
+    assert!(h.state().teclado.as_ref().unwrap().espera.is_none());
+    assert_eq!(h.state().atajos.visto(Cosa::Tema), "Ctrl+T");
+    // Esc al esperar teclas cancela eso, no cierra la ayuda.
+    t(&mut h, Key::Enter);
+    t(&mut h, Key::Escape);
+    assert!(h.state().teclado.as_ref().is_some_and(|t| t.espera.is_none()));
+    t(&mut h, Key::Escape);
+    assert!(h.state().teclado.is_none());
+    let antes = h.state().modo;
+    tecla(&mut h, CTRL, Key::T);
+    assert!(h.state().modo != antes);
+}
+
+#[test]
+fn foto_en_grande_reenviar_y_emojis() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, MORA);
+    elige(&mut h, |m| m.tipo == Tipo::Imagen);
+    t(&mut h, Key::Enter);
+    assert!(h.state().visor.is_some());
+    letra(&mut h, Key::Plus, "+");
+    let ruta = h.state().visor.as_ref().unwrap().ruta.clone();
+    hasta(&mut h, "se carga la foto en grande", |v| v.imagenes.lista(&ruta));
+    captura(&mut h, "visor-tinta");
+    t(&mut h, Key::Escape);
+    assert!(h.state().visor.is_none());
+    assert_eq!(h.state().zona, Zona::Mensajes);
+    // Reenviar: buscar, marcar y mandar.
+    letra(&mut h, Key::F, "f");
+    escribe(&mut h, "kenji");
+    t(&mut h, Key::Enter);
+    captura(&mut h, "reenviar-tinta");
+    tecla(&mut h, CTRL, Key::Enter);
+    assert!(h.state().reenvio.is_none());
+    // Emojis con flechas.
+    tecla(&mut h, CTRL, Key::ArrowDown);
+    tecla(&mut h, CTRL, Key::E);
+    escribe(&mut h, "fuego");
+    t(&mut h, Key::ArrowDown);
+    captura(&mut h, "emojis-tinta");
+    t(&mut h, Key::Enter);
+    assert!(h.state().texto.contains('🔥'), "{}", h.state().texto);
+    t(&mut h, Key::Escape);
+    assert!(h.state().panel.is_none() && h.state().charla.jid == MORA);
+}
+
+#[test]
+fn escape_vuelve_paso_a_paso() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, GRUPO);
+    tecla(&mut h, CTRL, Key::ArrowUp);
+    t(&mut h, Key::Escape);
+    assert_eq!(h.state().zona, Zona::Escribir);
+    assert_eq!(h.state().charla.jid, GRUPO);
+    // El foco en un botón también se suelta antes de cerrar nada.
+    t(&mut h, Key::Tab);
+    captura(&mut h, "boton-con-foco-tinta");
+    t(&mut h, Key::Escape);
+    assert_eq!(h.state().charla.jid, GRUPO);
+    t(&mut h, Key::Escape);
+    assert!(h.state().charla.jid.is_empty());
+    assert_eq!((h.state().zona, h.state().chat_elegido.as_deref()), (Zona::Lista, Some(GRUPO)));
+}
+
+#[test]
+fn ventana_angosta() {
+    let mut h = abre([480.0, 640.0], Modo::Papel);
+    con_chat(&mut h, GRUPO);
+    tecla(&mut h, CTRL, Key::ArrowUp);
+    captura(&mut h, "angosta-papel");
+    tecla(&mut h, CTRL, Key::L);
+    assert!(h.state().charla.jid.is_empty());
+    assert_eq!(h.state().chat_elegido.as_deref(), Some(GRUPO));
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "vuelve al chat", |v| v.charla.jid == GRUPO);
+}
+
+#[test]
+fn subir_por_un_chat_largo_lo_mantiene_a_la_vista() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, MORA);
+    tecla(&mut h, CTRL, Key::ArrowUp);
+    t(&mut h, Key::Home);
+    let v = h.state();
+    assert_eq!(v.elegido(), Some(0));
+    let off = h.ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("desplazamiento"))).unwrap();
+    assert!(off < 60.0, "quedó en {off}");
+    t(&mut h, Key::End);
+    let v = h.state();
+    assert_eq!(v.elegido(), Some(v.charla.filas.len() - 1));
+    assert!(v.charla.abajo);
+}

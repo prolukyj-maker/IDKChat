@@ -60,6 +60,11 @@ pub struct Selector {
     pub recientes: Vec<String>,
     pub stickers: Vec<PathBuf>,
     enfocar: bool,
+    /// El elegido con las flechas; `None` mientras se escribe.
+    cursor: Option<usize>,
+    desplazada: f32,
+    /// Cuántos hay en cada fila dibujada la última vez.
+    largos: Vec<usize>,
     /// Emojis que la fuente de este equipo sabe dibujar.
     puede: std::collections::HashSet<&'static str>,
 }
@@ -78,12 +83,49 @@ const GRUPOS: [(u8, &str, &str); 9] = [
 
 impl Selector {
     pub fn nuevo(recientes: Vec<String>) -> Self {
-        Selector { pestana: Pestana::Emojis, buscar: String::new(), recientes, stickers: vec![], enfocar: false, puede: Default::default() }
+        Selector { pestana: Pestana::Emojis, buscar: String::new(), recientes, stickers: vec![], enfocar: false, cursor: None, desplazada: 0.0, largos: vec![], puede: Default::default() }
     }
     pub fn abre(&mut self, p: Pestana) {
         self.pestana = p;
         self.buscar.clear();
         self.enfocar = true;
+        self.cursor = None;
+    }
+    /// Flechas sobre una cuadrícula cuyas filas tienen esos largos.
+    fn flechas(&mut self, ui: &Ui, filas: &[usize]) -> bool {
+        let total: usize = filas.iter().sum();
+        if total == 0 {
+            self.cursor = None;
+            return false;
+        }
+        let paso = |k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        let antes = self.cursor.map(|c| c.min(total - 1));
+        let Some(c) = antes else {
+            self.cursor = paso(egui::Key::ArrowDown).then_some(0);
+            return self.cursor.is_some();
+        };
+        // En qué fila y columna está.
+        let (mut f, mut ini) = (0, 0);
+        while c >= ini + filas[f] {
+            ini += filas[f];
+            f += 1;
+        }
+        let col = c - ini;
+        let llenas = |mut r: Box<dyn Iterator<Item = usize>>| r.find(|x| filas[*x] > 0);
+        let en = |g: usize| filas[..g].iter().sum::<usize>() + col.min(filas[g] - 1);
+        self.cursor = if paso(egui::Key::ArrowRight) {
+            Some((c + 1).min(total - 1))
+        } else if paso(egui::Key::ArrowLeft) {
+            Some(c.saturating_sub(1))
+        } else if paso(egui::Key::ArrowDown) {
+            Some(llenas(Box::new(f + 1..filas.len())).map(en).unwrap_or(c))
+        } else if paso(egui::Key::ArrowUp) {
+            // Más arriba está el cuadro de buscar.
+            llenas(Box::new((0..f).rev())).map(en)
+        } else {
+            Some(c)
+        };
+        self.cursor != Some(c)
     }
     pub fn usa(&mut self, e: &str) {
         self.recientes.retain(|x| x != e);
@@ -104,6 +146,7 @@ impl Selector {
                     if ui.add(b).clicked() {
                         self.pestana = p;
                         self.enfocar = true;
+                        self.cursor = None;
                     }
                 }
             });
@@ -111,9 +154,16 @@ impl Selector {
         if self.pestana == Pestana::Stickers && !solo_emojis {
             return self.pinta_stickers(ui, pal, imagenes);
         }
+        // Con uno elegido, ← → y Enter son para la cuadrícula.
+        let elige = self.cursor.is_some() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let largos = std::mem::take(&mut self.largos);
+        let movio = self.flechas(ui, &largos);
         let r = ui.add(egui::TextEdit::singleline(&mut self.buscar).hint_text(egui::RichText::new("Buscar emoji").color(pal.tenue)).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 7)));
         if std::mem::take(&mut self.enfocar) {
             r.request_focus();
+        }
+        if r.changed() {
+            self.cursor = None;
         }
         if self.puede.is_empty() {
             let f = tema::normal(23.0);
@@ -149,7 +199,22 @@ impl Selector {
         if enter && let Some(Fila::Emojis(v)) = filas.first() {
             sale = Some(v[0].to_owned());
         }
+        self.largos = filas.iter().map(|f| if let Fila::Emojis(v) = f { v.len() } else { 0 }).collect();
         let mut ir = None;
+        // Dónde está el elegido: fila y columna.
+        let aqui = self.cursor.and_then(|c| {
+            let mut ini = 0;
+            self.largos.iter().enumerate().find_map(|(f, n)| {
+                let r = (c < ini + n).then(|| (f, c - ini));
+                ini += n;
+                r
+            })
+        });
+        if let Some((f, i)) = aqui.filter(|_| elige)
+            && let Fila::Emojis(v) = &filas[f]
+        {
+            sale = Some(v[i].to_owned());
+        }
         if !inicio.is_empty() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -161,6 +226,10 @@ impl Selector {
             });
         }
         let mut a = egui::ScrollArea::vertical().id_salt("emojis").auto_shrink(false);
+        if let Some((f, _)) = aqui.filter(|_| movio) {
+            let (y, alto) = (f as f32 * LADO, ui.available_height());
+            ir = Some(if y < self.desplazada + LADO { (y - LADO).max(0.0) } else { self.desplazada.max(y + LADO - alto) });
+        }
         if let Some(y) = ir {
             a = a.vertical_scroll_offset(y);
         }
@@ -169,8 +238,8 @@ impl Selector {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| ui.label(egui::RichText::new("Ningún emoji se llama así").color(pal.tenue)));
         }
-        a.show_rows(ui, LADO, filas.len(), |ui, rango| {
-            for f in &filas[rango] {
+        let s = a.show_rows(ui, LADO, filas.len(), |ui, rango| {
+            for (n, f) in filas[rango.clone()].iter().enumerate().map(|(n, f)| (n + rango.start, f)) {
                 let (r, _) = ui.allocate_exact_size(vec2(COL as f32 * LADO, LADO), Sense::hover());
                 match f {
                     Fila::Titulo(t) => {
@@ -183,6 +252,9 @@ impl Selector {
                             if rb.hovered() {
                                 ui.painter().rect_filled(c, 5, pal.linea);
                             }
+                            if aqui == Some((n, i)) {
+                                ui.painter().rect_stroke(c.shrink(1.5), 5, Stroke::new(2.5, pal.texto), egui::StrokeKind::Inside);
+                            }
                             ui.painter().text(c.center(), Align2::CENTER_CENTER, e, tema::normal(23.0), pal.texto);
                             if rb.clicked() {
                                 sale = Some((*e).to_owned());
@@ -192,6 +264,7 @@ impl Selector {
                 }
             }
         });
+        self.desplazada = s.state.clamped_offset().y;
         sale.map(|e| {
             self.usa(&e);
             Elegido::Emoji(e)
@@ -212,7 +285,29 @@ impl Selector {
         const LADO: f32 = 83.0;
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let escala = ui.ctx().pixels_per_point();
-        egui::ScrollArea::vertical().id_salt("stickers").auto_shrink(false).show_rows(ui, LADO, self.stickers.len().div_ceil(COL), |ui, rango| {
+        let n = self.stickers.len();
+        let filas: Vec<usize> = (0..n.div_ceil(COL)).map(|f| COL.min(n - f * COL)).collect();
+        if self.cursor.is_none() {
+            self.cursor = Some(0);
+        }
+        // Aquí no hay cuadro de buscar: siempre hay uno elegido.
+        let movio = self.flechas(ui, &filas);
+        let cursor = self.cursor.unwrap_or(0);
+        self.cursor = Some(cursor);
+        let (elige, quita) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::Enter), i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)));
+        if let Some(s) = self.stickers.get(cursor) {
+            if elige {
+                sale = Some(Elegido::Sticker(s.clone()));
+            } else if quita {
+                sale = Some(Elegido::QuitarSticker(s.clone()));
+            }
+        }
+        let mut a = egui::ScrollArea::vertical().id_salt("stickers").auto_shrink(false);
+        if movio {
+            let (y, alto) = ((cursor / COL) as f32 * LADO, ui.available_height());
+            a = a.vertical_scroll_offset(if y < self.desplazada { y } else { self.desplazada.max(y + LADO - alto) });
+        }
+        let s = a.show_rows(ui, LADO, self.stickers.len().div_ceil(COL), |ui, rango| {
             for f in rango {
                 let (r, _) = ui.allocate_exact_size(vec2(COL as f32 * LADO, LADO), Sense::hover());
                 for (i, s) in self.stickers.iter().skip(f * COL).take(COL).enumerate() {
@@ -223,6 +318,9 @@ impl Selector {
                     }
                     if let Some(img) = imagenes.archivo(s, LADO * escala) {
                         crate::burbuja::pinta_foto(ui.painter(), c.shrink(6.0), img.cuadro(ui.ctx()), img.tam, 0, true);
+                    }
+                    if f * COL + i == cursor {
+                        ui.painter().rect_stroke(c.shrink(2.0), 5, Stroke::new(2.5, pal.texto), egui::StrokeKind::Inside);
                     }
                     if rb.clicked() {
                         sale = Some(Elegido::Sticker(s.clone()));
@@ -236,6 +334,7 @@ impl Selector {
                 }
             }
         });
+        self.desplazada = s.state.clamped_offset().y;
         sale
     }
 }

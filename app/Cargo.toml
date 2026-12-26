@@ -31,4 +31,5 @@ rustix = { version = "1", features = ["event", "std"] }
 notify-rust = "4"
 
 [dev-dependencies]
+egui_kittest = { version = "0.38", default-features = false, features = ["eframe", "wgpu"] }
 tempfile = "3"

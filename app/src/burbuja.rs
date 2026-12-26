@@ -114,6 +114,8 @@ pub struct Contexto<'a> {
     pub bajando: bool,
     pub fallo: Option<&'a str>,
     pub resaltado: bool,
+    /// Elegido con el teclado.
+    pub elegido: bool,
     /// Había un menú abierto: el clic que lo cierra no hace nada más.
     pub menu: bool,
     pub audio: Option<Oyendo>,
@@ -391,6 +393,11 @@ impl Fila {
             p.rect_filled(Rect::from_x_y_ranges(r.x_range(), g.y_range().expand(4.0)), 0, pal.trama.gamma_multiply(3.0));
         }
 
+        if cx.elegido {
+            let punta = if self.sitio.primero && m.tipo != Tipo::Sticker { COLA } else { 0.0 };
+            let r = if m.mio { g.with_max_x(g.right() + punta) } else { g.with_min_x(g.left() - punta) };
+            p.rect_stroke(r.expand(4.0), 9, Stroke::new(2.5, pal.texto), StrokeKind::Middle);
+        }
         let sticker = m.tipo == Tipo::Sticker;
         let (fondo, tinta, suave) = if sticker {
             (Color32::TRANSPARENT, pal.texto, pal.tenue)
@@ -429,7 +436,7 @@ impl Fila {
             } else {
                 self.pinta_medio(ui, &p, caja, x, cx, tinta, suave);
                 if rm.clicked() {
-                    acc = Some(self.al_tocar());
+                    acc = Some(al_tocar(m));
                 }
             }
             menu(&rm, m, &mut del_menu);
@@ -495,15 +502,6 @@ impl Fila {
             acc = Some(Accion::Responder);
         }
         del_menu.or(acc.filter(|_| !cx.menu))
-    }
-
-    fn al_tocar(&self) -> Accion {
-        let listo = self.m.archivo.is_some();
-        match self.m.tipo {
-            Tipo::Imagen | Tipo::Video | Tipo::Gif if listo => Accion::Ver,
-            _ if listo => Accion::Abrir,
-            _ => Accion::Descargar,
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -654,6 +652,48 @@ impl Fila {
     }
 }
 
+/// Las reacciones que están a un toque.
+pub const RAPIDAS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🔥"];
+
+/// Lo que se puede hacer con un mensaje ahora mismo, en orden.
+pub fn opciones(m: &Mensaje) -> Vec<(String, Accion)> {
+    let mut v = vec![];
+    let mut op = |si: bool, t: &str, a: Accion| {
+        if si {
+            v.push((t.to_owned(), a));
+        }
+    };
+    let archivo = m.tipo.tiene_archivo();
+    op(m.tipo != Tipo::Eliminado, "Responder", Accion::Responder);
+    op(!m.texto.is_empty(), "Copiar texto", Accion::Copiar(m.texto.clone()));
+    let listo = matches!(m.entrega, Entrega::Enviado | Entrega::Entregado | Entrega::Leido);
+    let hace = chrono::Utc::now().timestamp() - m.hora;
+    op(m.mio && m.tipo == Tipo::Texto && listo && hace < 14 * 60, "Editar", Accion::Editar);
+    op((archivo || !m.texto.is_empty()) && m.caduca == 0 && !matches!(m.tipo, Tipo::Eliminado | Tipo::UnaVez) && (listo || !m.mio), "Reenviar", Accion::Reenviar);
+    op(m.tipo == Tipo::Sticker && m.archivo.is_some(), "Guardar sticker", Accion::GuardarSticker);
+    op(m.tipo == Tipo::Imagen && m.archivo.is_some(), "Copiar imagen", Accion::CopiarImagen);
+    for (_, u) in formato::enlaces(&m.texto).into_iter().take(3) {
+        op(true, "Copiar enlace", Accion::Copiar(u));
+    }
+    op(archivo && m.archivo.is_some(), "Abrir con otra app", Accion::Abrir);
+    op(archivo && m.archivo.is_some(), "Guardar en Descargas", Accion::GuardarComo);
+    op(archivo && m.archivo.is_none(), "Descargar", Accion::Descargar);
+    op(!m.mi_reaccion.is_empty(), "Quitar mi reacción", Accion::Reaccionar(String::new()));
+    op(m.mio && m.entrega == Entrega::Fallo, "Reintentar envío", Accion::Reintentar);
+    op(m.mio && m.tipo != Tipo::Eliminado && m.entrega != Entrega::Pendiente, if m.entrega == Entrega::Fallo { "Descartar" } else { "Eliminar para todos" }, Accion::Eliminar);
+    v
+}
+
+/// Lo que pasa al tocar un mensaje con archivo.
+pub fn al_tocar(m: &Mensaje) -> Accion {
+    let listo = m.archivo.is_some();
+    match m.tipo {
+        Tipo::Imagen | Tipo::Video | Tipo::Gif if listo => Accion::Ver,
+        _ if listo => Accion::Abrir,
+        _ => Accion::Descargar,
+    }
+}
+
 /// Opciones al hacer clic derecho.
 fn menu(r: &Response, m: &Mensaje, acc: &mut Option<Accion>) {
     r.context_menu(|ui| {
@@ -661,7 +701,7 @@ fn menu(r: &Response, m: &Mensaje, acc: &mut Option<Accion>) {
         if m.tipo != Tipo::Eliminado {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                for e in ["👍", "❤️", "😂", "😮", "😢", "🔥"] {
+                for e in RAPIDAS {
                     let b = egui::Button::new(egui::RichText::new(e).size(19.0)).frame(false).min_size(vec2(32.0, 32.0));
                     if ui.add(b).clicked() {
                         *acc = Some(Accion::Reaccionar(e.to_owned()));
@@ -675,30 +715,12 @@ fn menu(r: &Response, m: &Mensaje, acc: &mut Option<Accion>) {
             });
             ui.separator();
         }
-        let mut op = |si: bool, t: &str, a: Accion| {
-            if si && ui.add(egui::Button::selectable(false, t).min_size(vec2(224.0, 28.0))).clicked() {
+        for (t, a) in opciones(m) {
+            if ui.add(egui::Button::selectable(false, t).min_size(vec2(224.0, 28.0))).clicked() {
                 *acc = Some(a);
                 ui.close();
             }
-        };
-        let archivo = m.tipo.tiene_archivo();
-        op(m.tipo != Tipo::Eliminado, "Responder", Accion::Responder);
-        op(!m.texto.is_empty(), "Copiar texto", Accion::Copiar(m.texto.clone()));
-        let listo = matches!(m.entrega, Entrega::Enviado | Entrega::Entregado | Entrega::Leido);
-        let hace = chrono::Utc::now().timestamp() - m.hora;
-        op(m.mio && m.tipo == Tipo::Texto && listo && hace < 14 * 60, "Editar", Accion::Editar);
-        op((archivo || !m.texto.is_empty()) && m.caduca == 0 && !matches!(m.tipo, Tipo::Eliminado | Tipo::UnaVez) && (listo || !m.mio), "Reenviar", Accion::Reenviar);
-        op(m.tipo == Tipo::Sticker && m.archivo.is_some(), "Guardar sticker", Accion::GuardarSticker);
-        op(m.tipo == Tipo::Imagen && m.archivo.is_some(), "Copiar imagen", Accion::CopiarImagen);
-        for (_, u) in formato::enlaces(&m.texto).into_iter().take(3) {
-            op(true, "Copiar enlace", Accion::Copiar(u));
         }
-        op(archivo && m.archivo.is_some(), "Abrir con otra app", Accion::Abrir);
-        op(archivo && m.archivo.is_some(), "Guardar en Descargas", Accion::GuardarComo);
-        op(archivo && m.archivo.is_none(), "Descargar", Accion::Descargar);
-        op(!m.mi_reaccion.is_empty(), "Quitar mi reacción", Accion::Reaccionar(String::new()));
-        op(m.mio && m.entrega == Entrega::Fallo, "Reintentar envío", Accion::Reintentar);
-        op(m.mio && m.tipo != Tipo::Eliminado && m.entrega != Entrega::Pendiente, if m.entrega == Entrega::Fallo { "Descartar" } else { "Eliminar para todos" }, Accion::Eliminar);
     });
 }
 
