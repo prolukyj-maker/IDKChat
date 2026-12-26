@@ -6,6 +6,7 @@
 
 use crate::ajustes::Ajustes;
 use crate::bandeja::Bandeja;
+use crate::cerrojo::{Cerrojo, Momento};
 use crate::notifica::Avisador;
 use crate::responde::Recibido;
 use idkchat_motor::{Chat, Conexion, Entrega, Evento, Motor, Orden};
@@ -28,6 +29,9 @@ pub enum Recado {
     CambiaAvisos,
     /// Callar una hora, o dejar de callar.
     Calla,
+    /// El equipo se va a suspender.
+    Duerme,
+    EquipoBloqueado,
     Salir,
     /// Solo para despertar: el motor tiene algo.
     Motor,
@@ -38,6 +42,8 @@ pub enum Recado {
 pub enum Sigue {
     Ventana,
     Responde(Recibido),
+    /// Marcar leído ese chat, que está bloqueado: hay que pedir la contraseña.
+    Leido(String),
     Salir,
 }
 
@@ -65,6 +71,7 @@ pub struct Memoria {
     pub buzon: Buzon,
     pub recados: Receiver<Recado>,
     pub avisador: Avisador,
+    pub cerrojo: Cerrojo,
     pub bandeja: Bandeja,
     pub conexion: Conexion,
     /// Nombre de la cuenta, si ya se sabe.
@@ -91,6 +98,7 @@ impl Memoria {
             aj,
             recados,
             avisador: Avisador::nuevo(buzon.clone()),
+            cerrojo: Cerrojo::default(),
             bandeja: Bandeja::ninguna(),
             buzon,
             conexion: Conexion::Iniciando,
@@ -146,9 +154,12 @@ impl Memoria {
                     return Sigue::Ventana;
                 }
                 Some(Recado::Responde(r)) => return Sigue::Responde(r),
+                Some(Recado::Leido(chat)) if self.cerrojo.cerrado(Momento::ya()) => return Sigue::Leido(chat),
                 Some(Recado::Leido(chat)) => self.motor.manda(Orden::Leido { chat }),
                 Some(Recado::CambiaAvisos) => self.cambia_avisos(),
                 Some(Recado::Calla) => self.aj.calla(),
+                Some(Recado::Duerme) => self.cerrojo.cierra(),
+                Some(Recado::EquipoBloqueado) => self.cerrojo.equipo_bloqueado(),
                 Some(Recado::Salir) | None => return Sigue::Salir,
             }
         }
@@ -162,10 +173,18 @@ impl Memoria {
     /// Atiende lo que haya y dice cuánto se puede dormir, si hay algo
     /// pendiente de enseñar.
     pub fn escucha(&mut self) -> Option<Duration> {
+        let t = Momento::ya();
+        if self.cerrojo.mira(t) {
+            self.avisador.oculta();
+        }
+        self.avisador.oculto = self.cerrojo.cerrado(t);
         while let Some(e) = self.motor.siguiente() {
             self.atiende(e);
         }
-        self.avisador.al_dia(&self.aj, &self.fotos)
+        let avisos = self.avisador.al_dia(&self.aj, &self.fotos);
+        // Al cerrarse sola solo importa si hay un aviso que quitar.
+        let cierre = self.cerrojo.falta(t).filter(|_| self.avisador.a_la_vista());
+        avisos.into_iter().chain(cierre).min()
     }
 
     fn atiende(&mut self, e: Evento) {
@@ -175,12 +194,23 @@ impl Memoria {
                     if self.yo.take().is_some() {
                         self.avisador.notifica.dice("IDKChat se desvinculó", "Ábrelo para volver a vincularlo.");
                     }
+                    // La próxima cuenta puede ser de otra persona.
                     self.chats.clear();
                     self.abierto.clear();
+                    self.nombres.clear();
+                    self.fotos.clear();
+                    self.contactos.clear();
+                    self.stickers.clear();
+                    self.borradores.clear();
+                    self.avisador.vacia();
+                }
+                if matches!(c, Conexion::SinVincular { .. }) {
+                    self.cerrojo.sin_cuenta();
                 }
                 self.conexion = c;
             }
             Evento::Yo { jid, nombre } => {
+                self.cerrojo.de_cuenta(&jid);
                 if !nombre.is_empty() {
                     self.nombres.insert(jid, nombre.clone());
                 }

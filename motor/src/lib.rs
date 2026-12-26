@@ -40,7 +40,7 @@ impl Emisor {
 }
 
 /// Nombre de archivo estable a partir de su contenido o de un JID.
-pub(crate) fn huella(d: &[u8]) -> String {
+pub fn huella(d: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(d).iter().take(16).map(|b| format!("{b:02x}")).collect()
 }

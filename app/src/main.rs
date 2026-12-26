@@ -13,6 +13,8 @@ mod aspecto;
 mod atajos;
 mod bandeja;
 mod burbuja;
+mod cerrojo;
+mod equipo;
 mod fondo;
 mod especial;
 mod formato;
@@ -21,6 +23,7 @@ mod instancia;
 mod notifica;
 mod paneles;
 mod portapapeles;
+mod puerta;
 mod reglas;
 mod responde;
 mod rich;
@@ -94,6 +97,12 @@ fn main() -> eframe::Result {
         aj.pausa = s;
     }
     let mut m = Memoria::nueva(motor, aj);
+    m.cerrojo = cerrojo::Cerrojo::abre((!demo).then(|| datos.join("bloqueo.json")));
+    if demo && let Ok(c) = std::env::var("IDKCHAT_CLAVE") {
+        let _ = m.cerrojo.pon(&c, Default::default(), cerrojo::Momento::ya());
+        m.cerrojo.cierra();
+    }
+    equipo::vigila(m.buzon.clone());
     m.bandeja = bandeja::Bandeja::nueva(m.buzon.clone());
     unica.atiende(m.buzon.clone());
 
@@ -115,10 +124,10 @@ fn main() -> eframe::Result {
                 let v = v.with_title("IDKChat").with_inner_size([1080.0, 720.0]).with_min_inner_size([420.0, 420.0]).with_drag_and_drop(true);
                 eframe::run_native("idkchat", opciones(v), Box::new(move |cc| Ok(Box::new(ventana::Ventana::nueva(cc, m, c)))))?;
             }
-            Sigue::Responde(r) => {
+            Sigue::Responde(_) | Sigue::Leido(_) => {
                 // De tamaño fijo: así los escritorios en mosaico la dejan flotando.
                 let v = v.with_title("Responder - IDKChat").with_inner_size(responde::TAM.map(|x| x * m.aj.aspecto.escala())).with_resizable(false);
-                eframe::run_native("idkchat", opciones(v), Box::new(move |cc| Ok(Box::new(responde::Responde::nueva(cc, m, c, r)))))?;
+                eframe::run_native("idkchat", opciones(v), Box::new(move |cc| Ok(Box::new(responde::Responde::nueva(cc, m, c, que)))))?;
             }
         }
         m = match casa.borrow_mut().take() {

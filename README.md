@@ -56,6 +56,11 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   pone un horario para no molestar; Ctrl+Mayús+D o la bandeja callan una hora.
   Al terminar hay un solo resumen. Leer el chat, aquí o en el teléfono, quita su
   aviso. En las opciones de cada chat, «De qué avisa»: todo, menciones o nada.
+- **Contraseña** (en el menú): se pide al mostrar la ventana, sea cada vez, tras
+  5, 15 o 60 minutos sin usarla, o al bloquear el equipo; suspenderlo la pide
+  siempre y Ctrl+Mayús+L bloquea ya. Bloqueada sigue recibiendo, pero no enseña
+  nada, tampoco en los avisos. Si la olvidas, vuelves a vincular el mismo número
+  y se quita sin perder el historial. Protege la ventana, no cifra los archivos.
 - **Silenciar** un chat por 8 horas, una semana o siempre: clic derecho en la
   lista, los tres puntos del chat o Ctrl+M.
 - **Chats:** en ese mismo menú se fijan, archivan, marcan como no leídos, vacían

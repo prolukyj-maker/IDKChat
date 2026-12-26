@@ -116,12 +116,12 @@ impl Notifica {
         self.vivos.lock().unwrap().contains_key(chat)
     }
 
-    fn manda(&self, aj: &Ajustes, r: Recibido, foto: Option<PathBuf>) {
-        let (titulo, texto, con_foto) = visible(aj.muestra, &r);
+    fn manda(&self, m: Muestra, r: Recibido, foto: Option<PathBuf>) {
+        let (titulo, texto, con_foto) = visible(m, &r);
         self.pon(titulo, texto, r, foto.filter(|_| con_foto));
     }
-    fn manda_varios(&self, aj: &Ajustes, v: &[Recibido]) {
-        let (titulo, texto) = varios(aj.muestra, v);
+    fn manda_varios(&self, m: Muestra, v: &[Recibido]) {
+        let (titulo, texto) = varios(m, v);
         self.pon(titulo, texto, Recibido { chat: VARIOS.into(), ..Default::default() }, None);
     }
 
@@ -221,11 +221,38 @@ pub struct Avisador {
     con_aviso: HashSet<String>,
     /// Los que siguen sin leer del aviso que junta varios.
     juntos: HashSet<String>,
+    /// Está bloqueado: los avisos no enseñan nada.
+    pub oculto: bool,
 }
 
 impl Avisador {
     pub fn nuevo(buzon: Buzon) -> Self {
-        Avisador { notifica: Notifica::nuevo(buzon), reglas: Default::default(), con_aviso: Default::default(), juntos: Default::default() }
+        Avisador { notifica: Notifica::nuevo(buzon), reglas: Default::default(), con_aviso: Default::default(), juntos: Default::default(), oculto: false }
+    }
+    fn muestra(&self, aj: &Ajustes) -> Muestra {
+        if self.oculto { Muestra::Nada } else { aj.muestra }
+    }
+
+    /// Se bloqueó: lo que ya estaba a la vista tampoco debe decir nada. Lo que
+    /// falta por resumir sigue contando.
+    pub fn oculta(&mut self) {
+        for c in &self.con_aviso {
+            self.notifica.quita(c);
+        }
+        if !self.juntos.is_empty() {
+            self.notifica.quita(VARIOS);
+        }
+    }
+    /// Hay algo a la vista que se debe quitar cuando se bloquee.
+    pub fn a_la_vista(&self) -> bool {
+        !self.oculto && !self.con_aviso.is_empty()
+    }
+    /// Ya no hay cuenta: ni avisos ni cuentas pendientes.
+    pub fn vacia(&mut self) {
+        self.oculta();
+        self.reglas.olvida();
+        self.con_aviso.clear();
+        self.juntos.clear();
     }
 
     /// Llegó algo que no se está viendo. Solo entiende `Evento::Nuevo`.
@@ -238,7 +265,7 @@ impl Avisador {
         self.con_aviso.insert(que.chat.clone());
         if let Some(r) = self.reglas.llega(Ahora::ya(), &aj.gustos(), Llegada { grupo: que.chat.ends_with("@g.us"), quien, por, interes, que }) {
             let foto = fotos.get(&r.chat).cloned();
-            self.notifica.manda(aj, r, foto);
+            self.notifica.manda(self.muestra(aj), r, foto);
         }
     }
 
@@ -254,11 +281,11 @@ impl Avisador {
             match s {
                 Sale::Uno(r) => {
                     let foto = fotos.get(&r.chat).cloned();
-                    self.notifica.manda(aj, r, foto);
+                    self.notifica.manda(self.muestra(aj), r, foto);
                 }
                 Sale::Varios(v) => {
                     self.juntos = v.iter().map(|r| r.chat.clone()).collect();
-                    self.notifica.manda_varios(aj, &v);
+                    self.notifica.manda_varios(self.muestra(aj), &v);
                 }
             }
         }

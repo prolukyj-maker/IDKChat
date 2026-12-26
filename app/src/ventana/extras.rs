@@ -57,6 +57,11 @@ pub(super) struct Visor {
     /// Es de una sola vista: no se guarda, y al cerrar se borra.
     pub(super) una_vez: bool,
 }
+impl Visor {
+    pub(super) fn sonando(&self) -> bool {
+        self.video.as_ref().is_some_and(|v| v.sonando())
+    }
+}
 impl Drop for Visor {
     fn drop(&mut self) {
         if self.una_vez {
@@ -910,8 +915,19 @@ impl Ventana {
         let n = crate::bandeja::sin_leer(&self.chats);
         if n != self.sin_leer {
             self.sin_leer = n;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(if n > 0 { format!("({n}) IDKChat") } else { "IDKChat".into() }));
+            self.pon_titulo(ctx);
         }
+    }
+    /// Bloqueada no dice ni cuántos hay.
+    pub(super) fn pon_titulo(&self, ctx: &egui::Context) {
+        let n = if self.cerrada() { 0 } else { self.sin_leer };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(if n > 0 { format!("({n}) IDKChat") } else { "IDKChat".into() }));
+    }
+    /// Lo que se suelte sobre la ventana bloqueada no llega a ningún chat.
+    pub(super) fn ignora_soltado(&mut self) {
+        self.encima = false;
+        #[cfg(target_os = "linux")]
+        while self.arrastre.as_ref().and_then(|a| a.siguiente()).is_some() {}
     }
 }
 

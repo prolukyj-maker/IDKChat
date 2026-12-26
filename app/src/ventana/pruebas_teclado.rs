@@ -57,6 +57,9 @@ pub(crate) fn captura_de<T: eframe::App>(h: &mut Harness<'static, T>, nombre: &s
             h.step();
             std::thread::sleep(Duration::from_millis(15));
         }
+        // De a una: el cargador de Vulkan se cae si varias lo abren a la vez.
+        static TURNO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turno = TURNO.lock().unwrap_or_else(|e| e.into_inner());
         h.render().expect("se pudo dibujar").save(PathBuf::from(d).join(format!("{nombre}.png"))).expect("se pudo guardar");
     }
 }

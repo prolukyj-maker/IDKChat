@@ -274,6 +274,8 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
     tx.manda(Evento::Contactos((0..NOMBRES.len() as u32).map(|i| (persona(i), NOMBRES[i as usize].to_owned())).chain([("573009999999@s.whatsapp.net".into(), "Zoe".into())]).collect()));
     // Lo que pasará solo dentro de un rato: respuestas y confirmaciones.
     let mut luego: VecDeque<(std::time::Instant, Orden)> = VecDeque::new();
+    // El historial de cada cuenta que se desvinculó, como en el de verdad.
+    let mut cuentas = std::collections::HashMap::<String, Historial>::new();
     let en = |ms: u64| std::time::Instant::now() + Duration::from_millis(ms);
     // Para probar los avisos: que llegue algo pasados esos milisegundos.
     if let Some(ms) = std::env::var("IDKCHAT_LLEGA").ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -299,6 +301,15 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                             let _ = d.h.entrega(chat, &m.id, sig);
                             d.mensaje(chat, &m.id);
                         }
+                    }
+                    // Se escribió el código en el teléfono.
+                    Orden::PedirCodigo(numero) if d.h.yo.is_empty() => {
+                        let yo = format!("{numero}@s.whatsapp.net");
+                        d.h = cuentas.remove(&yo).unwrap_or_else(|| Historial::en_memoria().expect("base en memoria"));
+                        d.h.yo.clone_from(&yo);
+                        tx.manda(Evento::Yo { jid: yo, nombre: "Demo".into() });
+                        tx.manda(Evento::Conexion(Conexion::Conectado));
+                        d.chats();
                     }
                     Orden::Chat { chat, cambio } => {
                         let _ = d.h.aplica(chat, cambio);
@@ -415,6 +426,17 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                     tx.manda(Evento::Vaciado { chat, hasta, eliminado: matches!(cambio, Cambio::Eliminar { .. }) });
                 }
                 d.chats();
+            }
+            Orden::Desvincular => {
+                let h = std::mem::replace(&mut d.h, Historial::en_memoria().expect("base en memoria"));
+                cuentas.insert(h.yo.clone(), h);
+                luego.clear();
+                tx.manda(Evento::Chats(vec![]));
+                tx.manda(Evento::Conexion(Conexion::SinVincular { qr: Some("2@EsteQrEsDeMentira,demo".into()) }));
+            }
+            Orden::PedirCodigo(n) => {
+                tx.manda(Evento::Codigo("DEMO1234".into()));
+                luego.push_back((en(300), Orden::PedirCodigo(n.chars().filter(char::is_ascii_digit).collect())));
             }
             Orden::Interes { chat, interes } => {
                 let _ = d.h.pon_interes(&chat, interes);

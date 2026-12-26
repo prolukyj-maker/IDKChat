@@ -156,7 +156,7 @@ impl Comandos {
 impl Ventana {
     /// Hay algo encima que se queda con las teclas.
     pub(super) fn tapado(&self) -> bool {
-        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.panel.is_some() || self.grabacion.is_some()
+        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.llave.formulario.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.panel.is_some() || self.grabacion.is_some()
     }
 
     pub(super) fn a_zona(&mut self, ctx: &egui::Context, z: Zona) {
@@ -209,7 +209,7 @@ impl Ventana {
         }
         // Con una ventanita encima, los atajos de siempre esperan. La paleta y
         // la ayuda sí se cierran con la misma tecla que las abre.
-        if self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.grabacion.is_some() || self.habia_menu {
+        if self.pregunta.is_some() || self.llave.formulario.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.grabacion.is_some() || self.habia_menu {
             return;
         }
         if let Some(c) = self.aj.atajos.pulsado(ctx, &Grupo::SIEMPRE) {
@@ -433,6 +433,8 @@ impl Ventana {
                 self.guarda_ajustes();
                 self.avisa(format!("Las notificaciones enseñan {}", self.aj.muestra.dicho()));
             }
+            Cosa::Bloquear => self.bloquea(),
+            Cosa::Clave => self.llave.formulario = Some(crate::puerta::Formulario::nuevo(&self.cerrojo)),
             Cosa::Avisos => self.abre_pagina(Pagina::Avisos),
             Cosa::Callar => {
                 if !self.aj.avisar {
@@ -581,6 +583,7 @@ impl Ventana {
                     let si = match c {
                         Cosa::Avisar => sino(self.aj.avisar),
                         Cosa::Muestra => Some(self.aj.muestra.dicho()),
+                        Cosa::Clave => sino(self.cerrojo.puesto()),
                         Cosa::Callar => sino(self.aj.callado().is_some()),
                         Cosa::SegundoPlano => sino(self.aj.segundo_plano),
                         Cosa::InicioSolo => match crate::instancia::inicia_solo() {

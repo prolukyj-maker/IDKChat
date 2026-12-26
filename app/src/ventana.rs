@@ -3,6 +3,7 @@
 use crate::ajustes::Ajustes;
 use crate::bandeja::Bandeja;
 use crate::burbuja::{self, Accion, Contexto, Fila, Nombres, Oyendo, Sitio};
+use crate::cerrojo::{Cerrojo, Momento};
 use crate::fondo::{Memoria, Recado};
 use crate::imagenes::Imagenes;
 use crate::notifica::Avisador;
@@ -24,9 +25,12 @@ use std::time::{Duration, Instant};
 
 mod extras;
 #[cfg(test)]
+mod pruebas_clave;
+#[cfg(test)]
 mod pruebas_teclado;
 mod chats;
 mod gusto;
+mod llave;
 mod teclado;
 #[cfg(test)]
 pub(crate) use pruebas_teclado::captura_de;
@@ -144,6 +148,8 @@ pub struct Ventana {
     gifs: HashMap<String, Video>,
     grabacion: Option<Grabacion>,
     avisador: Avisador,
+    cerrojo: Cerrojo,
+    llave: llave::Llave,
     sin_leer: u32,
     contactos: Vec<(String, String)>,
     /// Mensajes encontrados desde la lista de chats.
@@ -269,6 +275,8 @@ impl Ventana {
             gifs: HashMap::new(),
             grabacion: None,
             avisador: m.avisador,
+            cerrojo: m.cerrojo,
+            llave: Default::default(),
             sin_leer: 0,
             contactos: m.contactos,
             hallados: vec![],
@@ -337,8 +345,10 @@ impl Ventana {
             qr: None,
             sin_qr: Instant::now(),
         };
+        v.foco = !v.cerrada();
+        v.motor.manda(Orden::Foco(v.foco));
         if !abierto.is_empty() {
-            v.abre_chat(&abierto);
+            v.recibe(ctx, Recado::Chat(abierto));
         }
         v
     }
@@ -362,10 +372,10 @@ impl Ventana {
                     if !matches!(c, Conexion::SinVincular { .. }) {
                         self.codigo = None;
                     } else if !matches!(self.conexion, Conexion::SinVincular { .. }) {
-                        self.charla = Charla::default();
-                        self.chats.clear();
-                        self.yo = None;
-                        self.visor = None;
+                        self.olvida_cuenta(ctx);
+                    }
+                    if matches!(c, Conexion::SinVincular { .. }) {
+                        self.cerrojo.sin_cuenta();
                     }
                     self.conexion = c;
                     // Al reconectar se vuelven a intentar las que fallaron.
@@ -376,6 +386,9 @@ impl Ventana {
                 }
                 Evento::Codigo(c) => self.codigo = Some((c, Instant::now())),
                 Evento::Yo { jid, nombre } => {
+                    if self.cerrojo.de_cuenta(&jid) {
+                        self.avisa("La contraseña se quitó. Puedes poner otra cuando quieras");
+                    }
                     if !nombre.is_empty() {
                         self.nombres.insert(jid, nombre.clone());
                     }
@@ -401,6 +414,8 @@ impl Ventana {
                 Evento::Grupo(g) => {
                     self.grupos.insert(g.chat.clone(), *g);
                 }
+                // Bloqueada no se copia ni se abre nada.
+                Evento::Enlace { .. } | Evento::Html { .. } if self.cerrada() => {}
                 Evento::Enlace { enlace } => {
                     ctx.copy_text(enlace);
                     self.avisa("Enlace copiado: quien lo tenga puede entrar al grupo");
@@ -411,7 +426,7 @@ impl Ventana {
                     self.abre_chat(&jid);
                 }
                 Evento::FotoGrande { jid, archivo } => {
-                    if self.foto_grande.take_if(|j| *j == jid).is_some() {
+                    if !self.cerrada() && self.foto_grande.take_if(|j| *j == jid).is_some() {
                         self.imagenes.olvida(&archivo);
                         self.visor = Some(Visor::foto(archivo));
                     }
@@ -448,6 +463,9 @@ impl Ventana {
                         }
                         Err(e) => self.avisa(format!("No se pudo abrir la página: {e}")),
                     }
+                }
+                Evento::UnaVez { archivo, .. } if self.cerrada() => {
+                    let _ = std::fs::remove_file(archivo);
                 }
                 Evento::UnaVez { tipo, archivo, .. } => self.ve_una_vez(archivo, tipo),
                 Evento::Descargado { chat, id, archivo } => {
@@ -518,30 +536,52 @@ impl Ventana {
         }
         self.mira_traido(ctx);
         while let Ok(r) = self.recados.try_recv() {
-            match r {
-                Recado::Motor => {}
-                Recado::CambiaAvisos => {
-                    self.aj.avisar = !self.aj.avisar;
-                    self.guarda_ajustes();
-                }
-                Recado::Calla => self.aj.calla(),
-                Recado::Salir => self.sal(ctx),
-                Recado::Leido(chat) => self.motor.manda(Orden::Leido { chat }),
-                // Con la ventana abierta, el mejor sitio para responder es el chat.
-                Recado::Abrir | Recado::Chat(_) | Recado::Responde(_) => {
-                    if let Recado::Chat(j) | Recado::Responde(Recibido { chat: j, .. }) = r {
-                        self.visor = None;
-                        self.abre_chat(&j);
-                    }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-            }
+            self.recibe(ctx, r);
         }
+        self.mira_cerrojo(ctx);
         if let Some(d) = self.avisador.al_dia(&self.aj, &self.fotos) {
             ctx.request_repaint_after(d);
         }
         self.bandeja.pon(&self.chats, &self.aj);
+    }
+
+    /// Algo que se pidió desde fuera de la ventana.
+    fn recibe(&mut self, ctx: &egui::Context, r: Recado) {
+        // Mostrarla otra vez cuenta como abrirla, aunque ya estuviera.
+        if matches!(r, Recado::Abrir | Recado::Chat(_) | Recado::Responde(_)) && !self.foco {
+            self.cerrojo.otra_vez();
+        }
+        let cerrada = self.mira_cerrojo(ctx);
+        match r {
+            Recado::Motor => {}
+            Recado::CambiaAvisos => {
+                self.aj.avisar = !self.aj.avisar;
+                self.guarda_ajustes();
+            }
+            Recado::Calla => self.aj.calla(),
+            Recado::Duerme => self.cerrojo.cierra(),
+            Recado::EquipoBloqueado => self.cerrojo.equipo_bloqueado(),
+            Recado::Salir => self.sal(ctx),
+            Recado::Leido(chat) if !cerrada => self.motor.manda(Orden::Leido { chat }),
+            // Con la ventana abierta, el mejor sitio para responder es el chat.
+            r => {
+                match r {
+                    r @ (Recado::Chat(_) | Recado::Responde(_) | Recado::Leido(_)) if cerrada => {
+                        // Espera a la contraseña.
+                        if !self.llave.luego.contains(&r) {
+                            self.llave.luego.push(r);
+                        }
+                    }
+                    Recado::Chat(j) | Recado::Responde(Recibido { chat: j, .. }) => {
+                        self.visor = None;
+                        self.abre_chat(&j);
+                    }
+                    _ => {}
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
     }
 
     /// Cierra el programa del todo.
@@ -740,6 +780,14 @@ impl Ventana {
                 && ui.add(b(if si { "Iniciar con el sistema: sí" } else { "Iniciar con el sistema: no" })).clicked()
             {
                 self.pide(ui.ctx(), crate::atajos::Cosa::InicioSolo);
+                ui.close();
+            }
+            if ui.add(b(if self.cerrojo.puesto() { "Contraseña: sí…" } else { "Contraseña: no…" })).clicked() {
+                self.pide(ui.ctx(), crate::atajos::Cosa::Clave);
+                ui.close();
+            }
+            if self.cerrojo.puesto() && ui.add(b("Bloquear ahora")).clicked() {
+                self.pide(ui.ctx(), crate::atajos::Cosa::Bloquear);
                 ui.close();
             }
             if ui.add(b("Ayuda y atajos")).clicked() {
@@ -1594,7 +1642,8 @@ impl Ventana {
         p.text(pos2(r.center().x, y + 48.0), Align2::CENTER_TOP, "IDK no te va a decir cuál.", tema::normal(14.5), pal.tenue);
     }
 
-    fn vincular(&mut self, ui: &mut Ui, r: Rect) {
+    /// El fondo con IDK a un lado, si cabe. Devuelve lo que queda libre.
+    fn con_idk(&self, ui: &Ui, r: Rect) -> Rect {
         let pal = self.pal();
         let p = ui.painter().clone();
         p.rect_filled(r, 0, pal.fondo);
@@ -1609,7 +1658,12 @@ impl Ventana {
             p.image(self.idk.id(), Rect::from_min_size(pos2(izq.center().x - tam.x * 0.45, izq.bottom() - h), tam), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             ui.painter().vline(izq.right(), r.y_range(), Stroke::new(2.0, pal.texto));
         }
-        let der = if ancha { Rect::from_min_max(pos2(izq.right(), r.top()), r.max) } else { r };
+        if ancha { Rect::from_min_max(pos2(izq.right(), r.top()), r.max) } else { r }
+    }
+
+    fn vincular(&mut self, ui: &mut Ui, r: Rect) {
+        let pal = self.pal();
+        let der = self.con_idk(ui, r);
         let ancho = (der.width() - 48.0).min(380.0);
         let alto = 560.0f32.min(der.height() - 20.0);
         let caja = Rect::from_center_size(der.center(), vec2(ancho, alto));
@@ -1618,6 +1672,10 @@ impl Ventana {
             ui.label(egui::RichText::new("Vincula tu WhatsApp").font(tema::titulo(30.0)));
             ui.add_space(4.0);
             ui.label(egui::RichText::new("En el teléfono: Dispositivos vinculados, Vincular un dispositivo, y escanea.").color(pal.tenue));
+            if self.cerrojo.olvidada() {
+                ui.add_space(6.0);
+                ui.label("Usa el mismo número de antes: vuelve tu historial y se quita la contraseña que olvidaste.");
+            }
             ui.add_space(16.0);
             let qr = match &self.conexion {
                 Conexion::SinVincular { qr } => qr.clone(),
@@ -1750,13 +1808,17 @@ fn dibuja_qr(t: &str) -> Option<egui::ColorImage> {
 
 impl eframe::App for Ventana {
     fn raw_input_hook(&mut self, ctx: &egui::Context, r: &mut egui::RawInput) {
-        match self.portapapeles.entra(ctx, r) {
+        match self.portapapeles.entra(ctx, r).filter(|_| !self.cerrojo.cerrado(Momento::ya())) {
             Some(Pegado::Archivos(v)) => self.adjunta(v),
             Some(Pegado::Imagen(i)) => self.adjunta(vec![i]),
             _ => {}
         }
     }
     fn output_hook(&mut self, _: &egui::Context, o: &mut egui::FullOutput) {
+        if self.cerrada() {
+            // Nada que estuviera a medio copiar sale con la ventana bloqueada.
+            o.platform_output.commands.retain(|c| !matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_)));
+        }
         self.portapapeles.sale(&mut o.platform_output);
     }
     /// Lo que usa la conexión de la ventana se cierra antes que ella.
@@ -1768,6 +1830,7 @@ impl eframe::App for Ventana {
         }
         self.guarda_ajustes();
         self.motor.manda(Orden::Foco(false));
+        self.cerrojo.otra_vez();
         let abierto = self.charla.jid.clone();
         self.deja_borrador();
         // El archivo que sonaba o se veía termina con la ventana.
@@ -1778,6 +1841,7 @@ impl eframe::App for Ventana {
             aj: std::mem::take(&mut self.aj),
             buzon: self.buzon.clone(),
             recados: std::mem::replace(&mut self.recados, std::sync::mpsc::channel().1),
+            cerrojo: std::mem::take(&mut self.cerrojo),
             avisador: std::mem::replace(&mut self.avisador, Avisador::nuevo(self.buzon.clone())),
             bandeja: std::mem::replace(&mut self.bandeja, Bandeja::ninguna()),
             conexion: self.conexion.clone(),
@@ -1806,7 +1870,8 @@ impl eframe::App for Ventana {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         // Lo que se escucha depende de si se está viendo. Sin dibujar, solo
         // esto dice la verdad sobre el foco.
-        let foco = ctx.input(|i| i.viewport().focused.unwrap_or(i.focused) && !i.viewport().occluded.unwrap_or(false) && !i.viewport().minimized.unwrap_or(false));
+        let cerrada = self.mira_cerrojo(ctx);
+        let foco = !cerrada && ctx.input(|i| i.viewport().focused.unwrap_or(i.focused) && !i.viewport().occluded.unwrap_or(false) && !i.viewport().minimized.unwrap_or(false));
         if foco != self.foco {
             self.foco = foco;
             self.motor.manda(Orden::Foco(foco));
@@ -1822,7 +1887,19 @@ impl eframe::App for Ventana {
         self.imagenes.atiende(&ctx);
         self.sigue_audio(&ctx);
         let r = ui.max_rect();
-        if matches!(self.conexion, Conexion::SinVincular { .. }) || (self.yo.is_none() && self.chats.is_empty()) {
+        let sin_cuenta = matches!(self.conexion, Conexion::SinVincular { .. });
+        if !sin_cuenta && self.cerrada() {
+            // Nada de los chats se dibuja, ni debajo ni encima.
+            self.ignora_soltado();
+            self.pinta_cerrada(ui, r);
+            self.pinta_foco(&ctx);
+            return;
+        }
+        let usa = |e: &egui::Event| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. });
+        if ctx.input(|i| i.events.iter().any(usa)) || self.audio.as_ref().is_some_and(|a| a.sonando()) || self.visor.as_ref().is_some_and(|v| v.sonando()) || self.grabacion.is_some() {
+            self.cerrojo.usa(Momento::ya());
+        }
+        if sin_cuenta || (self.yo.is_none() && self.chats.is_empty()) {
             self.vincular(ui, r);
             self.pinta_foco(&ctx);
             self.pinta_avisos(ui, r);
@@ -1858,6 +1935,7 @@ impl eframe::App for Ventana {
         self.pregunta_desvincular(&ctx);
         self.pregunta_reenvio(&ctx);
         self.pinta_pregunta(&ctx);
+        self.pinta_formulario(&ctx);
         self.pinta_comandos(&ctx);
         self.pinta_teclado(&ctx);
         self.pinta_gusto(&ctx);
