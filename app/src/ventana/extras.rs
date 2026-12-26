@@ -242,7 +242,7 @@ impl Ventana {
                 } else {
                     r
                 };
-                self.motor.manda(Orden::Archivo { chat: chat.clone(), ruta, texto: std::mem::take(&mut texto), cita: cita.take() });
+                self.motor.manda(Orden::Archivo { chat: chat.clone(), ruta, menciones: if texto.is_empty() { vec![] } else { menciones.clone() }, texto: std::mem::take(&mut texto), cita: cita.take() });
             }
         }
         self.al_final();
@@ -378,17 +378,10 @@ impl Ventana {
         // Las menciones vuelven a verse con nombre mientras se corrige.
         let mut t = m.texto.clone();
         self.menciones.clear();
-        let nums: HashSet<String> = m.texto.split('@').skip(1).map(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>()).filter(|n| n.len() >= 7).collect();
-        for n in nums {
-            for s in ["s.whatsapp.net", "lid"] {
-                let j = format!("{n}@{s}");
-                if let Some(x) = self.nombres.get(&j) {
-                    let visto = format!("@{x}");
-                    t = t.replace(&format!("@{n}"), &visto);
-                    self.menciones.push((visto, j));
-                    break;
-                }
-            }
+        for n in &m.nombra {
+            let visto = format!("@{}", if n.yo { "Tú".to_owned() } else { Nombres(&self.nombres).llama(n) });
+            t = t.replace(&format!("@{}", n.num), &visto);
+            self.menciones.push((visto, n.escrito()));
         }
         (self.cita, self.editando) = (None, Some(m.id.clone()));
         self.adjuntos.clear();
@@ -621,7 +614,9 @@ impl Ventana {
                 titulo(ui, "Mensajes");
                 for m in &mensajes {
                     let nombre = self.chats.iter().find(|c| c.jid == m.chat).map(|c| c.nombre.clone()).unwrap_or_else(|| Nombres(&self.nombres).de(&m.chat));
-                    let c = Chat { jid: m.chat.clone(), nombre, resumen: recorte(&m.texto, &crudo), hora: m.hora, ultimo_mio: m.mio, ultima_entrega: m.entrega, ..Default::default() };
+                    // Si lo buscado es alguien a quien nombran, se enseña ahí.
+                    let q = m.nombra.iter().find(|n| !sin_tildes(&m.texto).contains(&q) && sin_tildes(&Nombres(&self.nombres).llama(n)).contains(q.trim_start_matches('@'))).map(|n| format!("@{}", n.num));
+                    let c = Chat { jid: m.chat.clone(), nombre, resumen: recorte(&m.texto, q.as_ref().unwrap_or(&crudo)), nombra: m.nombra.clone(), hora: m.hora, ultimo_mio: m.mio, ultima_entrega: m.entrega, ..Default::default() };
                     let si = marca(ui);
                     if self.un_chat(ui, &c, &m.id, si) || (si && entra) {
                         abre = Some((m.chat.clone(), Some(m.id.clone())));

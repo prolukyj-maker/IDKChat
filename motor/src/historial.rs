@@ -1,7 +1,7 @@
 //! Base local (SQLite). Es de esta app: la del IDKChat de Electron solo se
 //! lee, para importarla, y nunca se modifica.
 
-use crate::decodifica::{self, Contenido, Decodificado, recorta};
+use crate::decodifica::{self, Contenido, Decodificado, nombrados, recorta};
 use crate::especial::{Extra, UnaVez};
 use crate::modelo::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
@@ -50,6 +50,10 @@ CREATE TRIGGER IF NOT EXISTS extras_elimina AFTER UPDATE OF tipo ON mensajes WHE
 CREATE TRIGGER IF NOT EXISTS extras_muda AFTER UPDATE OF chat ON mensajes BEGIN
   UPDATE OR REPLACE extras SET chat=new.chat WHERE chat=old.chat AND id=old.id;
   UPDATE OR REPLACE votos SET chat=new.chat WHERE chat=old.chat AND id=old.id; END;
+CREATE TABLE IF NOT EXISTS menciones(chat TEXT NOT NULL, id TEXT NOT NULL, quienes TEXT NOT NULL, todos INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat,id)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS menciones_quita AFTER DELETE ON mensajes BEGIN DELETE FROM menciones WHERE chat=old.chat AND id=old.id; END;
+CREATE TRIGGER IF NOT EXISTS menciones_elimina AFTER UPDATE OF tipo ON mensajes WHEN new.tipo='eliminado' BEGIN DELETE FROM menciones WHERE chat=old.chat AND id=old.id; END;
+CREATE TRIGGER IF NOT EXISTS menciones_muda AFTER UPDATE OF chat ON mensajes BEGIN UPDATE OR REPLACE menciones SET chat=new.chat WHERE chat=old.chat AND id=old.id; END;
 CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL) WITHOUT ROWID;
 ";
 
@@ -124,12 +128,17 @@ fn abierta(x: &Extra) -> Extra {
     }
 }
 fn cita_json(c: &Cita) -> String {
-    serde_json::json!({"id":c.id,"autor":c.autor,"texto":c.texto}).to_string()
+    let mut j = serde_json::json!({"id":c.id,"autor":c.autor,"texto":c.texto});
+    if let Some(d) = &c.dichos {
+        j["nombra"] = d.clone().into();
+    }
+    j.to_string()
 }
 fn cita_de(j: &str) -> Option<Cita> {
     let v: serde_json::Value = serde_json::from_str(j).ok()?;
     let t = |k: &str| v[k].as_str().unwrap_or("").to_owned();
-    Some(Cita { id: t("id"), autor: t("autor"), texto: t("texto") })
+    let dichos = v["nombra"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(str::to_owned).collect());
+    Some(Cita { id: t("id"), autor: t("autor"), texto: t("texto"), dichos, nombra: vec![] })
 }
 
 const CAMPOS: &str = "chat,id,autor,mio,hora,tipo,texto,medio,cita,editado,entrega,caduca,mini,archivo";
@@ -153,6 +162,8 @@ fn fila(r: &Row) -> Res<Mensaje> {
         reacciones: vec![],
         mi_reaccion: String::new(),
         extra: Extra::Nada,
+        nombra: vec![],
+        a_todos: false,
     })
 }
 
@@ -225,6 +236,9 @@ impl Historial {
         if cambio == 0 {
             return Ok(false);
         }
+        // El nombre que tenía con su otra identidad se queda, si es mejor.
+        self.db.prepare_cached("INSERT INTO nombres SELECT ?2,nombre,origen FROM nombres WHERE jid=?1 ON CONFLICT(jid) DO UPDATE SET nombre=excluded.nombre,origen=excluded.origen WHERE excluded.origen>nombres.origen")?.execute([lid, pn])?;
+        self.db.prepare_cached("DELETE FROM nombres WHERE jid=?")?.execute([lid])?;
         let habia: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM mensajes WHERE chat=?1) OR EXISTS(SELECT 1 FROM chats WHERE jid=?1)", [lid], |r| r.get(0))?;
         if !habia {
             return Ok(false);
@@ -261,20 +275,97 @@ impl Historial {
             > 0)
     }
     pub fn nombre(&self, jid: &str) -> Res<String> {
-        let canon = self.canonico(jid)?;
-        let mut q = self.db.prepare_cached("SELECT nombre FROM nombres WHERE jid=?")?;
-        for j in [canon.as_str(), jid] {
-            if let Some(n) = q.query_row([j], |r| r.get(0)).optional()? {
-                return Ok(n);
-            }
+        match self.nombre_conocido(jid)? {
+            Some(n) => Ok(n),
+            None => Ok(nombre_de_jid(&self.canonico(jid)?)),
         }
-        Ok(nombre_de_jid(&canon))
     }
 
     /// Como `nombre`, pero solo si de verdad se sabe.
     pub fn nombre_conocido(&self, jid: &str) -> Res<Option<String>> {
         let c = self.canonico(jid)?;
-        self.db.prepare_cached("SELECT nombre FROM nombres WHERE jid=?1 OR jid=?2 LIMIT 1")?.query_row([c.as_str(), jid], |r| r.get(0)).optional()
+        // Las bases de antes pueden tener el nombre con cualquiera de las dos.
+        self.db
+            .prepare_cached("SELECT nombre FROM nombres WHERE jid IN (?1,?2) OR jid IN (SELECT lid FROM alias WHERE pn=?1) ORDER BY origen DESC LIMIT 1")?
+            .query_row([c.as_str(), jid], |r| r.get(0))
+            .optional()
+    }
+    /// Lo mejor que se puede enseñar de alguien: el nombre del contacto, el
+    /// de su perfil o su teléfono. `None` si solo se conoce su `@lid`.
+    pub fn visible(&self, jid: &str) -> Res<Option<String>> {
+        if let Some(n) = self.nombre_conocido(jid)? {
+            return Ok(Some(n));
+        }
+        let c = self.canonico(jid)?;
+        Ok((!c.ends_with("@lid")).then(|| nombre_de_jid(&c)))
+    }
+    /// Quién es cada número con @ de un texto. `dichos`: a quiénes nombra
+    /// según WhatsApp; sin eso se supone, como hacían las versiones de antes.
+    pub fn quienes(&self, chat: &str, texto: &str, dichos: Option<&[String]>) -> Res<Vec<Nombrado>> {
+        let mut v: Vec<Nombrado> = vec![];
+        for n in nombrados(texto) {
+            if v.iter().any(|x| x.num == n) {
+                continue;
+            }
+            let [tel, lid] = [format!("{n}@s.whatsapp.net"), format!("{n}@lid")];
+            let jid = match dichos {
+                Some(d) => {
+                    // El texto y la lista pueden usar identidades distintas.
+                    let (a, b) = (self.canonico(&tel)?, self.canonico(&lid)?);
+                    let mut es = None;
+                    for j in d {
+                        let c = self.canonico(j)?;
+                        if j.split(['@', ':']).next() == Some(n) || c == a || c == b {
+                            es = Some(c);
+                            break;
+                        }
+                    }
+                    es
+                }
+                None => {
+                    let c = self.canonico(&lid)?;
+                    if tel == self.yo || self.nombre_conocido(&tel)?.is_some() || self.lid_de(&tel)?.is_some() {
+                        Some(tel)
+                    } else if c != lid || self.nombre_conocido(&lid)?.is_some() {
+                        Some(c)
+                    } else {
+                        // Ningún teléfono corriente llega a 14 cifras: eso es
+                        // la identidad de alguien, y no se enseña.
+                        (chat.ends_with("@g.us") && n.len() >= 14).then_some(lid)
+                    }
+                }
+            };
+            if let Some(jid) = jid {
+                v.push(Nombrado { num: n.to_owned(), yo: jid == self.yo, jid });
+            }
+        }
+        Ok(v)
+    }
+    fn pon_menciones(&self, v: &mut [Mensaje]) -> Res<()> {
+        for m in v {
+            let d = self.dichos(&m.chat, &m.id)?;
+            m.a_todos = d.as_ref().is_some_and(|d| d.1);
+            m.nombra = self.quienes(&m.chat, &m.texto, d.as_ref().map(|d| &d.0[..]))?;
+            if let Some(c) = &mut m.cita {
+                c.nombra = self.quienes(&m.chat, &c.texto, c.dichos.as_deref())?;
+            }
+        }
+        Ok(())
+    }
+    /// A quiénes nombra un mensaje y si es a todos. `None` en los de antes.
+    fn dichos(&self, chat: &str, id: &str) -> Res<Option<(Vec<String>, bool)>> {
+        self.db
+            .prepare_cached("SELECT quienes,todos FROM menciones WHERE chat=? AND id=?")?
+            .query_row([chat, id], |r| Ok((serde_json::from_str(&r.get::<_, String>(0)?).unwrap_or_default(), r.get(1)?)))
+            .optional()
+    }
+    /// Solo se anota cuando hay algo que aclarar: la mayoría de los mensajes
+    /// no llevan ninguna @.
+    fn anota_menciones(&self, chat: &str, id: &str, texto: &str, dichos: &[String], todos: bool) -> Res<()> {
+        if dichos.is_empty() && !todos && nombrados(texto).next().is_none() {
+            return Ok(());
+        }
+        self.db.prepare_cached("INSERT OR REPLACE INTO menciones VALUES(?,?,?,?)")?.execute(params![chat, id, serde_json::to_string(dichos).unwrap_or_default(), todos]).map(|_| ())
     }
     pub fn lid_de(&self, pn: &str) -> Res<Option<String>> {
         self.db.prepare_cached("SELECT lid FROM alias WHERE pn=? LIMIT 1")?.query_row([pn], |r| r.get(0)).optional()
@@ -370,6 +461,12 @@ impl Historial {
                 (!c.crudo.is_empty()).then_some(&c.crudo),
             ])?;
         self.pon_extra(n, c)?;
+        // Si vuelve a llegar, solo aclara lo que antes no se sabía.
+        if let Some(d) = &c.nombra
+            && self.dichos(&n.chat, &n.id)?.is_none()
+        {
+            self.anota_menciones(&n.chat, &n.id, &c.texto, d, c.a_todos)?;
+        }
         self.toca(&n.chat, n.hora)?;
         Ok(!habia)
     }
@@ -523,10 +620,32 @@ impl Historial {
         if t.is_empty() {
             return Ok(vec![]);
         }
-        self.db
-            .prepare_cached(&format!("SELECT {CAMPOS} FROM mensajes WHERE (?2 IS NULL OR chat=?2) AND tipo<>'eliminado' AND texto<>'' AND instr(sin_tildes(texto),?1)>0 ORDER BY hora DESC LIMIT 80"))?
-            .query_map(params![t, chat], fila)?
-            .collect()
+        // Buscar «Mora» también encuentra donde la nombran con @.
+        let quien = t.trim_start_matches('@');
+        let mut nums: Vec<String> = vec![];
+        if quien.chars().count() >= 2 {
+            nums = self
+                .db
+                .prepare_cached(
+                    "WITH q(j) AS (SELECT jid FROM nombres WHERE jid NOT LIKE '%@g.us' AND instr(sin_tildes(nombre),?1)>0 LIMIT 40)
+                     SELECT substr(j,1,instr(j,'@')-1) FROM q UNION SELECT substr(lid,1,instr(lid,'@')-1) FROM alias WHERE pn IN (SELECT j FROM q)",
+                )?
+                .query_map([quien], |r| r.get(0))?
+                .collect::<Res<_>>()?;
+            nums.retain(|n| n.len() >= 7 && n.bytes().all(|b| b.is_ascii_digit()));
+        }
+        // Van como un arreglo, y solo se miran en los mensajes que llevan @.
+        let nums = serde_json::to_string(&nums.iter().map(|n| format!("@{n}")).collect::<Vec<_>>()).unwrap_or_default();
+        let mut v: Vec<Mensaje> = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT {CAMPOS} FROM mensajes WHERE (?2 IS NULL OR chat=?2) AND tipo<>'eliminado' AND texto<>''
+                 AND (instr(sin_tildes(texto),?1)>0 OR (?3<>'[]' AND instr(texto,'@')>0 AND EXISTS(SELECT 1 FROM json_each(?3) WHERE instr(texto,value)>0))) ORDER BY hora DESC LIMIT 80"
+            ))?
+            .query_map(params![t, chat, nums], fila)?
+            .collect::<Res<_>>()?;
+        self.pon_menciones(&mut v)?;
+        Ok(v)
     }
     /// Personas con nombre guardado en el teléfono.
     pub fn contactos(&self) -> Res<Vec<(String, String)>> {
@@ -553,10 +672,17 @@ impl Historial {
                 m.mi_reaccion = mia.query_row([&m.chat, &m.id, &self.yo], |r| r.get(0)).optional()?.unwrap_or_default();
             }
         }
+        self.pon_menciones(v)?;
         self.pon_extras(v)
     }
-    pub fn edita(&self, chat: &str, id: &str, texto: &str) -> Res<bool> {
-        Ok(self.db.execute("UPDATE mensajes SET texto=?3,editado=1 WHERE chat=?1 AND id=?2 AND tipo<>'eliminado'", [chat, id, texto])? > 0)
+    /// `nombra`: a quiénes nombra el texto nuevo.
+    pub fn edita(&self, chat: &str, id: &str, texto: &str, nombra: &[String]) -> Res<bool> {
+        let si = self.db.execute("UPDATE mensajes SET texto=?3,editado=1 WHERE chat=?1 AND id=?2 AND tipo<>'eliminado'", [chat, id, texto])? > 0;
+        if si {
+            self.db.execute("DELETE FROM menciones WHERE chat=? AND id=?", [chat, id])?;
+            self.anota_menciones(chat, id, texto, nombra, false)?;
+        }
+        Ok(si)
     }
     /// Borra el contenido y deja el aviso. Si el mensaje aún no llegó, lo
     /// recuerda para que no aparezca después.
@@ -617,12 +743,12 @@ impl Historial {
     pub fn chats(&self) -> Res<Vec<Chat>> {
         let mut q = self.db.prepare_cached(
             "SELECT c.jid,c.hora,c.sin_leer,c.fijado,c.silenciado=1 OR c.silenciado>unixepoch(),c.archivado,n.nombre,m.texto,m.tipo,m.mio,m.entrega,m.autor,
-               EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='no_leido'), EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='fuera')
+               EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='no_leido'), EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='fuera'), m.id
              FROM chats c LEFT JOIN nombres n ON n.jid=c.jid
              LEFT JOIN mensajes m ON m.chat=c.jid AND m.id=(SELECT id FROM mensajes WHERE chat=c.jid ORDER BY hora DESC,id DESC LIMIT 1)
              WHERE c.hora>0 ORDER BY c.fijado DESC,c.hora DESC,c.jid",
         )?;
-        let filas: Vec<(Chat, Option<String>)> = q
+        let filas: Vec<(Chat, Option<String>, Option<String>)> = q
             .query_map([], |r| {
                 let jid: String = r.get(0)?;
                 let tipo = r.get::<_, Option<String>>(8)?.map(|t| Tipo::de_clave(&t));
@@ -646,23 +772,31 @@ impl Historial {
                         marcado: r.get(12)?,
                         fuera: r.get(13)?,
                         resumen,
+                        de: String::new(),
+                        nombra: vec![],
                         ultimo_mio: r.get::<_, Option<bool>>(9)?.unwrap_or(false),
                         ultima_entrega: Entrega::de(r.get::<_, Option<i64>>(10)?.unwrap_or(2)),
                         jid,
                     },
                     r.get(11)?,
+                    r.get(14)?,
                 ))
             })?
             .collect::<Res<_>>()?;
         filas
             .into_iter()
-            .map(|(mut c, autor)| {
+            .map(|(mut c, autor, id)| {
                 if c.nombre.is_empty() {
-                    c.nombre = nombre_de_jid(&c.jid);
+                    c.nombre = self.nombre(&c.jid)?;
+                }
+                if c.resumen.contains('@')
+                    && let Some(id) = id
+                {
+                    c.nombra = self.quienes(&c.jid, &c.resumen, self.dichos(&c.jid, &id)?.as_ref().map(|d| &d.0[..]))?;
                 }
                 if let Some(a) = autor.filter(|a| c.grupo && !c.ultimo_mio && !a.is_empty() && !c.resumen.is_empty()) {
-                    let n = self.nombre(&a)?;
-                    c.resumen = format!("{}: {}", n.split_whitespace().next().unwrap_or(&n), c.resumen);
+                    let n = self.visible(&a)?.unwrap_or_else(|| ANONIMO.into());
+                    c.de = n.split_whitespace().next().unwrap_or(&n).to_owned();
                 }
                 Ok(c)
             })
@@ -716,7 +850,7 @@ impl Historial {
     }
 
     pub fn borra_todo(&self) -> Res<()> {
-        self.db.execute_batch("DELETE FROM mensajes; DELETE FROM chats; DELETE FROM nombres; DELETE FROM alias; DELETE FROM reacciones; DELETE FROM eliminados; DELETE FROM fotos; DELETE FROM ajustes; VACUUM;")
+        self.db.execute_batch("DELETE FROM mensajes; DELETE FROM chats; DELETE FROM nombres; DELETE FROM alias; DELETE FROM reacciones; DELETE FROM eliminados; DELETE FROM fotos; DELETE FROM menciones; DELETE FROM ajustes; VACUUM;")
     }
 
     // ── Importar el IDKChat de Electron ──────────────────────────────────
@@ -854,7 +988,7 @@ fn viejo(cuerpo: &[u8], crudo: Vec<u8>, ahora: i64) -> Option<Viejo> {
     }
     let r = &v["advanced"]["reply"];
     if let Some(id) = r["id"].as_str().filter(|i| !i.is_empty() && c.tipo != Tipo::Eliminado) {
-        c.cita = Some(Cita { id: id.into(), autor: r["participant"].as_str().unwrap_or("").into(), texto: r["preview"].as_str().unwrap_or("").into() });
+        c.cita = Some(Cita { id: id.into(), autor: r["participant"].as_str().unwrap_or("").into(), texto: r["preview"].as_str().unwrap_or("").into(), ..Default::default() });
     }
     c.expira = if caduca > hora { (caduca - hora) as u32 } else { 0 };
     let mio = v["mine"].as_bool().unwrap_or(false);
@@ -958,7 +1092,7 @@ mod pruebas {
         h.elimina(ANA, "B").unwrap();
         let m = h.mensaje(ANA, "B").unwrap().unwrap();
         assert!(m.tipo == Tipo::Eliminado && m.texto.is_empty() && m.reacciones.is_empty());
-        assert!(!h.edita(ANA, "B", "revive").unwrap());
+        assert!(!h.edita(ANA, "B", "revive", &[]).unwrap());
     }
 
     #[test]
@@ -974,6 +1108,88 @@ mod pruebas {
         assert_eq!((c.len(), c[0].jid.as_str(), c[0].hora, c[0].sin_leer), (1, ANA, 10, 1));
         assert_eq!(h.pagina(ANA, None, 9).unwrap().len(), 2);
         assert_eq!(h.canonico(ANA_LID).unwrap(), ANA);
+    }
+
+    /// Una base de una versión anterior, en un archivo aparte.
+    pub(crate) fn de_antes(sql: &str) -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().join("h.db");
+        Connection::open(&r).unwrap().execute_batch(sql).unwrap();
+        (d, r)
+    }
+    const BASES: [&str; 2] = [include_str!("../recursos/base-1.0.0.sql"), include_str!("../recursos/base-noche.sql")];
+
+    #[test]
+    fn abre_las_bases_de_antes_con_sus_menciones() {
+        for sql in BASES {
+            let (_d, r) = de_antes(sql);
+            for _ in 0..2 {
+                let h = Historial::abrir(&r).unwrap();
+                let v = h.pagina("120363@g.us", None, 9).unwrap();
+                let quien = |n: &[Nombrado]| n.iter().map(|n| h.visible(&n.jid).unwrap()).collect::<Vec<_>>();
+                assert_eq!(quien(&v[0].nombra), [Some("꧁𝕬𝖑𝖕𝖍𝖆꧂".to_owned()), Some("Ana García".to_owned())]);
+                assert_eq!(quien(&v[0].cita.as_ref().unwrap().nombra).len(), 1, "también en la cita");
+                assert_eq!(quien(&v[1].nombra), [None], "se sabe que es alguien, pero no quién");
+                let c = h.chats().unwrap();
+                assert_eq!((c.len(), c[0].nombra.len(), c[0].sin_leer), (2, 1, 2));
+                assert_eq!(h.mensaje("573001@s.whatsapp.net", "C").unwrap().unwrap().texto, "qué más");
+            }
+            // Y la de antes puede seguir escribiendo en ella.
+            let v = Connection::open(&r).unwrap();
+            v.execute("UPDATE mensajes SET tipo='eliminado',texto='' WHERE id='A'", []).unwrap();
+            v.execute("DELETE FROM mensajes WHERE id='B'", []).unwrap();
+        }
+    }
+
+    #[test]
+    fn quien_es_cada_mencion() {
+        const G: &str = "120363@g.us";
+        let h = Historial { yo: YO.into(), ..Historial::en_memoria().unwrap() };
+        h.une("9990001112@lid", ANA).unwrap();
+        h.une("77700011122233@lid", YO).unwrap();
+        let mut m = msj(G, "A", 1, "@9990001112 @573001000 @48748013084890 @77700011122233 @573002000");
+        m.contenido.nombra = Some(vec!["9990001112@lid".into(), "48748013084890@lid".into(), "77700011122233@lid".into(), "573002000:4@s.whatsapp.net".into()]);
+        h.guarda(&m).unwrap();
+        let v = h.mensaje(G, "A").unwrap().unwrap().nombra;
+        assert_eq!(v.iter().map(|n| n.num.as_str()).collect::<Vec<_>>(), ["9990001112", "48748013084890", "77700011122233", "573002000"], "el número suelto no es una mención");
+        assert!(v[2].yo && v[2].jid == YO && v[2].escrito() == "77700011122233@lid");
+        assert_eq!(h.visible("48748013084890@lid").unwrap(), None);
+        assert_eq!(h.visible("573002000@s.whatsapp.net").unwrap().unwrap(), "+573002000");
+        // El texto con teléfono y la lista con @lid.
+        assert_eq!(h.quienes(G, "hola @5730019", Some(&["5730019@lid".into()])).unwrap()[0].jid, "5730019@lid");
+        h.une("5730019@lid", "573111222@s.whatsapp.net").unwrap();
+        assert_eq!(h.quienes(G, "hola @573111222", Some(&["5730019@lid".into()])).unwrap()[0].jid, "573111222@s.whatsapp.net");
+        // Al corregir se vuelve a decir a quién nombra, y al borrar se olvida.
+        h.edita(G, "A", "mejor @573002000", &["573002000@s.whatsapp.net".into()]).unwrap();
+        assert_eq!(h.mensaje(G, "A").unwrap().unwrap().nombra.len(), 1);
+        h.elimina(G, "A").unwrap();
+        assert!(h.dichos(G, "A").unwrap().is_none());
+    }
+
+    #[test]
+    fn buscar_un_nombre_encuentra_donde_lo_nombran() {
+        let h = Historial::en_memoria().unwrap();
+        h.une("48748013084890@lid", ANA).unwrap();
+        h.nombra(ANA, "Ana García", Origen::Guardado).unwrap();
+        h.guarda(&msj("120363@g.us", "A", 1, "ven @48748013084890")).unwrap();
+        h.guarda(&msj("120363@g.us", "B", 2, "nada que ver, a@b.co")).unwrap();
+        for q in ["garcía", "@ana", "ana g"] {
+            let v = h.busca(q, None).unwrap();
+            assert_eq!((v.len(), v[0].nombra.len()), (1, 1), "{q}");
+        }
+        assert!(h.busca("%", None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn el_nombre_se_queda_al_saber_el_telefono() {
+        let h = Historial::en_memoria().unwrap();
+        h.nombra(ANA_LID, "anita", Origen::Perfil).unwrap();
+        h.une(ANA_LID, ANA).unwrap();
+        assert_eq!((h.nombre(ANA).unwrap(), h.nombre(ANA_LID).unwrap()), ("anita".into(), "anita".into()));
+        h.nombra("888@lid", "perfil", Origen::Perfil).unwrap();
+        h.nombra("573008@s.whatsapp.net", "Contacto", Origen::Guardado).unwrap();
+        h.une("888@lid", "573008@s.whatsapp.net").unwrap();
+        assert_eq!(h.nombre("888@lid").unwrap(), "Contacto", "manda el contacto");
     }
 
     #[test]
@@ -1065,7 +1281,7 @@ mod pruebas {
         h.marca(ANA, Marca::Fijado, true).unwrap();
         let c = h.chats().unwrap();
         assert_eq!((c[0].nombre.as_str(), c[0].resumen.as_str()), ("Ana García", "Foto"));
-        assert_eq!((c[1].nombre.as_str(), c[1].resumen.as_str()), ("El grupo", "Ana: hola a todos"));
+        assert_eq!((c[1].nombre.as_str(), c[1].de.as_str(), c[1].resumen.as_str()), ("El grupo", "Ana", "hola a todos"));
     }
 
     #[test]

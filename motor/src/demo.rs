@@ -22,6 +22,13 @@ fn persona(i: u32) -> String {
     format!("57300000{i:04}@s.whatsapp.net")
 }
 const GRUPO: &str = "1200000000000001@g.us";
+const PANAS: &str = "1200000000000002@g.us";
+/// De un grupo donde casi nadie se conoce: nombrada con su `@lid`.
+fn lid(i: u32) -> String {
+    format!("4874801308{i:04}@lid")
+}
+/// La que se conoce un rato después de abrir el grupo.
+const TARDE: u32 = 90;
 const NOMBRES: [&str; 24] = [
     "Mora", "Bruno Salas", "Tía Nubia", "Kenji", "Camila R.", "Profe de cálculo", "Santi", "Valentina Ríos", "Domicilios La 14", "Andrés Gym", "Lucía", "Mateo (vecino)",
     "Sara Peña", "Dana", "Óscar", "Julián Díaz", "Nico", "Elena", "Taller de motos", "Paula", "Iván", "Rosa", "Felipe", "Manu",
@@ -109,6 +116,8 @@ impl Demo {
         self.texto(GRUPO, Some(&b), g + 300, "Yo la subo 👍🏽 𝓬𝓸𝓷 𝓮𝓼𝓽𝓲𝓵𝓸 ꧁𝕂𝕖𝕟𝕛𝕚꧂ 🇨🇴👨‍👩‍👧 音楽 ✦ ⚔︎");
         let _ = self.h.pon_sin_leer(GRUPO, 3);
 
+        self.panas(ya - 1400 * 30 * 30);
+
         let m = persona(0);
         let d = ya - 86400;
         self.texto(&m, Some(&m), d, "Oye, ¿al fin viste la película?");
@@ -118,7 +127,7 @@ impl Demo {
         let h = ya - 700;
         let q = self.texto(&m, Some(&m), h, "¿Vamos hoy al mirador? Dicen que hay luna llena");
         self.archivo(&m, Some(&m), h + 8, Tipo::Imagen, "mirador.jpg", &Self::paisaje(900, 1200), Medio { mime: "image/jpeg".into(), ancho: 900, alto: 1200, ..Default::default() }, "");
-        self.pon(&m, None, h + 90, Contenido { texto: "Hágale, paso por ti a las 7".into(), cita: Some(Cita { id: q, autor: m.clone(), texto: "¿Vamos hoy al mirador? Dicen que hay luna llena".into() }), ..Default::default() });
+        self.pon(&m, None, h + 90, Contenido { texto: "Hágale, paso por ti a las 7".into(), cita: Some(Cita { id: q, autor: m.clone(), texto: "¿Vamos hoy al mirador? Dicen que hay luna llena".into(), ..Default::default() }), ..Default::default() });
         self.pon(&m, Some(&m), h + 140, Contenido { tipo: Tipo::Documento, medio: Some(Medio { nombre: "ruta-mirador.pdf".into(), mime: "application/pdf".into(), bytes: 482_133, ..Default::default() }), ..Default::default() });
         self.pon(&m, Some(&m), h + 150, Contenido { tipo: Tipo::Voz, medio: Some(Medio { segundos: 14, mime: "audio/ogg".into(), bytes: 40_000, ..Default::default() }), ..Default::default() });
         let id = self.texto(&m, Some(&m), h + 200, "Lleva chaqueta, allá arriba hace frío. Mira https://es.wikipedia.org/wiki/Mirador");
@@ -150,6 +159,32 @@ impl Demo {
                 Ok(())
             });
         }
+    }
+
+    /// Un grupo con menciones de todas las formas en que llegan.
+    fn panas(&mut self, t: i64) {
+        let _ = self.h.nombra(PANAS, "Los Panas", Origen::Guardado);
+        // Se conocen por contacto (1), por perfil (2) y solo por teléfono (3).
+        for i in [1, 4, 5, 7] {
+            let _ = self.h.une(&lid(i), &persona(i));
+        }
+        let _ = self.h.une(&lid(50), "573005550150@s.whatsapp.net");
+        let _ = self.h.nombra(&lid(51), "꧁𝕬𝖑𝖕𝖍𝖆꧂ *el_original*", Origen::Perfil);
+        let _ = self.h.une(&lid(0), YO);
+        let a = persona(1);
+        let mut n = 0;
+        let mut pon = |d: &mut Self, t0: &str, quienes: &[u32]| {
+            n += 1;
+            let numeros: Vec<String> = quienes.iter().map(|i| lid(*i)).collect();
+            let texto = numeros.iter().fold(t0.to_owned(), |t, j| t.replacen("{}", &format!("@{}", &j[..j.len() - 4]), 1));
+            d.pon(PANAS, Some(&a), t + n * 60, Contenido { texto, nombra: Some(numeros), ..Default::default() })
+        };
+        pon(self, "Hoy juega {} contra {}, y {} pone la cancha", &[4, 50, 51]);
+        pon(self, "Falta confirmar: {}", &[TARDE]);
+        pon(self, "Van {} {} {} {} {} {} {} {} {} {}", &[1, 4, 5, 7, 50, 51, TARDE, 91, 92, 0]);
+        pon(self, "El pedido es el @48748013080099, ese no es nadie", &[]);
+        let id = pon(self, "{} ¿llevas el balón? Pregúntale a {}", &[0, 5]);
+        let _ = self.h.reacciona(PANAS, &id, &a, "⚽");
     }
 
     /// Un chat con uno de cada mensaje raro.
@@ -187,8 +222,15 @@ impl Demo {
         self.tx.manda(Evento::Miembros { chat: g.chat.clone(), quienes: g.gente.iter().filter(|p| !p.yo).map(|p| (p.jid.clone(), p.nombre.clone())).collect() });
         self.tx.manda(Evento::Grupo(Box::new(g.clone())));
     }
+    /// Los nombres de esa gente, como los da el motor de verdad.
+    fn nombra(&self, v: &[Mensaje]) {
+        let jids = v.iter().flat_map(|m| m.nombra.iter().chain(m.cita.iter().flat_map(|c| &c.nombra))).map(|n| n.jid.clone());
+        self.tx.manda(Evento::Nombres(jids.filter_map(|j| Some((j.clone(), self.h.visible(&j).ok()??))).collect()));
+    }
     fn chats(&self) {
         if let Ok(c) = self.h.chats() {
+            let j = c.iter().flat_map(|c| &c.nombra).filter_map(|n| Some((n.jid.clone(), self.h.visible(&n.jid).ok()??)));
+            self.tx.manda(Evento::Nombres(j.collect()));
             self.tx.manda(Evento::Chats(c));
         }
     }
@@ -251,6 +293,11 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                             d.mensaje(chat, &m.id);
                         }
                     }
+                    Orden::Miembros { chat } => {
+                        let _ = d.h.nombra(&lid(TARDE), "Tatiana (tarde)", Origen::Perfil);
+                        d.nombra(&d.h.pagina(chat, None, 60).unwrap_or_default());
+                        d.chats();
+                    }
                     Orden::Escribiendo { chat, si } => {
                         let nombre = d.h.nombre(chat).unwrap_or_default();
                         d.tx.manda(Evento::Escribiendo { chat: chat.clone(), autor: nombre, si: *si });
@@ -260,7 +307,7 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                         let id = d.texto(chat, Some(&quien), ahora(), texto);
                         let _ = d.h.suma_sin_leer(chat);
                         d.mensaje(chat, &id);
-                        tx.manda(Evento::Nuevo { chat: chat.clone(), titulo: d.h.nombre(chat).unwrap_or_default(), texto: texto.clone() });
+                        tx.manda(Evento::Nuevo { chat: chat.clone(), titulo: d.h.nombre(chat).unwrap_or_default(), autor: if chat == GRUPO { d.h.nombre(&quien).unwrap_or_default() } else { String::new() }, texto: texto.clone(), nombra: d.h.mensaje(chat, &id).ok().flatten().map(|m| m.nombra).unwrap_or_default() });
                     }
                     _ => {}
                 }
@@ -283,6 +330,10 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
             Orden::Salir => break,
             Orden::Abrir { chat } | Orden::PedirAlTelefono { chat } => {
                 let v = d.h.pagina(&chat, None, 60).unwrap_or_default();
+                if chat == PANAS {
+                    d.nombra(&v);
+                    luego.push_back((en(1500), Orden::Miembros { chat: chat.clone() }));
+                }
                 let n = (0..NOMBRES.len() as u32).map(|i| (persona(i), NOMBRES[i as usize].to_owned())).chain([(YO.to_owned(), "Tú".to_owned())]).collect();
                 tx.manda(Evento::Nombres(n));
                 tx.manda(Evento::Pagina { chat, hay_mas: v.len() == 60, mensajes: v, anteriores: false });
@@ -291,11 +342,11 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 let v = d.h.pagina(&chat, Some((antes_de.0, &antes_de.1)), 60).unwrap_or_default();
                 tx.manda(Evento::Pagina { chat, hay_mas: v.len() == 60, mensajes: v, anteriores: true });
             }
-            Orden::Texto { chat, texto, cita, .. } => {
-                let cita = cita.and_then(|i| d.h.mensaje(&chat, &i).ok().flatten()).map(|m| Cita { id: m.id, autor: m.autor, texto: if m.texto.is_empty() { m.tipo.resumen().into() } else { m.texto } });
+            Orden::Texto { chat, texto, cita, menciones } => {
+                let cita = cita.and_then(|i| d.h.mensaje(&chat, &i).ok().flatten()).map(|m| Cita { id: m.id, autor: m.autor, texto: if m.texto.is_empty() { m.tipo.resumen().into() } else { m.texto }, dichos: Some(m.nombra.iter().map(Nombrado::escrito).collect()), nombra: vec![] });
                 d.n += 1;
                 let id = format!("DEMO{:06}", d.n);
-                let _ = d.h.guarda(&Nuevo { chat: chat.clone(), id: id.clone(), autor: YO.into(), mio: true, hora: ahora(), entrega: Entrega::Pendiente, contenido: Contenido { texto, cita, ..Default::default() } });
+                let _ = d.h.guarda(&Nuevo { chat: chat.clone(), id: id.clone(), autor: YO.into(), mio: true, hora: ahora(), entrega: Entrega::Pendiente, contenido: Contenido { texto, cita, nombra: Some(menciones), ..Default::default() } });
                 d.mensaje(&chat, &id);
                 for (ms, o) in [
                     (180, Orden::Leido { chat: chat.clone() }),
@@ -309,10 +360,10 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 }
                 luego.make_contiguous().sort_by_key(|x| x.0);
             }
-            Orden::Archivo { chat, ruta, texto, .. } => {
+            Orden::Archivo { chat, ruta, texto, menciones, .. } => {
                 let (a, b) = image::image_dimensions(&ruta).unwrap_or((0, 0));
                 let tipo = if a > 0 { Tipo::Imagen } else { Tipo::Documento };
-                let id = d.pon(&chat, None, ahora(), Contenido { tipo, texto, medio: Some(Medio { ancho: a, alto: b, nombre: ruta.file_name().map(|n| n.to_string_lossy().into()).unwrap_or_default(), ..Default::default() }), ..Default::default() });
+                let id = d.pon(&chat, None, ahora(), Contenido { tipo, texto, nombra: Some(menciones), medio: Some(Medio { ancho: a, alto: b, nombre: ruta.file_name().map(|n| n.to_string_lossy().into()).unwrap_or_default(), ..Default::default() }), ..Default::default() });
                 let _ = d.h.pon_archivo(&chat, &id, &ruta);
                 d.mensaje(&chat, &id);
             }
@@ -351,8 +402,8 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 let _ = d.h.pon_archivo(&chat, &id, &ruta);
                 d.mensaje(&chat, &id);
             }
-            Orden::Editar { chat, id, texto, .. } => {
-                let _ = d.h.edita(&chat, &id, &texto);
+            Orden::Editar { chat, id, texto, menciones } => {
+                let _ = d.h.edita(&chat, &id, &texto, &menciones);
                 d.mensaje(&chat, &id);
             }
             Orden::Reenviar { chat, id, a } => {
@@ -408,7 +459,7 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                     (Some(b), None) => b.texto.clone(),
                     _ => continue,
                 };
-                let cita = Some(Cita { id, autor: m.autor, texto: m.texto });
+                let cita = Some(Cita { id, autor: m.autor, texto: m.texto, ..Default::default() });
                 let id = d.pon(&chat, None, ahora(), Contenido { texto, cita, ..Default::default() });
                 d.mensaje(&chat, &id);
             }

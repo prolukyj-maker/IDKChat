@@ -15,7 +15,7 @@ pub enum Decodificado {
     /// El autor borró otro mensaje.
     Elimina { id: String },
     /// El autor cambió el texto de otro mensaje.
-    Edita { id: String, texto: String },
+    Edita { id: String, texto: String, nombra: Vec<String> },
     /// Emoji vacío = quitó su reacción.
     Reacciona { id: String, emoji: String },
     /// Un voto cifrado en una encuesta; `hora` en milisegundos.
@@ -42,6 +42,10 @@ pub struct Contenido {
     /// secreto de una encuesta, una página HTML, o lo necesario para bajar
     /// algo de una sola vista, que nunca llega a la base.
     pub reserva: Vec<u8>,
+    /// Los JID que el mensaje dice nombrar. `None`: no se sabe.
+    pub nombra: Option<Vec<String>>,
+    /// Nombra a todo el grupo.
+    pub a_todos: bool,
 }
 
 fn limpio(t: Option<&str>) -> String {
@@ -69,7 +73,7 @@ pub fn decodifica(m: &wa::Message) -> Decodificado {
             (_, Some(id)) if p.edited_message.is_set() => {
                 let nuevo = p.edited_message.as_option().expect("comprobado arriba");
                 let texto = primero([nuevo.text_content(), nuevo.get_caption()]);
-                if texto.is_empty() { Decodificado::Nada } else { Decodificado::Edita { id, texto } }
+                if texto.is_empty() { Decodificado::Nada } else { Decodificado::Edita { id, texto, nombra: nuevo.context_info().map(|x| x.mentioned_jid.clone()).unwrap_or_default() } }
             }
             _ => Decodificado::Nada,
         };
@@ -103,26 +107,43 @@ pub fn decodifica(m: &wa::Message) -> Decodificado {
         let reserva = if clave.iter().any(Option::is_some) { c.crudo } else { vec![] };
         c = Contenido { tipo: Tipo::UnaVez, expira: c.expira, extra, reserva, ..Default::default() };
     }
-    c.cita = m.context_info().and_then(cita);
+    let x = m.context_info();
+    c.cita = x.and_then(cita);
+    c.nombra = Some(x.map(|x| x.mentioned_jid.clone()).unwrap_or_default());
+    c.a_todos = x.is_some_and(|x| x.non_jid_mentions.unwrap_or(0) > 0);
     Decodificado::Contenido(Box::new(c))
 }
 
 fn cita(x: &wa::ContextInfo) -> Option<Cita> {
     let id = x.stanza_id.clone().filter(|i| !i.is_empty())?;
-    let texto = match x.quoted_message.as_option().map(decodifica) {
-        Some(Decodificado::Contenido(c)) if !c.texto.is_empty() => c.texto,
-        Some(Decodificado::Contenido(c)) => c.tipo.resumen().to_owned(),
-        _ => String::new(),
+    let (texto, dichos) = match x.quoted_message.as_option().map(decodifica) {
+        // Muchos teléfonos citan solo el texto, sin decir a quién nombra: con
+        // una lista vacía no se puede afirmar que no nombre a nadie.
+        Some(Decodificado::Contenido(c)) if !c.texto.is_empty() => (c.texto, c.nombra.filter(|n| !n.is_empty())),
+        Some(Decodificado::Contenido(c)) => (c.tipo.resumen().to_owned(), None),
+        _ => (String::new(), None),
     };
-    Some(Cita { id, autor: x.participant.clone().unwrap_or_default(), texto: recorta(&texto, 280) })
+    Some(Cita { id, autor: x.participant.clone().unwrap_or_default(), texto: recorta(&texto, 280), dichos, nombra: vec![] })
 }
 
-/// Corta por caracteres, nunca a mitad de uno.
+/// Corta por caracteres, nunca a mitad de uno ni de una mención: media
+/// identidad ya no se podría cambiar por el nombre.
 pub fn recorta(t: &str, max: usize) -> String {
-    match t.char_indices().nth(max) {
-        Some((i, _)) => format!("{}…", t[..i].trim_end()),
-        None => t.to_owned(),
+    let Some((i, sigue)) = t.char_indices().nth(max) else { return t.to_owned() };
+    let mut a = &t[..i];
+    let sin = a.trim_end_matches(|c: char| c.is_ascii_digit());
+    if sigue.is_ascii_digit() && sin.ends_with('@') {
+        a = &sin[..sin.len() - 1];
     }
+    format!("{}…", a.trim_end())
+}
+
+/// Teléfonos o identidades nombradas con @ en un texto.
+pub fn nombrados(t: &str) -> impl Iterator<Item = &str> {
+    t.split('@').skip(1).filter_map(|p| {
+        let n = p.find(|c: char| !c.is_ascii_digit()).unwrap_or(p.len());
+        (n >= 7).then(|| &p[..n])
+    })
 }
 
 /// ¿Trae algo que una persona esperaría ver? Las claves de grupo y avisos
@@ -339,7 +360,7 @@ mod pruebas {
         p.edited_message = MessageField::some(texto("corregido"));
         let mut m = wa::Message::default();
         m.protocol_message = MessageField::some(p);
-        assert_eq!(decodifica(&m), Decodificado::Edita { id: "C".into(), texto: "corregido".into() });
+        assert_eq!(decodifica(&m), Decodificado::Edita { id: "C".into(), texto: "corregido".into(), nombra: vec![] });
     }
 
     #[test]
@@ -351,6 +372,19 @@ mod pruebas {
     fn recorta_sin_partir_caracteres() {
         assert_eq!(recorta("ñandú corre", 5), "ñandú…");
         assert_eq!(recorta("corto", 9), "corto");
+        assert_eq!(recorta("hola @48748013084890 ven", 12), "hola…", "ni a mitad de una mención");
+        assert_eq!(recorta("hola @48748013084890 ven", 20), "hola @48748013084890…");
+    }
+
+    #[test]
+    fn reconoce_a_quien_se_nombra() {
+        assert_eq!(nombrados("hola @573001112233, y @12 o a@b.com @999888777").collect::<Vec<_>>(), ["573001112233", "999888777"]);
+        let mut x = wa::ContextInfo::default();
+        x.mentioned_jid = vec!["999888777@lid".into()];
+        x.non_jid_mentions = Some(1);
+        let c = como(&wa::Message::text_with_context("@999888777 ven", x));
+        assert_eq!((c.nombra, c.a_todos), (Some(vec!["999888777@lid".to_owned()]), true));
+        assert_eq!(como(&texto("@999888777")).nombra, Some(vec![]), "se sabe que no nombra a nadie");
     }
 
     fn waproto_decodifica(b: &[u8]) -> wa::Message {

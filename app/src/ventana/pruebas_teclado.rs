@@ -78,6 +78,54 @@ fn elige(h: &mut Banco, f: impl Fn(&Mensaje) -> bool) {
 }
 
 #[test]
+fn las_menciones_se_leen() {
+    const PANAS: &str = "1200000000000002@g.us";
+    for modo in [Modo::Tinta, Modo::Papel] {
+        let mut h = abre([1080.0, 720.0], modo);
+        let visto = |v: &Ventana, q: &str| v.charla.filas.iter().find(|f| f.m.texto.starts_with(q)).map(|f| Nombres(&v.nombres).plano(&f.m.texto, &f.m.nombra)).unwrap();
+        con_chat(&mut h, PANAS);
+        h.run_steps(3);
+        assert_eq!(visto(h.state(), "Hoy"), "Hoy juega @Camila R. contra @+573005550150, y @꧁𝕬𝖑𝖕𝖍𝖆꧂ *el_original* pone la cancha");
+        assert_eq!(visto(h.state(), "Falta"), "Falta confirmar: @Participante");
+        assert_eq!(visto(h.state(), "El pedido"), "El pedido es el @48748013080099, ese no es nadie", "un número suelto se queda igual");
+        captura(&mut h, &format!("menciones-antes-{modo:?}").to_lowercase());
+        // El nombre llega tarde y lo que está a la vista cambia solo.
+        hasta(&mut h, "se averigua", |v| visto(v, "Falta") == "Falta confirmar: @Tatiana (tarde)");
+        assert_eq!(visto(h.state(), "Van").matches('@').count(), 10);
+        assert!(visto(h.state(), "Van").ends_with("@Tatiana (tarde) @Participante @Participante @Tú"));
+        captura(&mut h, &format!("menciones-{modo:?}").to_lowercase());
+        // Tocar una mención ofrece qué hacer con esa persona.
+        let p = pos2(715.0, 608.0);
+        h.event(egui::Event::PointerMoved(p));
+        h.run_steps(2);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(3);
+        assert_eq!(h.state().quien.as_ref().map(|q| q.2.as_str()), Some("Profe de cálculo"));
+        captura(&mut h, &format!("menciones-menu-{modo:?}").to_lowercase());
+        h.get_by_label("Nombrar aquí").click();
+        h.run_steps(3);
+        assert_eq!((h.state().texto.as_str(), h.state().quien.is_none()), ("@Profe de cálculo ", true));
+        // Al copiar, los nombres; las marcas de formato siguen.
+        elige(&mut h, |m| m.texto.starts_with("Falta"));
+        let i = h.state().elegido().unwrap();
+        let t = h.state().charla.filas[i].m.texto.clone();
+        let ctx = h.ctx.clone();
+        h.state_mut().haz(&ctx, i, Accion::Copiar(t));
+        h.step();
+        let copiado = h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "Falta confirmar: @Tatiana (tarde)"));
+        assert!(copiado, "se copia el nombre");
+        // Con el teclado, sus opciones están en el menú del mensaje.
+        let mut c = Comandos::default();
+        c.pagina = super::teclado::Pagina::Mensaje;
+        let e = h.state().entradas(&c);
+        assert!(e.iter().any(|e| e.titulo == "Escribirle a Tatiana (tarde)") && e.iter().any(|e| e.titulo == "Nombrar a Tatiana (tarde)"));
+    }
+}
+
+#[test]
 fn de_la_lista_al_chat_y_a_enviar() {
     let mut h = abre([1080.0, 720.0], Modo::Tinta);
     // Recién abierta, las flechas ya mueven la lista.

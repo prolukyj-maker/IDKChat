@@ -39,6 +39,22 @@ const CABECERA: f32 = 62.0;
 /// Por debajo de este ancho se ve la lista o la conversación, no ambas.
 const ANGOSTA: f32 = 720.0;
 /// Mensajes que se conservan cargados al volver al final.
+const QUIEN: &str = "quien es";
+/// Lo que se puede hacer con alguien de un grupo: devuelve cuál se eligió.
+fn menu_persona(ui: &mut Ui, n: &str) -> Option<usize> {
+    let mut v = None;
+    ui.set_min_width(180.0);
+    ui.label(egui::RichText::new(n).font(tema::fuerte(13.0)));
+    ui.separator();
+    for (k, t) in ["Ver la foto", "Escribirle", "Nombrar aquí"].into_iter().enumerate() {
+        if ui.add(egui::Button::selectable(false, t).min_size(vec2(180.0, 28.0))).clicked() {
+            v = Some(k);
+            ui.close();
+        }
+    }
+    v
+}
+
 const CARGADOS: usize = 240;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -111,6 +127,8 @@ pub struct Ventana {
     editando: Option<String>,
     /// Personas nombradas con @ en lo que se escribe: (como se ve, JID).
     menciones: Vec<(String, String)>,
+    /// La mención que se tocó: dónde, quién es y cómo se llama.
+    quien: Option<(egui::Pos2, String, String)>,
     mencion_elegida: usize,
     miembros: HashMap<String, Vec<(String, String)>>,
     portapapeles: Portapapeles,
@@ -260,6 +278,7 @@ impl Ventana {
             foto_grande: None,
             editando: None,
             menciones: vec![],
+            quien: None,
             mencion_elegida: 0,
             miembros: HashMap::new(),
             motor: m.motor,
@@ -367,15 +386,18 @@ impl Ventana {
                     self.chats = c;
                     self.cuenta_sin_leer(ctx);
                 }
-                Evento::Nuevo { chat, titulo, texto } => {
+                Evento::Nuevo { chat, titulo, autor, texto, nombra } => {
                     if self.aj.avisar && !(self.foco && self.charla.jid == chat) {
                         let foto = self.fotos.get(&chat).cloned();
-                        self.notifica.manda(&self.aj, Recibido { chat, titulo, texto: Nombres(&self.nombres).plano(&texto) }, foto);
+                        self.notifica.manda(&self.aj, Recibido { chat, titulo, texto: Nombres(&self.nombres).aviso(&autor, &texto, &nombra) }, foto);
                     }
                 }
                 Evento::Contactos(v) => self.contactos = v,
                 Evento::Stickers(v) => self.selector.stickers = v,
                 Evento::Miembros { chat, quienes } => {
+                    // Sirven también para las menciones. A quien el grupo no
+                    // le conoce ni el teléfono no se le pone nombre.
+                    self.aprende(quienes.iter().filter(|(j, n)| !j.ends_with("@lid") || *n != idkchat_motor::nombre_de_jid(j)).cloned().collect());
                     self.miembros.insert(chat, quienes);
                 }
                 Evento::Grupo(g) => {
@@ -412,15 +434,7 @@ impl Ventana {
                     (c.hay_despues, c.cargando, c.quieto) = (hay_mas, false, true);
                     self.ordena();
                 }
-                Evento::Nombres(v) => {
-                    let mut cambio = false;
-                    for (j, n) in v {
-                        cambio |= self.nombres.insert(j, n.clone()).is_some_and(|v| v != n);
-                    }
-                    if cambio {
-                        self.charla.filas.iter_mut().for_each(Fila::cambia);
-                    }
-                }
+                Evento::Nombres(v) => self.aprende(v),
                 Evento::Pagina { chat, mensajes, anteriores, hay_mas } if chat == self.charla.jid => self.pagina(mensajes, anteriores, hay_mas),
                 Evento::Mensaje(m) if m.chat == self.charla.jid => self.mensaje(*m),
                 Evento::Quitado { chat, id } if chat == self.charla.jid => {
@@ -954,7 +968,7 @@ impl Ventana {
                 burbuja::pinta_entrega(p, pos2(x, y + 9.0), c.ultima_entrega, tenue, tinta);
                 x += 20.0;
             }
-            (Nombres(&self.nombres).plano(&c.resumen).replace('\n', " "), resalta)
+            (Nombres(&self.nombres).aviso(&c.de, &c.resumen, &c.nombra).replace('\n', " "), resalta)
         };
         let g = corta(&t, if fuerte { tema::fuerte(13.0) } else { tema::normal(13.0) }, fin - x);
         p.galley(pos2(x, y), g, if fuerte { tinta } else { tenue });
@@ -1184,16 +1198,22 @@ impl Ventana {
                 self.avatar(ui, donde, burbuja::RADIO_FOTO, &autor, &n, false);
                 let rc = ui.interact(Rect::from_center_size(donde, vec2(32.0, 32.0)), ui.scope_id().with(("cara", i, &autor)), Sense::click()).on_hover_text(&n).on_hover_cursor(egui::CursorIcon::PointingHand);
                 egui::Popup::menu(&rc).show(|ui| {
-                    ui.set_min_width(180.0);
-                    ui.label(egui::RichText::new(&n).font(tema::fuerte(13.0)));
-                    ui.separator();
-                    for (k, t) in ["Ver la foto", "Escribirle", "Nombrar aquí"].into_iter().enumerate() {
-                        if ui.add(egui::Button::selectable(false, t).min_size(vec2(180.0, 28.0))).clicked() {
-                            cara = Some((k, autor.clone(), n.clone()));
-                            ui.close();
-                        }
+                    if let Some(k) = menu_persona(ui, &n) {
+                        cara = Some((k, autor.clone(), n.clone()));
                     }
                 });
+            }
+            // El mismo menú, para quien se nombra en un mensaje.
+            if let Some((p, j, n)) = &self.quien {
+                let id = egui::Id::unique(QUIEN);
+                let abierto = egui::Popup::new(id, ui.ctx().clone(), *p, ui.layer_id()).kind(egui::PopupKind::Menu).open_memory(None).show(|ui| {
+                    if let Some(k) = menu_persona(ui, n) {
+                        cara = Some((k, j.clone(), n.clone()));
+                    }
+                });
+                if abierto.is_none() {
+                    self.quien = None;
+                }
             }
         });
         let off = sal.state.clamped_offset().y;
@@ -1257,6 +1277,20 @@ impl Ventana {
         }
     }
 
+    /// Nombres nuevos: lo que está a la vista se vuelve a escribir.
+    fn aprende(&mut self, v: Vec<(String, String)>) {
+        let mut cambio = false;
+        for (j, n) in v {
+            if self.nombres.get(&j) != Some(&n) {
+                self.nombres.insert(j, n);
+                cambio = true;
+            }
+        }
+        if cambio {
+            self.charla.filas.iter_mut().for_each(Fila::cambia);
+        }
+    }
+
     fn ultimo_desplazamiento(&self, ui: &Ui) -> f32 {
         ui.data(|d| d.get_temp::<f32>(egui::Id::unique("desplazamiento"))).unwrap_or(0.0)
     }
@@ -1301,6 +1335,12 @@ impl Ventana {
             Accion::Html => self.motor.manda(Orden::Html { chat, id }),
             Accion::AbrirUnaVez => {
                 self.pregunta = Some(Pregunta { titulo: "¿Abrirlo ahora?".into(), texto: "Solo se puede ver una vez. A quien lo mandó le aparecerá que lo abriste, y no se guarda.".into(), boton: "Abrir", orden: Orden::AbrirUnaVez { chat, id } });
+            }
+            Accion::Quien(num) => {
+                if let (Some(n), Some(p)) = (m.nombra.iter().find(|n| n.num == num), ctx.pointer_latest_pos()) {
+                    self.quien = Some((p, n.jid.clone(), Nombres(&self.nombres).llama(n)));
+                    egui::Popup::open_id(ctx, egui::Id::unique(QUIEN));
+                }
             }
             Accion::Escribirle(numero) => self.motor.manda(Orden::NuevoChat { numero }),
             Accion::Hoja(h) => {
@@ -1349,6 +1389,7 @@ impl Ventana {
                 self.cita = Some(m);
                 self.enfocar = true;
             }
+            Accion::Copiar(t) if t == m.texto => ctx.copy_text(Nombres(&self.nombres).copia(&t, &m.nombra)),
             Accion::Copiar(t) => ctx.copy_text(t),
             Accion::Reaccionar(emoji) => self.motor.manda(Orden::Reaccionar { chat, id, emoji }),
             // Lo que nunca salió se descarta sin más.
@@ -1392,7 +1433,7 @@ impl Ventana {
             let quien = if m.mio { "Tú".to_owned() } else { Nombres(&self.nombres).de(&m.autor) };
             let p = ui.painter().with_clip_rect(Rect::from_min_max(b.min, b.max - vec2(40.0, 0.0)));
             p.text(b.min + vec2(13.0, 3.0), Align2::LEFT_TOP, format!("Respondes a {quien}"), tema::fuerte(12.5), pal.texto);
-            let t = if m.texto.is_empty() { m.tipo.resumen().to_owned() } else { Nombres(&self.nombres).plano(&m.texto).replace('\n', " ") };
+            let t = if m.texto.is_empty() { m.tipo.resumen().to_owned() } else { Nombres(&self.nombres).plano(&m.texto, &m.nombra).replace('\n', " ") };
             p.text(b.min + vec2(13.0, 21.0), Align2::LEFT_TOP, t, tema::normal(12.5), pal.tenue);
             if aspa(ui, b.right_center() - vec2(14.0, 0.0), "sin cita", pal) {
                 self.cita = None;

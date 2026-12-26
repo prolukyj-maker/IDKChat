@@ -130,11 +130,36 @@ pub struct Medio {
     pub onda: Vec<u8>,
 }
 
+/// Cómo se le dice a quien no se conoce: nunca con su `@lid`, que parece un
+/// teléfono y no lo es.
+pub const ANONIMO: &str = "Participante";
+
+/// Alguien nombrado con @ en un texto.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Nombrado {
+    /// Los dígitos que van tras la @, tal como están en el texto.
+    pub num: String,
+    /// Quién es. Con teléfono si se conoce; si no, su `@lid`.
+    pub jid: String,
+    pub yo: bool,
+}
+impl Nombrado {
+    /// Su JID con la misma identidad que lleva el texto: es lo que WhatsApp
+    /// espera al mandarlo otra vez.
+    pub fn escrito(&self) -> String {
+        if self.jid.split(['@', ':']).next() == Some(self.num.as_str()) { self.jid.clone() } else { format!("{}@lid", self.num) }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cita {
     pub id: String,
     pub autor: String,
     pub texto: String,
+    /// A quién nombra, como lo dijo WhatsApp. `None`: se guardó sin ese dato.
+    pub dichos: Option<Vec<String>>,
+    /// Lo mismo, ya sabiendo quién es quién.
+    pub nombra: Vec<Nombrado>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -163,6 +188,10 @@ pub struct Mensaje {
     /// El que puse yo; vacío si ninguno.
     pub mi_reaccion: String,
     pub extra: Extra,
+    /// Las menciones del texto. Un número con @ que no esté aquí no lo es.
+    pub nombra: Vec<Nombrado>,
+    /// Nombra a todo el grupo.
+    pub a_todos: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -171,7 +200,10 @@ pub struct Chat {
     pub nombre: String,
     pub grupo: bool,
     pub hora: i64,
+    /// En un grupo, quién escribió lo último, si no fui yo.
+    pub de: String,
     pub resumen: String,
+    pub nombra: Vec<Nombrado>,
     pub ultimo_mio: bool,
     pub ultima_entrega: Entrega,
     pub sin_leer: u32,
@@ -291,7 +323,7 @@ pub enum Orden {
     PedirAlTelefono { chat: String },
     /// `menciones`: JID de las personas nombradas con @ en el texto.
     Texto { chat: String, texto: String, cita: Option<String>, menciones: Vec<String> },
-    Archivo { chat: String, ruta: PathBuf, texto: String, cita: Option<String> },
+    Archivo { chat: String, ruta: PathBuf, texto: String, cita: Option<String>, menciones: Vec<String> },
     /// Una grabación en Ogg/Opus.
     Voz { chat: String, ruta: PathBuf, segundos: u32, onda: Vec<u8>, cita: Option<String> },
     Sticker { chat: String, ruta: PathBuf, cita: Option<String> },
@@ -351,7 +383,8 @@ pub enum Evento {
     /// Mensaje nuevo o versión nueva de uno que ya estaba.
     Mensaje(Box<Mensaje>),
     /// Acaba de llegar algo que vale la pena avisar.
-    Nuevo { chat: String, titulo: String, texto: String },
+    /// `autor`: quién escribe, solo en los grupos.
+    Nuevo { chat: String, titulo: String, autor: String, texto: String, nombra: Vec<Nombrado> },
     /// Una página más nueva que lo cargado.
     Despues { chat: String, mensajes: Vec<Mensaje>, hay_mas: bool },
     /// Respuesta a `AbrirEn`: `hay_despues` si no llega hasta el final.
@@ -370,6 +403,8 @@ pub enum Evento {
     Stickers(Vec<PathBuf>),
     FotoGrande { jid: String, archivo: PathBuf },
     Quitado { chat: String, id: String },
+    /// Cómo se llama cada quien. Solo trae a quien se conoce, aunque sea por
+    /// su teléfono: de los demás no se dice nada.
     Nombres(Vec<(String, String)>),
     Descargado { chat: String, id: String, archivo: PathBuf },
     DescargaFallida { chat: String, id: String, motivo: String },

@@ -8,8 +8,9 @@ use crate::decodifica::{Decodificado, contesta, contesta_lista, decodifica, reco
 use crate::especial::{Extra, Hace, UnaVez};
 use crate::historial::{FUERA, Historial, Marca, NO_LEIDO, Nuevo, Origen};
 use crate::modelo::*;
+use std::cell::RefCell;
 use crate::{Emisor, ahora, chat_admitido, externo};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,7 +44,9 @@ enum Interno {
     ChatNuevo { jid: String, lid: Option<String> },
     /// Un mensaje propio que WhatsApp confirmó borrado.
     Borrado { chat: String, id: String },
-    Editado { chat: String, id: String, texto: String },
+    Editado { chat: String, id: String, texto: String, menciones: Vec<String> },
+    /// Lo que la librería sabía de unas identidades: (lid, teléfono).
+    Parejas { pares: Vec<(String, String)>, chats: Vec<String> },
     Asuntos(Vec<(String, String)>),
     Aviso(String),
     ReaccionFallida { chat: String, id: String },
@@ -208,6 +211,9 @@ async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiv
         fotos: Arc::new(Semaphore::new(3)),
         en_curso: HashSet::new(),
         por_leer: VecDeque::new(),
+        sin_nombre: Default::default(),
+        preguntados: Default::default(),
+        turno: Arc::new(Semaphore::new(1)),
     };
     n.reconoce()?;
     tx.manda(Evento::Conexion(if n.h.is_some() { Conexion::Conectando } else { Conexion::SinVincular { qr: None } }));
@@ -284,7 +290,8 @@ async fn envia_uno(cli: &Arc<Client>, e: Envio) -> Result<Option<Vec<u8>>, Strin
         }
     };
     if let Some(x) = e.cita {
-        m.set_context_info(*x);
+        let junto = junta(m.context_info(), *x);
+        m.set_context_info(junto);
     }
     let mut op = SendOptions::default().with_message_id(MessageId::new(&e.id).map_err(|e| e.to_string())?);
     if e.temporal > 0 {
@@ -292,6 +299,20 @@ async fn envia_uno(cli: &Arc<Client>, e: Envio) -> Result<Option<Vec<u8>>, Strin
     }
     cli.send(SendRequest::new(&e.destino, m).with_options(op)).await.map_err(|e| e.to_string())?;
     Ok(crudo)
+}
+
+/// Lo que ya decía el mensaje (si es reenviado, a quién nombra) más la cita.
+fn junta(tenia: Option<&wa::ContextInfo>, x: wa::ContextInfo) -> wa::ContextInfo {
+    let mut j = tenia.cloned().unwrap_or_default();
+    if x.stanza_id.is_some() {
+        (j.stanza_id, j.participant, j.quoted_message) = (x.stanza_id, x.participant, x.quoted_message);
+    }
+    for m in x.mentioned_jid {
+        if !j.mentioned_jid.contains(&m) {
+            j.mentioned_jid.push(m);
+        }
+    }
+    j
 }
 
 fn mime_de(ruta: &Path) -> &'static str {
@@ -716,7 +737,17 @@ struct Nucleo {
     fotos: Arc<Semaphore>,
     en_curso: HashSet<String>,
     por_leer: VecDeque<String>,
+    /// Identidades que están a la vista y de las que no se sabe nada, con el
+    /// chat donde salieron.
+    sin_nombre: RefCell<HashMap<String, String>>,
+    /// Personas y grupos por los que ya se preguntó: una vez basta.
+    preguntados: RefCell<HashSet<String>>,
+    /// Las consultas por nombres van de a una y con pausa.
+    turno: Arc<Semaphore>,
 }
+
+/// Lo que se espera antes de preguntarle a WhatsApp por la gente de un grupo.
+const PAUSA_NOMBRES: Duration = Duration::from_secs(3);
 
 type Db<T = ()> = rusqlite::Result<T>;
 
@@ -770,7 +801,14 @@ impl Nucleo {
         self.chats_sucios = false;
         if let Some(h) = &self.h {
             match h.chats() {
-                Ok(c) => self.tx.manda(Evento::Chats(c)),
+                Ok(c) => {
+                    // Los resúmenes también nombran gente.
+                    let v = c.iter().flat_map(|c| c.nombra.iter().map(|n| (n.jid.clone(), c.jid.clone()))).collect();
+                    if let Err(e) = self.dice_nombres(v) {
+                        log::error!("nombres: {e}");
+                    }
+                    self.tx.manda(Evento::Chats(c));
+                }
                 Err(e) => log::error!("chats: {e}"),
             }
         }
@@ -866,10 +904,10 @@ impl Nucleo {
                 if texto.is_empty() {
                     return Ok(());
                 }
-                let c = crate::decodifica::Contenido { tipo: Tipo::Texto, texto: texto.clone(), ..Default::default() };
+                let c = crate::decodifica::Contenido { tipo: Tipo::Texto, texto: texto.clone(), nombra: Some(menciones.clone()), ..Default::default() };
                 self.nuevo_envio(chat, c, None, Que::Listo(Box::new(con_menciones(texto, menciones))), cita)?;
             }
-            Orden::Archivo { chat, ruta, texto, cita } => {
+            Orden::Archivo { chat, ruta, texto, cita, menciones } => {
                 let peso = std::fs::metadata(&ruta).map(|m| m.len()).unwrap_or(0);
                 if peso == 0 || peso > TOPE_ARCHIVO {
                     self.tx.manda(Evento::Aviso(if peso == 0 { "Ese archivo está vacío o no se puede leer".into() } else { "El archivo pasa de 64 MB".into() }));
@@ -887,6 +925,7 @@ impl Nucleo {
                         bytes: peso,
                         ..Default::default()
                     }),
+                    nombra: Some(menciones),
                     ..Default::default()
                 };
                 self.nuevo_envio(chat, c, Some(ruta.clone()), Que::Subir { ruta, texto: texto.trim().to_owned(), como: Como::Archivo }, cita)?;
@@ -976,11 +1015,12 @@ impl Nucleo {
             (_, true) => m.tipo.resumen().to_owned(),
             _ => recorta(&m.texto, 1000),
         };
+        let nombra: Vec<String> = if m.caduca > 0 { vec![] } else { m.nombra.iter().map(Nombrado::escrito).collect() };
         let mut x = wa::ContextInfo::default();
         x.stanza_id = Some(id.clone());
         x.participant = Some(m.autor.clone());
-        x.quoted_message = MessageField::some(wa::Message::text(previa.clone()));
-        Ok(Some((Cita { id, autor: m.autor, texto: recorta(&previa, 280) }, x)))
+        x.quoted_message = MessageField::some(con_menciones(previa.clone(), nombra.clone()));
+        Ok(Some((Cita { id, autor: m.autor, texto: recorta(&previa, 280), dichos: Some(nombra), nombra: vec![] }, x)))
     }
 
     fn nuevo_envio(&mut self, chat: String, mut c: crate::decodifica::Contenido, archivo: Option<PathBuf>, que: Que, cita: Option<String>) -> Db {
@@ -991,12 +1031,14 @@ impl Nucleo {
         let temporal = h.temporal(&chat)?;
         c.expira = temporal;
         c.cita = cita.as_ref().map(|c| c.0.clone());
+        // Lo que nombra el texto va en el mismo sitio que la cita.
+        let nombra = c.nombra.clone().unwrap_or_default();
         h.guarda(&Nuevo { chat: chat.clone(), id: id.clone(), autor: self.yo.clone(), mio: true, hora: ahora(), entrega: Entrega::Pendiente, contenido: c })?;
         if let Some(a) = &archivo {
             h.pon_archivo(&chat, &id, a)?;
         }
         self.manda_mensaje(&chat, &id)?;
-        let _ = self.etx.send(Envio { chat, id, destino, que, cita: cita.map(|c| Box::new(c.1)), temporal });
+        let _ = self.etx.send(Envio { chat, id, destino, que, cita: con_quien(cita.map(|c| c.1), nombra), temporal });
         Ok(())
     }
 
@@ -1024,7 +1066,8 @@ impl Nucleo {
             return Ok(());
         }
         let temporal = h.temporal(chat)?;
-        let cita = self.cita(chat, m.cita.map(|c| c.id))?.map(|c| Box::new(c.1));
+        let nombra = m.nombra.iter().map(Nombrado::escrito).collect();
+        let cita = con_quien(self.cita(chat, m.cita.map(|c| c.id))?.map(|c| c.1), nombra);
         if let Some(destino) = self.destino(chat)? {
             // El mismo identificador: si el primero sí había llegado, WhatsApp
             // lo reconoce y no sale repetido.
@@ -1262,6 +1305,7 @@ impl Nucleo {
             return Ok(());
         }
         let Ok(j) = chat.parse::<Jid>() else { return Ok(()) };
+        self.preguntados.borrow_mut().insert(chat.clone());
         let (cli, itx) = (self.cli.clone(), self.itx.clone());
         tokio::spawn(async move {
             match cli.groups().fetch_metadata(&j).await {
@@ -1336,11 +1380,11 @@ impl Nucleo {
         tokio::spawn(async move {
             let r = async {
                 let r = MessageRef::new(&j, MessageId::new(&id).map_err(|e| e.to_string())?, None, true).map_err(|e| e.to_string())?;
-                cli.edit_message(EditRequest::new(r, con_menciones(texto.clone(), menciones))).await.map_err(|e| e.to_string())
+                cli.edit_message(EditRequest::new(r, con_menciones(texto.clone(), menciones.clone()))).await.map_err(|e| e.to_string())
             }
             .await;
             let _ = itx.send(match r {
-                Ok(_) => Interno::Editado { chat, id, texto },
+                Ok(_) => Interno::Editado { chat, id, texto, menciones },
                 Err(e) => Interno::Aviso(format!("No se pudo editar: {e}")),
             });
         });
@@ -1367,7 +1411,7 @@ impl Nucleo {
         let tipo = if base.text_content().is_some() { Tipo::Texto } else { m.tipo };
         let extra = if tipo == Tipo::Texto { Extra::Nada } else { m.extra.clone() };
         for d in a.into_iter().take(10) {
-            let c = crate::decodifica::Contenido { tipo, texto: m.texto.clone(), medio: m.medio.clone(), mini: m.mini.clone(), crudo: h_crudo(&base, tipo), extra: extra.clone(), ..Default::default() };
+            let c = crate::decodifica::Contenido { tipo, texto: m.texto.clone(), medio: m.medio.clone(), mini: m.mini.clone(), crudo: h_crudo(&base, tipo), extra: extra.clone(), nombra: Some(m.nombra.iter().map(Nombrado::escrito).collect()), ..Default::default() };
             self.nuevo_envio(d, c, m.archivo.clone(), Que::Listo(Box::new(base.clone())), None)?;
         }
         Ok(())
@@ -1489,26 +1533,134 @@ impl Nucleo {
         Ok(())
     }
 
+    /// Cómo se llama toda la gente de esos mensajes: quien escribe, a quien
+    /// se cita y a quien se nombra.
     fn manda_nombres(&self, v: &[Mensaje]) -> Db {
+        let mut q = vec![];
+        for m in v {
+            let cita = m.cita.as_ref();
+            let quienes = [Some(&m.autor), cita.map(|c| &c.autor)].into_iter().flatten().filter(|j| !j.is_empty());
+            let quienes = quienes.chain(m.nombra.iter().chain(cita.iter().flat_map(|c| &c.nombra)).map(|n| &n.jid));
+            q.extend(quienes.map(|j| (j.clone(), m.chat.clone())));
+        }
+        self.dice_nombres(q)
+    }
+
+    /// `v`: (quién, en qué chat salió). De quien no se sabe nada no se dice
+    /// nada: se averigua, y la ventana se entera después.
+    fn dice_nombres(&self, v: Vec<(String, String)>) -> Db {
         let Some(h) = &self.h else { return Ok(()) };
         let mut vistos = HashSet::new();
-        let mut nombres = vec![];
-        for j in v.iter().flat_map(|m| [Some(&m.autor), m.cita.as_ref().map(|c| &c.autor)]).flatten().filter(|j| !j.is_empty()) {
-            if vistos.insert(j) {
-                nombres.push((j.clone(), if *j == self.yo || h.canonico(j)? == self.yo { "Tú".into() } else { h.nombre(j)? }));
+        let (mut nombres, mut faltan) = (vec![], vec![]);
+        for (j, chat) in v {
+            if !vistos.insert(j.clone()) {
+                continue;
             }
-        }
-        for n in v.iter().flat_map(|m| nombrados(&m.texto)) {
-            for j in [format!("{n}@s.whatsapp.net"), format!("{n}@lid")] {
-                if let Some(x) = h.nombre_conocido(&j)? {
-                    nombres.push((j, x));
-                }
+            if h.canonico(&j)? == self.yo {
+                nombres.push((j, "Tú".into()));
+            } else if let Some(n) = h.visible(&j)? {
+                nombres.push((j, n));
+            } else {
+                faltan.push((j, chat));
             }
         }
         if !nombres.is_empty() {
             self.tx.manda(Evento::Nombres(nombres));
         }
+        self.averigua(faltan);
         Ok(())
+    }
+
+    /// El nombre de alguien cambió: se dice con todas sus identidades, que en
+    /// la ventana puede estar con cualquiera.
+    fn dice_nombre(&self, jid: &str) -> Db {
+        let Some(h) = &self.h else { return Ok(()) };
+        let c = h.canonico(jid)?;
+        let Some(n) = h.visible(&c)?.filter(|_| c != self.yo) else { return Ok(()) };
+        let mut v = vec![(c.clone(), n.clone())];
+        v.extend(h.lid_de(&c)?.map(|l| (l, n)));
+        self.tx.manda(Evento::Nombres(v));
+        Ok(())
+    }
+
+    /// Pregunta quiénes son: primero a lo que la librería tiene guardado y,
+    /// si no alcanza, a los datos del grupo. Una sola vez por cada quien.
+    fn averigua(&self, v: Vec<(String, String)>) {
+        let mut pregunta = vec![];
+        let mut grupos = vec![];
+        for (j, chat) in v {
+            if !j.ends_with("@lid") {
+                continue;
+            }
+            self.sin_nombre.borrow_mut().insert(j.clone(), chat.clone());
+            if self.preguntados.borrow_mut().insert(j.clone()) {
+                pregunta.push((j, chat));
+            } else {
+                grupos.push(chat);
+            }
+        }
+        // Por la persona ya se preguntó, pero a su grupo quizá todavía no.
+        self.pregunta_grupos(grupos);
+        if pregunta.is_empty() {
+            return;
+        }
+        let (cli, itx) = (self.cli.clone(), self.itx.clone());
+        tokio::spawn(async move {
+            let (mut pares, mut chats) = (vec![], vec![]);
+            for (lid, chat) in pregunta {
+                let Ok(j) = lid.parse::<Jid>() else { continue };
+                match cli.get_lid_pn_entry(&j).await {
+                    Ok(Some(e)) => pares.push((lid, format!("{}@s.whatsapp.net", e.phone_number))),
+                    _ if !chats.contains(&chat) => chats.push(chat),
+                    _ => {}
+                }
+            }
+            let _ = itx.send(Interno::Parejas { pares, chats });
+        });
+    }
+
+    fn pregunta_grupos(&self, chats: Vec<String>) {
+        if !*self.conectado.borrow() {
+            return;
+        }
+        for chat in chats {
+            let Some(j) = chat.parse::<Jid>().ok().filter(Jid::is_group) else { continue };
+            if !self.preguntados.borrow_mut().insert(chat.clone()) {
+                continue;
+            }
+            let (cli, itx, turno) = (self.cli.clone(), self.itx.clone(), self.turno.clone());
+            tokio::spawn(async move {
+                let Ok(_mio) = turno.acquire().await else { return };
+                tokio::time::sleep(PAUSA_NOMBRES).await;
+                match cli.groups().fetch_metadata(&j).await {
+                    Ok(m) => {
+                        let _ = itx.send(Interno::Grupo(Box::new(GrupoCrudo::de(chat, m))));
+                    }
+                    Err(e) => log::warn!("gente del grupo: {e}"),
+                }
+            });
+        }
+    }
+
+    /// Cuenta lo que ya se supo de quienes faltaban. `true` si había algo.
+    fn resuelve(&self) -> Db<bool> {
+        let Some(h) = &self.h else { return Ok(false) };
+        let mut v = vec![];
+        for j in self.sin_nombre.borrow().keys() {
+            if h.canonico(j)? == self.yo {
+                v.push((j.clone(), "Tú".to_owned()));
+            } else if let Some(n) = h.visible(j)? {
+                v.push((j.clone(), n));
+            }
+        }
+        if v.is_empty() {
+            return Ok(false);
+        }
+        for (j, _) in &v {
+            self.sin_nombre.borrow_mut().remove(j);
+        }
+        self.tx.manda(Evento::Nombres(v));
+        Ok(true)
     }
 
     fn limpia(&mut self) -> Db {
@@ -1548,6 +1700,9 @@ impl Nucleo {
                 self.tx.manda(Evento::Conexion(Conexion::Conectado));
                 self.presencia(self.foco);
                 self.pide_asuntos();
+                // Lo que quedó por averiguar mientras no había red.
+                let v = self.sin_nombre.borrow().clone();
+                self.averigua(v.into_iter().collect());
                 for c in std::mem::take(&mut self.por_leer) {
                     self.leido(c)?;
                 }
@@ -1595,8 +1750,9 @@ impl Nucleo {
                     {
                         self.chats_sucios = true;
                         self.contactos_sucios = true;
-                        self.tx.manda(Evento::Nombres(vec![(j, n.trim().to_owned())]));
+                        self.dice_nombre(&j)?;
                     }
+                    self.resuelve()?;
                 }
             }
             Event::GroupUpdate(g) => {
@@ -1740,8 +1896,10 @@ impl Nucleo {
         let chat = h.canonico(&envio)?;
         let quien = if s.is_from_me { self.yo.clone() } else { h.canonico(&autor)? };
         if !s.is_from_me && h.nombra(&autor, &m.info.push_name, Origen::Perfil)? {
-            self.tx.manda(Evento::Nombres(vec![(autor.clone(), h.nombre(&autor)?)]));
+            self.dice_nombre(&autor)?;
         }
+        self.chats_sucios |= self.resuelve()?;
+        let Some(h) = &self.h else { return Ok(()) };
         let hora = m.info.timestamp.as_secs();
         match decodifica(&m.message) {
             Decodificado::Contenido(mut c) => {
@@ -1765,11 +1923,12 @@ impl Nucleo {
                 } else if nuevo {
                     h.suma_sin_leer(&chat)?;
                 }
+                // Los nombres van antes que el aviso: ahí también se nombra.
+                let v: Vec<Mensaje> = h.mensaje(&chat, &id)?.into_iter().collect();
+                self.manda_nombres(&v)?;
                 if nuevo && !s.is_from_me && !m.info.is_offline && !h.silenciado(&chat)? {
                     self.avisa_nuevo(&chat, &id)?;
                 }
-                let v: Vec<Mensaje> = self.h.as_ref().map(|h| h.mensaje(&chat, &id)).transpose()?.flatten().into_iter().collect();
-                self.manda_nombres(&v)?;
                 self.manda_mensaje(&chat, &id)?;
             }
             Decodificado::Elimina { id } => {
@@ -1782,11 +1941,13 @@ impl Nucleo {
                     self.manda_mensaje(&chat, &id)?;
                 }
             }
-            Decodificado::Edita { id, texto } => {
+            Decodificado::Edita { id, texto, nombra } => {
                 if let Some(x) = h.mensaje(&chat, &id)?
                     && h.canonico(&x.autor)? == quien
-                    && h.edita(&chat, &id, &texto)?
+                    && h.edita(&chat, &id, &texto, &nombra)?
                 {
+                    let v: Vec<Mensaje> = h.mensaje(&chat, &id)?.into_iter().collect();
+                    self.manda_nombres(&v)?;
                     self.manda_mensaje(&chat, &id)?;
                 }
             }
@@ -1816,11 +1977,9 @@ impl Nucleo {
     fn avisa_nuevo(&self, chat: &str, id: &str) -> Db {
         let Some(h) = &self.h else { return Ok(()) };
         let Some(m) = h.mensaje(chat, id)? else { return Ok(()) };
-        let mut texto = if m.texto.is_empty() { m.tipo.resumen().to_owned() } else { recorta(&m.texto, 220) };
-        if chat.ends_with("@g.us") {
-            texto = format!("{}: {texto}", h.nombre(&m.autor)?);
-        }
-        self.tx.manda(Evento::Nuevo { chat: chat.to_owned(), titulo: h.nombre(chat)?, texto });
+        let texto = if m.texto.is_empty() { m.tipo.resumen().to_owned() } else { recorta(&m.texto, 220) };
+        let autor = if chat.ends_with("@g.us") { h.visible(&m.autor)?.unwrap_or_else(|| ANONIMO.into()) } else { String::new() };
+        self.tx.manda(Evento::Nuevo { chat: chat.to_owned(), titulo: h.nombre(chat)?, autor, texto, nombra: m.nombra });
         Ok(())
     }
 
@@ -1954,6 +2113,8 @@ impl Nucleo {
                 let mut m: Vec<_> = v.iter().filter(|p| !p.yo).map(|p| (p.jid.clone(), p.nombre.clone())).collect();
                 m.sort_by_key(|x| crate::historial::sin_tildes(&x.1));
                 self.tx.manda(Evento::Miembros { chat: chat.clone(), quienes: m });
+                self.chats_sucios |= self.resuelve()?;
+                let Some(h) = &self.h else { return Ok(()) };
                 self.tx.manda(Evento::Grupo(Box::new(Grupo {
                     nombre: h.nombre(&chat)?,
                     chat,
@@ -1983,6 +2144,15 @@ impl Nucleo {
                     self.tx.manda(Evento::Aviso("Saliste del grupo. Sus mensajes siguen aquí hasta que elimines el chat.".into()));
                 }
             }
+            Interno::Parejas { pares, chats } => {
+                if let Some(h) = &self.h {
+                    for (lid, pn) in &pares {
+                        self.chats_sucios |= h.une(lid, pn)?;
+                    }
+                }
+                self.chats_sucios |= self.resuelve()?;
+                self.pregunta_grupos(chats);
+            }
             Interno::Enlace(enlace) => self.tx.manda(Evento::Enlace { enlace }),
             Interno::ChatNuevo { jid, lid } => {
                 let Some(h) = &self.h else { return Ok(()) };
@@ -1997,9 +2167,9 @@ impl Nucleo {
                 borra_medio(&self.carpeta, a);
                 self.manda_mensaje(&chat, &id)?;
             }
-            Interno::Editado { chat, id, texto } => {
+            Interno::Editado { chat, id, texto, menciones } => {
                 let Some(h) = &self.h else { return Ok(()) };
-                h.edita(&chat, &id, &texto)?;
+                h.edita(&chat, &id, &texto, &menciones)?;
                 self.manda_mensaje(&chat, &id)?;
             }
             Interno::Foto { jid, grande, res } => {
@@ -2078,6 +2248,7 @@ impl Nucleo {
             Ok(())
         })?;
         self.chats_sucios = true;
+        self.resuelve()?;
         self.manda_contactos()?;
         if a_pedido {
             self.tx.manda(Evento::HistorialListo);
@@ -2195,6 +2366,16 @@ fn h_crudo(m: &wa::Message, t: Tipo) -> Vec<u8> {
     if t.tiene_archivo() || matches!(t, Tipo::Contacto | Tipo::Ubicacion) { m.encode_to_vec() } else { vec![] }
 }
 
+/// La cita y a quién nombra el texto, juntos.
+fn con_quien(cita: Option<wa::ContextInfo>, nombra: Vec<String>) -> Option<Box<wa::ContextInfo>> {
+    if cita.is_none() && nombra.is_empty() {
+        return None;
+    }
+    let mut x = cita.unwrap_or_default();
+    x.mentioned_jid = nombra;
+    Some(Box::new(x))
+}
+
 fn con_menciones(texto: String, menciones: Vec<String>) -> wa::Message {
     if menciones.is_empty() {
         return wa::Message::text(texto);
@@ -2202,14 +2383,6 @@ fn con_menciones(texto: String, menciones: Vec<String>) -> wa::Message {
     let mut x = wa::ContextInfo::default();
     x.mentioned_jid = menciones;
     wa::Message::text_with_context(texto, x)
-}
-
-/// Teléfonos o identidades nombradas con @ en un texto.
-fn nombrados(t: &str) -> impl Iterator<Item = &str> {
-    t.split('@').skip(1).filter_map(|p| {
-        let n = p.find(|c: char| !c.is_ascii_digit()).unwrap_or(p.len());
-        (n >= 7).then(|| &p[..n])
-    })
 }
 
 /// Solo borra lo que descargó la app. Un archivo enviado desde tus carpetas
@@ -2257,6 +2430,9 @@ mod pruebas {
             fotos: Arc::new(Semaphore::new(1)),
             en_curso: HashSet::new(),
             por_leer: VecDeque::new(),
+            sin_nombre: Default::default(),
+            preguntados: Default::default(),
+            turno: Arc::new(Semaphore::new(1)),
         };
         (n, rx, irx, erx)
     }
@@ -2380,7 +2556,8 @@ mod pruebas {
         assert_eq!((ana.nombre.as_str(), ana.sin_leer), ("Ana García", 2));
         assert_eq!(h.pagina(ANA, None, 5000).unwrap().len(), 1000);
         assert_eq!(h.mensaje(ANA, &format!("{ANA_LID}0")).unwrap().unwrap().entrega, Entrega::Leido);
-        assert_eq!(c.iter().find(|c| c.grupo).unwrap().resumen, "Ana: m29");
+        let g = c.iter().find(|c| c.grupo).unwrap();
+        assert_eq!((g.de.as_str(), g.resumen.as_str()), ("Ana", "m29"));
         assert!(rx.try_iter().any(|e| matches!(e, Evento::Sincronizando(Some(40)))));
     }
 
@@ -2425,6 +2602,69 @@ mod pruebas {
         n.orden(Orden::Texto { chat: GRUPO.into(), texto: "@573001 ven".into(), cita: None, menciones: vec![ANA.into()] }).unwrap();
         let Que::Listo(m) = erx.try_recv().unwrap().que else { panic!() };
         assert_eq!(m.extended_text_message.as_option().unwrap().context_info.as_option().unwrap().mentioned_jid, [ANA]);
+    }
+
+    fn nombra(t: &str, a: &[&str]) -> wa::Message {
+        con_menciones(t.into(), a.iter().map(|x| x.to_string()).collect())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn las_menciones_llegan_con_nombre_aunque_sea_tarde() {
+        const LUIS: &str = "48748013084890@lid";
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, mut irx, _e) = nucleo(d.path()).await;
+        let dichos = |rx: &std::sync::mpsc::Receiver<Evento>| rx.try_iter().filter_map(|e| if let Evento::Nombres(v) = e { Some(v) } else { None }).flatten().collect::<Vec<_>>();
+        n.recibe(&llega(GRUPO, "48748013080001@lid", Some(ANA), false, "A", nombra("@48748013080001 @5730020 @48748013084890", &["48748013080001@lid", "5730020@s.whatsapp.net", LUIS]))).await.unwrap();
+        let v = dichos(&rx);
+        assert!(v.contains(&(ANA.into(), "ana ✨".into())) && v.contains(&("5730020@s.whatsapp.net".into(), "+5730020".into())), "con nombre y con teléfono: {v:?}");
+        assert!(!v.iter().any(|x| x.0 == LUIS || x.1.contains("48748013084890")), "de quien no se sabe no se inventa nada");
+        // Se pregunta una sola vez, aunque salga en muchos mensajes.
+        let Some(Interno::Parejas { pares, chats }) = irx.recv().await else { panic!("debía preguntar") };
+        assert_eq!((pares.len(), chats), (0, vec![GRUPO.to_owned()]));
+        n.recibe(&llega(GRUPO, ANA, None, false, "B", nombra("@48748013084890 otra vez", &[LUIS]))).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(200), irx.recv()).await.is_err() && n.sin_nombre.borrow().len() == 1);
+        dichos(&rx);
+        // Los datos del grupo traen su teléfono.
+        let gente = vec![(LUIS.to_owned(), Some("57300700@s.whatsapp.net".to_owned()), false, false)];
+        n.interno(Interno::Grupo(Box::new(GrupoCrudo { chat: GRUPO.into(), gente, ..Default::default() }))).unwrap();
+        assert!(dichos(&rx).contains(&(LUIS.into(), "+57300700".into())) && n.sin_nombre.borrow().is_empty() && n.chats_sucios);
+        // Y cuando escribe se sabe su nombre, con cualquiera de sus identidades.
+        n.recibe(&llega(GRUPO, LUIS, None, false, "C", wa::Message::text("aquí estoy"))).await.unwrap();
+        let v = dichos(&rx);
+        for j in [LUIS, "57300700@s.whatsapp.net"] {
+            assert!(v.contains(&(j.into(), "ana ✨".into())), "{j}: {v:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aprovecha_lo_que_la_libreria_ya_sabe() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, mut irx, _e) = nucleo(d.path()).await;
+        n.cli.add_lid_pn_mapping("48748013084890", "57300700", wacore::types::lid_pn::LearningSource::Usync).await.unwrap();
+        n.recibe(&llega(GRUPO, ANA, None, false, "A", nombra("@48748013084890", &["48748013084890@lid"]))).await.unwrap();
+        let i = irx.recv().await.unwrap();
+        assert!(matches!(&i, Interno::Parejas { pares, chats } if pares.len() == 1 && chats.is_empty()), "sin molestar a WhatsApp");
+        n.interno(i).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::Nombres(v) if v.contains(&("48748013084890@lid".into(), "+57300700".into())))));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn responder_no_pierde_a_quien_se_nombra() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, _rx, _i, mut erx) = nucleo(d.path()).await;
+        n.recibe(&llega(GRUPO, ANA, None, false, "A", nombra("mira @48748013084890", &["48748013084890@lid"]))).await.unwrap();
+        n.orden(Orden::Texto { chat: GRUPO.into(), texto: "@573001000 ven".into(), cita: Some("A".into()), menciones: vec!["573001000@s.whatsapp.net".into()] }).unwrap();
+        let e = erx.try_recv().unwrap();
+        let Que::Listo(m) = e.que else { panic!() };
+        let x = junta(m.context_info(), *e.cita.unwrap());
+        assert_eq!((x.stanza_id.as_deref(), &x.mentioned_jid[..]), (Some("A"), &["573001000@s.whatsapp.net".to_owned()][..]));
+        assert_eq!(x.quoted_message.as_option().unwrap().context_info().unwrap().mentioned_jid, ["48748013084890@lid"]);
+        // Reenviado sigue siendo una mención, y sigue diciendo «reenviado».
+        n.orden(Orden::Reenviar { chat: GRUPO.into(), id: "A".into(), a: vec![ANA.into()] }).unwrap();
+        let e = erx.try_recv().unwrap();
+        let Que::Listo(m) = e.que else { panic!() };
+        let x = junta(m.context_info(), *e.cita.unwrap());
+        assert_eq!((x.is_forwarded, &x.mentioned_jid[..]), (Some(true), &["48748013084890@lid".to_owned()][..]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2699,11 +2939,6 @@ mod pruebas {
         let d = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/recursos/demo.webp")).unwrap();
         assert_eq!(ficha_webp(&d), Some((256, 256, true)));
         assert_eq!(ficha_webp(b"RIFFxxxxNOPE"), None);
-    }
-
-    #[test]
-    fn reconoce_a_quien_se_nombra() {
-        assert_eq!(nombrados("hola @573001112233, y @12 o a@b.com @999888777").collect::<Vec<_>>(), ["573001112233", "999888777"]);
     }
 
     #[test]

@@ -534,6 +534,14 @@ impl Ventana {
             p(format!("Escribirle a {n}"), Haz::ChatDe(m.autor.clone()));
             p(format!("Ver la foto de {n}"), Haz::VerFoto(m.autor.clone()));
         }
+        // Lo mismo con cada quien que nombra, que con el ratón es tocarlo.
+        for q in m.nombra.iter().filter(|q| !q.yo && q.jid != m.autor) {
+            let n = Nombres(&self.nombres).llama(q);
+            let mut p = |titulo: String, haz: Haz| v.push(Entrada { titulo, al_lado: String::new(), haz });
+            p(format!("Escribirle a {n}"), Haz::ChatDe(q.jid.clone()));
+            p(format!("Ver la foto de {n}"), Haz::VerFoto(q.jid.clone()));
+            p(format!("Nombrar a {n}"), Haz::Nombrar(q.jid.clone(), n));
+        }
         v
     }
 

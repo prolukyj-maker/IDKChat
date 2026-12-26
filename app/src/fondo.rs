@@ -175,9 +175,9 @@ impl Memoria {
                 self.motor.manda(Orden::Stickers);
             }
             Evento::Chats(c) => self.chats = c,
-            Evento::Nuevo { chat, titulo, texto } if self.aj.avisar => {
+            Evento::Nuevo { chat, titulo, autor, texto, nombra } if self.aj.avisar => {
                 let foto = self.fotos.get(&chat).cloned();
-                self.notifica.manda(&self.aj, Recibido { chat, titulo, texto: Nombres(&self.nombres).plano(&texto) }, foto);
+                self.notifica.manda(&self.aj, Recibido { chat, titulo, texto: Nombres(&self.nombres).aviso(&autor, &texto, &nombra) }, foto);
             }
             // Se respondió desde un aviso y no hay ventana donde verlo.
             Evento::Mensaje(m) if m.mio && m.entrega == Entrega::Fallo => self.notifica.dice("Tu mensaje no se envió", "Abre IDKChat para volver a intentarlo."),

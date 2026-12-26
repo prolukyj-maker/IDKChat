@@ -56,6 +56,9 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   y eliminan. Lo que borra pregunta antes, y vale también en el teléfono.
 - **Grupos:** toca su nombre o pulsa Ctrl+I para ver quién está, agregar o sacar
   gente, nombrar administradores, cambiar nombre y foto, copiar el enlace o salir.
+- **Menciones:** con el nombre del contacto, el de su perfil o su teléfono; de
+  quien no se sabe nada dice «Participante» hasta averiguarlo. Tócalas para ver
+  la foto o escribirle. Si te nombran a ti, el mensaje lleva una banda al lado.
 - **Mensajes especiales:** botones, listas y carruseles se pueden usar; en las
   encuestas se vota y se ve quién eligió qué; las ubicaciones se abren en el mapa
   y a los contactos se les escribe. Las páginas HTML se abren en el navegador,

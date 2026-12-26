@@ -9,7 +9,7 @@ use crate::imagenes::{Fuente, Imagenes};
 use crate::tema::{self, Paleta};
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use eframe::egui::{self, Color32, CornerRadius, Galley, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, text::LayoutJob, vec2};
-use idkchat_motor::{Entrega, Mensaje, Tipo};
+use idkchat_motor::{ANONIMO, Nombrado, Entrega, Mensaje, Tipo};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -53,6 +53,7 @@ struct Medida {
     detalle: Option<(Arc<Galley>, Arc<Galley>)>,
     texto: Option<Arc<Galley>>,
     enlaces: Vec<(Range<usize>, String)>,
+    menciones: Vec<(Range<usize>, String)>,
     hora: Arc<Galley>,
     /// La hora cabe al lado del último renglón.
     hora_al_lado: bool,
@@ -94,6 +95,8 @@ pub enum Accion {
     AbrirUnaVez,
     /// A un número con WhatsApp.
     Escribirle(String),
+    /// Tocaron una mención: el número que lleva.
+    Quien(String),
     /// Pasar a esa tarjeta de un carrusel.
     Hoja(usize),
 }
@@ -104,13 +107,30 @@ impl Nombres<'_> {
     pub fn de(&self, jid: &str) -> String {
         self.0.get(jid).cloned().unwrap_or_else(|| idkchat_motor::nombre_de_jid(jid))
     }
-    /// A quién se nombra con `@573…`.
-    pub fn mencion(&self, num: &str) -> Option<String> {
-        ["s.whatsapp.net", "lid"].iter().find_map(|s| self.0.get(&format!("{num}@{s}")).cloned())
+    /// Cómo se nombra a alguien: su nombre o, si no, su teléfono. Un `@lid`
+    /// no se enseña nunca.
+    pub fn llama(&self, n: &Nombrado) -> String {
+        if n.yo {
+            return "Tú".into();
+        }
+        self.0.get(&n.jid).cloned().unwrap_or_else(|| if n.jid.ends_with("@lid") { ANONIMO.into() } else { idkchat_motor::nombre_de_jid(&n.jid) })
+    }
+    /// A quién se nombra con `@573…`. `None`: es un número cualquiera.
+    pub fn mencion(&self, num: &str, nombra: &[Nombrado]) -> Option<String> {
+        nombra.iter().find(|n| n.num == num).map(|n| self.llama(n))
     }
     /// En una línea y sin marcas de formato.
-    pub fn plano(&self, t: &str) -> String {
-        formato::plano(t, &|n| self.mencion(n))
+    pub fn plano(&self, t: &str, nombra: &[Nombrado]) -> String {
+        formato::plano(t, &|n| self.mencion(n, nombra))
+    }
+    /// Con los nombres puestos y las marcas intactas.
+    pub fn copia(&self, t: &str, nombra: &[Nombrado]) -> String {
+        formato::con_nombres(t, &|n| self.mencion(n, nombra))
+    }
+    /// Lo que dice un aviso; en un grupo empieza por quién escribe.
+    pub fn aviso(&self, autor: &str, t: &str, nombra: &[Nombrado]) -> String {
+        let t = self.plano(t, nombra);
+        if autor.is_empty() { t } else { format!("{autor}: {t}") }
     }
 }
 
@@ -199,6 +219,22 @@ fn una_linea(ui: &Ui, t: &str, f: egui::FontId, ancho: f32, filas: usize) -> Arc
     ui.fonts_mut(|x| x.layout_job(j))
 }
 
+/// Lo que ocupan esas letras, un rectángulo por renglón.
+fn renglones(g: &Galley, r: &Range<usize>) -> Vec<Rect> {
+    let mut v = vec![];
+    let mut i = 0;
+    for f in &g.rows {
+        let n = f.glyphs.len();
+        let (a, b) = (r.start.max(i), r.end.min(i + n));
+        if a < b {
+            let (p, q) = (&f.glyphs[a - i], &f.glyphs[b - i - 1]);
+            v.push(Rect::from_min_max(pos2(f.pos.x + p.pos.x, f.pos.y), pos2(f.pos.x + q.max_x(), f.pos.y + f.size.y)));
+        }
+        i += n + usize::from(f.ends_with_newline);
+    }
+    v
+}
+
 /// Cuando un mensaje son solo unos pocos emojis, se muestran grandes. Una
 /// familia o una bandera son varias letras, pero un solo emoji.
 fn solo_emojis(t: &str) -> bool {
@@ -281,7 +317,7 @@ impl Fila {
             _ => m.texto.clone(),
         };
         let aviso = matches!(m.tipo, Tipo::Eliminado | Tipo::UnaVez | Tipo::Desconocido);
-        let mut enl = vec![];
+        let (mut enl, mut menciones) = (vec![], vec![]);
         let ancho_texto = medio.filter(|_| detalle.is_none() && !sticker).map(|x| x.x).unwrap_or(util);
         let texto = (!cuerpo.is_empty()).then(|| {
             let grande = m.tipo == Tipo::Texto && m.cita.is_none() && solo_emojis(&cuerpo);
@@ -291,8 +327,8 @@ impl Fila {
             if aviso || grande {
                 j.append(&cuerpo, 0.0, base);
             } else {
-                let x = formato::lee(&cuerpo, &|n| nombres.mencion(n));
-                enl = x.enlaces;
+                let x = formato::lee(&cuerpo, &|n| nombres.mencion(n, &m.nombra));
+                (enl, menciones) = (x.enlaces, x.menciones);
                 let mut i = 0;
                 for (t, e) in x.tramos {
                     let mut f = base.clone();
@@ -331,7 +367,7 @@ impl Fila {
         let partes = especial::mide(ui, m, util, texto.as_ref().map(|t| t.size().x).unwrap_or(0.0), self.hoja, k, &|j| nombres.de(j));
         let cita = m.cita.as_ref().map(|c| {
             let quien = una_linea(ui, &nombres.de(&c.autor), tema::fuerte(12.0 * k), util - 22.0, 1);
-            let que = una_linea(ui, &if c.texto.is_empty() { "Mensaje".to_owned() } else { nombres.plano(&c.texto) }, tema::normal(12.5 * k), util - 22.0, 3);
+            let que = una_linea(ui, &if c.texto.is_empty() { "Mensaje".to_owned() } else { nombres.plano(&c.texto, &c.nombra) }, tema::normal(12.5 * k), util - 22.0, 3);
             let alto = quien.size().y + que.size().y + 10.0;
             (quien, que, alto)
         });
@@ -390,7 +426,7 @@ impl Fila {
             ui.fonts_mut(|f| f.layout_no_wrap(t, tema::normal(13.0), Color32::PLACEHOLDER))
         });
         let alto = globo.y + est.separa(self.sitio.primero) + if dia.is_some() { 44.0 } else { 0.0 } + if reacciones.is_some() { 19.0 } else { 0.0 };
-        Medida { ancho_dado: ancho, alto, globo, dia, autor, cita, medio, detalle, texto, enlaces: enl, hora, hora_al_lado, reacciones, partes }
+        Medida { ancho_dado: ancho, alto, globo, dia, autor, cita, medio, detalle, texto, enlaces: enl, menciones, hora, hora_al_lado, reacciones, partes }
     }
 
     /// Pinta la fila dentro de `r` y devuelve lo que la persona pidió.
@@ -440,6 +476,10 @@ impl Fila {
         };
         if !sticker {
             globo(&p, g, m.mio, self.sitio.primero, cx.estilo.esquina(), fondo, if m.mio && !pal.borde_propio { Stroke::NONE } else { Stroke::new(1.5, pal.texto) });
+            // Me nombran a mí: una banda al margen, que se ve de reojo.
+            if !m.mio && m.nombra.iter().any(|n| n.yo) {
+                p.rect_filled(Rect::from_min_max(pos2(g.right() + 6.0, g.top()), pos2(g.right() + 10.0, g.bottom())), 2, pal.texto);
+            }
         }
 
         let dentro = if sticker { g } else { g.shrink2(relleno) };
@@ -484,12 +524,28 @@ impl Fila {
                 c.y += 7.0;
             }
             let color = if matches!(m.tipo, Tipo::Eliminado | Tipo::UnaVez | Tipo::Desconocido) { suave } else { tinta };
+            let sobre = resp.hover_pos().filter(|r| Rect::from_min_size(c, t.size()).contains(*r)).map(|r| r - c);
+            for (r, num) in &x.menciones {
+                let yo = m.nombra.iter().any(|n| n.yo && n.num == *num);
+                let cajas = renglones(t, r);
+                let encima = !yo && sobre.is_some_and(|s| cajas.iter().any(|k| k.contains(s.to_pos2())));
+                if yo || encima {
+                    for k in &cajas {
+                        p.rect_filled(k.translate(c.to_vec2()).expand2(vec2(2.0, 0.0)), 3, tinta.gamma_multiply(if yo { 0.18 } else { 0.1 }));
+                    }
+                }
+                if encima {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        acc = Some(Accion::Quien(num.clone()));
+                    }
+                }
+            }
             p.galley(c, t.clone(), color);
             if !x.enlaces.is_empty()
-                && let Some(raton) = resp.hover_pos()
-                && Rect::from_min_size(c, t.size()).contains(raton)
+                && let Some(raton) = sobre
             {
-                let i = t.cursor_from_pos(raton - c).index;
+                let i = t.cursor_from_pos(raton).index;
                 if let Some((_, u)) = x.enlaces.iter().find(|(r, _)| r.contains(&usize::from(i))) {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     if resp.clicked() {
