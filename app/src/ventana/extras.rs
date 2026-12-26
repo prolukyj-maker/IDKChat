@@ -104,6 +104,10 @@ const REDACTOR: &str = "redactor";
 const ESPERA: Duration = Duration::from_millis(220);
 
 /// Lo de carpetas temporales desaparece al reiniciar.
+fn pesa_mucho(r: &std::path::Path) -> bool {
+    std::fs::metadata(r).is_ok_and(|m| m.len() > idkchat_motor::TOPE_ARCHIVO)
+}
+
 fn temporal(r: &std::path::Path) -> bool {
     r.starts_with(std::env::temp_dir()) || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| r.starts_with(d))
 }
@@ -229,6 +233,19 @@ impl Ventana {
         if chat.is_empty() || (texto.is_empty() && self.adjuntos.is_empty()) {
             return;
         }
+        // Antes de tocar nada: lo escrito y los adjuntos se quedan.
+        if self.editando.is_none()
+            && let Some(r) = self.adjuntos.iter().find(|r| pesa_mucho(r))
+        {
+            return self.avisa(if !self.comprimiendo.is_empty() {
+                "Espera a que termine de comprimir".to_owned()
+            } else if idkchat_motor::se_comprime(r) {
+                "Comprime o quita lo que pasa de 64 MB".to_owned()
+            } else {
+                format!("«{}» pasa de 64 MB y no se puede comprimir", r.file_name().unwrap_or_default().to_string_lossy())
+            });
+        }
+        self.comprimidos.clear();
         self.texto.clear();
         self.menciones.clear();
         self.ultimo_tecleo = None;
@@ -257,6 +274,51 @@ impl Ventana {
         self.al_final();
     }
 
+    pub(super) fn comprime_todo(&mut self) {
+        let v: Vec<PathBuf> = self.adjuntos.iter().filter(|r| pesa_mucho(r) && idkchat_motor::se_comprime(r)).cloned().collect();
+        if v.is_empty() {
+            self.avisa(if self.adjuntos.iter().any(|r| pesa_mucho(r)) { "Solo se comprimen videos, audios e imágenes" } else { "Ningún adjunto pasa de 64 MB" });
+        }
+        for r in v {
+            self.comprime(r);
+        }
+    }
+    fn comprime(&mut self, r: PathBuf) {
+        if !self.comprimiendo.contains_key(&r) {
+            self.motor.comprime(r.clone());
+            self.comprimiendo.insert(r, 0);
+        }
+        self.enfocar = true;
+    }
+    /// El liviano toma el lugar del pesado, que no se toca.
+    pub(super) fn comprimido(&mut self, ruta: &std::path::Path, res: Result<PathBuf, String>) {
+        let esperado = self.comprimiendo.remove(ruta).is_some();
+        match (res, self.adjuntos.iter_mut().find(|r| *r == ruta)) {
+            (Ok(a), Some(r)) if esperado => {
+                r.clone_from(&a);
+                self.comprimidos.insert(a);
+            }
+            (Ok(a), _) => {
+                let _ = std::fs::remove_file(a);
+            }
+            (Err(e), Some(_)) => self.avisa(e),
+            _ => {}
+        }
+    }
+    /// Lo que se quitó, por donde sea que se quitara, deja de comprimirse y
+    /// no se queda ocupando disco.
+    pub(super) fn cuida_comprimidos(&mut self) {
+        let (adjuntos, motor) = (&self.adjuntos, &self.motor);
+        self.comprimiendo.retain(|r, _| adjuntos.contains(r) || {
+            motor.deja_comprimir(r);
+            false
+        });
+        self.comprimidos.retain(|r| adjuntos.contains(r) || {
+            let _ = std::fs::remove_file(r);
+            false
+        });
+    }
+
     /// Al último mensaje, aunque se esté viendo algo viejo.
     pub(super) fn al_final(&mut self) {
         if self.charla.hay_despues {
@@ -269,7 +331,7 @@ impl Ventana {
 
     pub(super) fn pinta_adjuntos(&mut self, ui: &mut Ui, r: Rect) {
         let pal = self.pal();
-        let mut quita = None;
+        let (mut quita, mut achica) = (None, None);
         let mut u = ui.new_child(UiBuilder::new().max_rect(r).id_salt("adjuntos"));
         egui::ScrollArea::horizontal().auto_shrink(false).show(&mut u, |ui| {
             ui.horizontal(|ui| {
@@ -295,6 +357,32 @@ impl Ventana {
                     } else {
                         resp.on_hover_text(n);
                     }
+                    if pesa_mucho(a) {
+                        // Solo, a la derecha y con sitio; entre varios, al pie.
+                        let b = if solo { Rect::from_min_size(caja.min + vec2(160.0, 32.0), vec2((caja.width() - 160.0).clamp(66.0, 190.0), 26.0)) } else { Rect::from_min_max(pos2(mini.left(), mini.bottom() - 20.0), mini.max) };
+                        let va = self.comprimiendo.get(a);
+                        let puede = va.is_none() && idkchat_motor::se_comprime(a);
+                        let ancho = b.width() > 150.0;
+                        let t = match va {
+                            Some(p) if ancho => format!("Comprimiendo… {p} %"),
+                            Some(p) => format!("{p} %"),
+                            None if !puede => if ancho { "Pasa de 64 MB" } else { "+64 MB" }.to_owned(),
+                            None => if ancho { "Comprimir a 64 MB" } else { "Comprimir" }.to_owned(),
+                        };
+                        let k = ui.interact(b, ui.scope_id().with(("comprime", i)), if puede { Sense::click() } else { Sense::hover() });
+                        k.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, puede, &t));
+                        let k = k.on_hover_text(if puede { "Pesa demasiado para enviarlo. El original no se toca" } else if va.is_some() { "Quítalo para cancelar" } else { "Solo se comprimen videos, audios e imágenes" });
+                        let (f, l) = if puede { (pal.realce, pal.sobre_realce) } else { (pal.fondo, pal.texto) };
+                        ui.painter().rect(b, 4, f, Stroke::new(1.5, pal.texto), StrokeKind::Inside);
+                        if let Some(p) = va {
+                            let lleno = Rect::from_min_max(pos2(b.left() + 2.0, b.bottom() - 4.0), pos2(b.left() + 2.0 + (b.width() - 4.0) * *p as f32 / 100.0, b.bottom() - 2.0));
+                            ui.painter().rect_filled(lleno, 0, pal.texto);
+                        }
+                        ui.painter().text(b.center(), Align2::CENTER_CENTER, &t, tema::fuerte(if ancho { 12.5 } else { 11.0 }), l);
+                        if puede && k.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            achica = Some(a.clone());
+                        }
+                    }
                     let c = mini.right_top() + vec2(-9.0, 9.0);
                     ui.painter().circle(c, 9.0, pal.fondo, Stroke::new(1.5, pal.texto));
                     if aspa(ui, c, ("quita", i), pal) {
@@ -305,6 +393,9 @@ impl Ventana {
         });
         if let Some(i) = quita {
             self.adjuntos.remove(i);
+        }
+        if let Some(r) = achica {
+            self.comprime(r);
         }
     }
 

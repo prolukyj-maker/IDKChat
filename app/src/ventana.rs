@@ -133,6 +133,10 @@ pub struct Ventana {
     texto: String,
     cita: Option<Mensaje>,
     adjuntos: Vec<PathBuf>,
+    /// Los que se están comprimiendo y cuánto llevan.
+    comprimiendo: HashMap<PathBuf, u32>,
+    /// Los comprimidos sin enviar: si se quitan, se borran.
+    comprimidos: HashSet<PathBuf>,
     /// El mensaje propio que se está corrigiendo.
     editando: Option<String>,
     /// Personas nombradas con @ en lo que se escribe: (como se ve, JID).
@@ -329,6 +333,8 @@ impl Ventana {
             texto: String::new(),
             cita: None,
             adjuntos: vec![],
+            comprimiendo: HashMap::new(),
+            comprimidos: HashSet::new(),
             enfocar: false,
             ultimo_tecleo: None,
             bajando: HashSet::new(),
@@ -552,10 +558,17 @@ impl Ventana {
                         self.motor.manda(Orden::Anteriores { chat: self.charla.jid.clone(), antes_de: (f.m.hora, f.m.id.clone()) });
                     }
                 }
+                Evento::Comprimiendo { ruta, por } => {
+                    if let Some(p) = self.comprimiendo.get_mut(&ruta) {
+                        *p = por;
+                    }
+                }
+                Evento::Comprimido { ruta, res } => self.comprimido(&ruta, res),
                 Evento::Aviso(t) => self.avisa(t),
                 _ => {}
             }
         }
+        self.cuida_comprimidos();
         // «Escribiendo…» no siempre avisa cuando termina.
         self.escribiendo.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(20));
         if let Some(rx) = &self.elegir {
@@ -1977,6 +1990,8 @@ impl eframe::App for Ventana {
         if let Some(g) = self.grabacion.take() {
             g.descarta();
         }
+        self.adjuntos.clear();
+        self.cuida_comprimidos();
         self.guarda_ajustes();
         self.motor.manda(Orden::Foco(false));
         self.cerrojo.otra_vez();

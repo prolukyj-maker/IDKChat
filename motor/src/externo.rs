@@ -29,7 +29,7 @@ async fn corre(prog: &str, args: &[&str], ruta: Option<&Path>, despues: &[&str],
 
 /// Solo archivos locales: un video malicioso no puede hacer que FFmpeg abra
 /// direcciones de internet.
-const SEGURO: [&str; 2] = ["-protocol_whitelist", "file,pipe"];
+pub(crate) const SEGURO: [&str; 2] = ["-protocol_whitelist", "file,pipe"];
 
 #[derive(Default, Debug, PartialEq)]
 pub struct Ficha {
@@ -50,7 +50,7 @@ pub async fn ficha(ruta: &Path) -> Option<Ficha> {
     lee_ficha(&s)
 }
 
-fn lee_ficha(json: &[u8]) -> Option<Ficha> {
+pub(crate) fn lee_ficha(json: &[u8]) -> Option<Ficha> {
     let v: serde_json::Value = serde_json::from_slice(json).ok()?;
     let mut f = Ficha { segundos: v["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok()).unwrap_or(0.0).round() as u32, ..Default::default() };
     if let Some(s) = v["streams"].as_array()?.iter().find(|s| s["codec_type"] == "video") {

@@ -541,6 +541,7 @@ impl Ventana {
                 self.a_zona(ctx, Zona::Lista);
             }
             Cosa::Adjuntar => self.elige_archivos(ctx),
+            Cosa::Comprimir => self.comprime_todo(),
             Cosa::Emojis | Cosa::Stickers => {
                 use crate::paneles::Pestana;
                 let p = if c == Cosa::Emojis { Pestana::Emojis } else { Pestana::Stickers };

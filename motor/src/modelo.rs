@@ -545,6 +545,10 @@ pub enum Evento {
     Sincronizando(Option<u32>),
     /// Llegaron mensajes viejos que se le pidieron al teléfono.
     HistorialListo,
+    /// Cuánto va, de 0 a 99, de lo que se pidió con `Motor::comprime`.
+    Comprimiendo { ruta: PathBuf, por: u32 },
+    /// Terminó: el archivo más liviano, o por qué no se pudo.
+    Comprimido { ruta: PathBuf, res: Result<PathBuf, String> },
     Aviso(String),
 }
 

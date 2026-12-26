@@ -4,6 +4,7 @@
 //! a whatsapp-rust está en `conexion.rs` y `decodifica.rs`: si algún día se
 //! cambia la librería por un fork propio, se toca ahí y nada más.
 
+mod comprime;
 mod conexion;
 mod decodifica;
 pub mod demo;
@@ -13,6 +14,7 @@ mod fotos;
 pub mod historial;
 pub mod modelo;
 
+pub use comprime::se_comprime;
 pub use modelo::*;
 
 use std::path::PathBuf;
@@ -20,6 +22,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc as cola;
+
+/// Lo más que se envía de una vez.
+pub const TOPE_ARCHIVO: u64 = 64 * 1024 * 1024;
 
 /// Aviso para que la ventana se vuelva a dibujar.
 pub type Despierta = Arc<dyn Fn() + Send + Sync>;
@@ -53,6 +58,8 @@ pub struct Motor {
     eventos: Receiver<Evento>,
     despierta: Arc<Mutex<Option<Despierta>>>,
     hilo: Option<std::thread::JoinHandle<()>>,
+    emisor: Emisor,
+    taller: Mutex<comprime::Taller>,
 }
 
 impl Motor {
@@ -86,8 +93,9 @@ impl Motor {
         let (tx, eventos) = channel();
         let despierta = Arc::new(Mutex::new(None));
         let emisor = Emisor { tx, despierta: despierta.clone() };
+        let otro = emisor.clone();
         let hilo = std::thread::Builder::new().name("motor".into()).spawn(move || f(emisor, rx)).expect("no se pudo crear el hilo del motor");
-        Motor { carpeta, vistas, ordenes, eventos, despierta, hilo: Some(hilo) }
+        Motor { carpeta, vistas, ordenes, eventos, despierta, hilo: Some(hilo), emisor: otro, taller: Default::default() }
     }
 
     /// Dónde dejar capturas pegadas y grabaciones antes de enviarlas. Se
@@ -96,6 +104,14 @@ impl Motor {
         let c = self.carpeta.join("medios").join("enviados");
         let _ = crear_privada(&c);
         c
+    }
+    /// Achica un archivo que no cabe. No pasa por WhatsApp ni necesita
+    /// conexión; responde `Comprimiendo` y al final `Comprimido`.
+    pub fn comprime(&self, ruta: PathBuf) {
+        self.taller.lock().unwrap_or_else(|e| e.into_inner()).empieza(ruta, self.carpeta_envios(), self.emisor.clone());
+    }
+    pub fn deja_comprimir(&self, ruta: &std::path::Path) {
+        self.taller.lock().unwrap_or_else(|e| e.into_inner()).deja(ruta);
     }
     /// Deja una página donde el navegador la pueda leer. Se borra al salir.
     pub fn deja_vista(&self, nombre: &str, datos: &[u8]) -> std::io::Result<PathBuf> {

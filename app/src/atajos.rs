@@ -103,6 +103,7 @@ cosas! {
     FondoChat "fondo_chat" "Fondo solo para este chat" Chats [];
     CerrarChat "cerrar_chat" "Cerrar el chat" Chats ["Ctrl+W"];
     Adjuntar "adjuntar" "Adjuntar archivos" Escribir ["Ctrl+O"];
+    Comprimir "comprimir" "Comprimir los adjuntos que pesan demasiado" Escribir ["Ctrl+Shift+O"];
     Emojis "emojis" "Emojis" Escribir ["Ctrl+E"];
     Stickers "stickers" "Stickers" Escribir ["Ctrl+Shift+E"];
     Programar "programar" "Programar el mensaje para más tarde" Escribir ["Ctrl+Shift+P"];

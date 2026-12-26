@@ -233,6 +233,10 @@ impl Memoria {
             Evento::UnaVez { archivo, .. } => {
                 let _ = std::fs::remove_file(archivo);
             }
+            // Ya no hay a qué adjuntarlo.
+            Evento::Comprimido { res: Ok(a), .. } => {
+                let _ = std::fs::remove_file(a);
+            }
             Evento::Contactos(v) => self.contactos = v,
             Evento::Stickers(v) => self.stickers = v,
             Evento::Nombres(v) => self.nombres.extend(v),

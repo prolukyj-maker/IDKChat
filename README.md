@@ -78,7 +78,9 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 - **Adjuntar:** arrastra archivos o capturas a la ventana, pégalos con Ctrl+V
   o usa el `+`. Varios a la vez, hasta 64 MB cada uno.
   Si un video no lo abriría un teléfono (pasa con grabaciones de pantalla), se
-  convierte solo al enviarlo; los normales van tal cual. Necesita FFmpeg.
+  convierte solo al enviarlo; los normales van tal cual. Si algo pasa
+  de 64 MB sale un botón para comprimirlo (o Ctrl+Mayús+O): sirve con videos,
+  audios e imágenes, y el original no se toca. Las dos cosas necesitan FFmpeg.
 - **Audio y video:** se oyen y se ven aquí. Notas de voz: el micrófono aparece
   cuando no hay nada escrito.
 - **Fotos de perfil:** guardadas en el equipo; se muestran al instante y se
@@ -181,7 +183,8 @@ los atajos; **Ctrl+K** abre la paleta de comandos, que también busca chats.
   E edita, F reenvía, C copia, G guarda, Q va a lo citado, D destaca,
   T pasa a texto, Supr elimina y M enseña todo lo que se puede hacer.
 - **Escribir:** Enter envía, Mayús+Enter baja de línea, ↑ corrige lo último,
-  Ctrl+O adjunta, Ctrl+E emojis, Ctrl+Mayús+E stickers, Ctrl+R graba,
+  Ctrl+O adjunta, Ctrl+Mayús+O comprime lo que pesa demasiado,
+  Ctrl+E emojis, Ctrl+Mayús+E stickers, Ctrl+R graba,
   Ctrl+Mayús+P programa y `/atajo` pone una respuesta rápida.
 - **Chats:** Alt+↑/↓ cambia de chat, Alt+Mayús+↓ va al siguiente sin leer,
   Ctrl+F busca en el chat y Ctrl+Mayús+F en todos.

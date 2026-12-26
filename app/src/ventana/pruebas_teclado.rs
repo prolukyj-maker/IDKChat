@@ -1448,3 +1448,60 @@ fn recibos_invitaciones_y_vistas_de_enlaces() {
         hasta(&mut h, "se abre el grupo", |v| v.charla.jid == "1200000000000014@g.us");
     }
 }
+
+/// Un video corto pero que pesa más de lo que se puede enviar.
+fn pesado(d: &std::path::Path, n: &str) -> Option<PathBuf> {
+    let r = d.join(n);
+    let args = ["-v", "quiet", "-nostdin", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"];
+    std::process::Command::new("ffmpeg").args(args).arg(&r).status().is_ok_and(|s| s.success()).then_some(())?;
+    // Relleno sin escribir de verdad: en disco no ocupa.
+    std::fs::OpenOptions::new().write(true).open(&r).unwrap().set_len(idkchat_motor::TOPE_ARCHIVO + 1).unwrap();
+    Some(r)
+}
+
+#[test]
+fn lo_que_pesa_demasiado_se_comprime() {
+    let d = tempfile::tempdir().unwrap();
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, MORA);
+    // Un .zip no se puede achicar, pero tampoco se pierde lo escrito.
+    let zip = d.path().join("todo.zip");
+    std::fs::File::create(&zip).unwrap().set_len(idkchat_motor::TOPE_ARCHIVO + 1).unwrap();
+    h.state_mut().adjunta(vec![zip]);
+    escribe(&mut h, "mira");
+    captura(&mut h, "pesado-zip");
+    t(&mut h, Key::Enter);
+    assert!(h.state().adjuntos.len() == 1 && h.state().texto == "mira");
+    t(&mut h, Key::Escape);
+
+    let Some(a) = pesado(d.path(), "clase.mp4") else { return };
+    let b = pesado(d.path(), "fiesta.mp4").unwrap();
+    h.state_mut().adjunta(vec![a.clone()]);
+    h.run_steps(2);
+    captura(&mut h, "pesado-uno");
+    t(&mut h, Key::Enter);
+    assert_eq!(h.state().adjuntos, [a.clone()], "no se envía así");
+    toca(&mut h, "Comprimir a 64 MB");
+    hasta(&mut h, "se comprime", |v| v.comprimiendo.is_empty());
+    let liviano = h.state().adjuntos[0].clone();
+    assert!(liviano != a && a.exists() && std::fs::metadata(&liviano).unwrap().len() < idkchat_motor::TOPE_ARCHIVO);
+    captura(&mut h, "pesado-listo");
+    // Quitarlo borra el comprimido, nunca el original.
+    h.state_mut().adjuntos.clear();
+    h.run_steps(2);
+    assert!(!liviano.exists() && a.exists());
+
+    // Varios, con el teclado; el que se quita deja de comprimirse.
+    h.state_mut().adjunta(vec![a.clone(), b.clone()]);
+    h.run_steps(2);
+    captura(&mut h, "pesado-varios");
+    tecla(&mut h, CTRL | Modifiers::SHIFT, Key::O);
+    h.state_mut().adjuntos.retain(|r| *r != b);
+    hasta(&mut h, "queda uno", |v| v.comprimiendo.is_empty());
+    let liviano = h.state().adjuntos[0].clone();
+    assert!(h.state().adjuntos.len() == 1 && liviano != a);
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "se envía", |v| v.adjuntos.is_empty() && v.charla.filas.iter().any(|f| f.m.texto == "mira"));
+    h.run_steps(2);
+    assert!(liviano.exists(), "enviado, es del mensaje");
+}

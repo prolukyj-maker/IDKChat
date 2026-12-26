@@ -4,6 +4,7 @@
 //! el resultado de las tareas largas. Como todo pasa por él, la base nunca se
 //! escribe desde dos sitios a la vez y los mensajes conservan su orden.
 
+use crate::TOPE_ARCHIVO;
 use crate::decodifica::{Decodificado, contesta, contesta_lista, decodifica, foto_de, recorta};
 use crate::especial::{Extra, Hace, UnaVez};
 use crate::fotos::Cola;
@@ -25,7 +26,6 @@ use whatsapp_rust::wacore_binary::JidExt as _;
 use whatsapp_rust::{ContactError, IqError, PresencePolicy, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, UploadOptions};
 
 /// Tope de los archivos que se bajan o se envían.
-const TOPE_ARCHIVO: u64 = 64 * 1024 * 1024;
 const PAGINA: usize = 60;
 /// Una foto de perfil se vuelve a consultar pasado este tiempo.
 const FOTO_VIGENTE: i64 = 3 * 24 * 3600;
