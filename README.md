@@ -3,16 +3,51 @@
 Cliente no oficial de WhatsApp para escritorio, hecho en Rust. Un solo programa,
 sin navegador adentro, en tinta y papel.
 
+## Instalar
+
+Se pega un comando en la terminal. No pide administrador, y el mismo comando
+sirve para actualizar.
+
+**Linux** (64 bits, desde Ubuntu 22.04, Debian 12 o parecidos):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/prolukyj-maker/IDKChat/main/instalar.sh | bash
+```
+
+**Windows** (10 u 11 de 64 bits), en PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/prolukyj-maker/IDKChat/main/instalar.ps1 | iex
+```
+
+Para oír audios y ver videos hace falta FFmpeg: en Windows se instala solo; en
+Linux, si falta, el instalador dice con qué comando. En Windows todavía no hay
+notificaciones, bandeja ni grabación de notas de voz: al cerrar la ventana, se
+cierra del todo.
+
+Para quitarlo, en Windows está en Configuración → Aplicaciones, y en Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/prolukyj-maker/IDKChat/main/instalar.sh | bash -s -- --quitar
+```
+
+Los datos se conservan siempre.
+
+## Desde el código
+
 ```sh
 ./instalar.sh                    # compila e instala (la primera vez tarda)
 cargo run --release -- --demo    # chats inventados, sin cuenta
 ```
 
 Hace falta Rust 1.95 o más nuevo y un compilador de C (`base-devel` en Arch,
-`build-essential` en Debian). Por ahora se prueba en Linux.
+`build-essential` en Debian).
+
+Una etiqueta `v1.2.3` igual a la versión de `Cargo.toml` hace que GitHub
+compile, pruebe y publique los dos sistemas (`.github/workflows/publicar.yml`).
 
 Se vincula como un dispositivo más. Guarda la sesión y el historial en
-`~/.local/share/idkchat-rs`; desvincular conserva el historial, y para borrarlo
+`~/.local/share/idkchat-rs` (`%LOCALAPPDATA%\idkchat-rs` en Windows); desvincular conserva el historial, y para borrarlo
 todo se elimina esa carpeta.
 
 ## Partes
