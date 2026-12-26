@@ -142,7 +142,7 @@ pub(super) fn marco(p: &egui::Painter, r: Rect, c: Color32) {
     p.rect_stroke(r, 6, Stroke::new(2.5, c), StrokeKind::Middle);
 }
 
-fn coincide(t: &str, q: &str) -> bool {
+pub(super) fn coincide(t: &str, q: &str) -> bool {
     let t = sin_tildes(t);
     q.split_whitespace().all(|w| t.contains(w))
 }
@@ -306,8 +306,8 @@ impl Ventana {
             self.teclado = None;
         }
         // Estos se ven mejor con el panel abierto.
-        if !matches!(c, Cosa::Aspecto | Cosa::Tema | Cosa::Agrandar | Cosa::Achicar | Cosa::TamNormal | Cosa::Exportar | Cosa::Importar) {
-            self.gusto = None;
+        if !matches!(c, Cosa::Aspecto | Cosa::Tema | Cosa::Agrandar | Cosa::Achicar | Cosa::TamNormal | Cosa::Exportar | Cosa::Importar | Cosa::Temas | Cosa::DePantalla | Cosa::FondoChat) {
+            self.cierra_gusto(ctx);
         }
         if c.grupo() == Grupo::Mensaje {
             let Some(i) = self.elegido() else { return };
@@ -355,8 +355,13 @@ impl Ventana {
                 let m = self.aj.siguiente_modo();
                 self.cambia_modo(ctx, m);
             }
+            Cosa::Temas => self.abre_gusto(),
+            Cosa::DePantalla => {
+                self.abre_gusto_en(Seccion::Colores, false);
+                self.colores_de_pantalla(ctx);
+            }
             Cosa::Aspecto if self.gusto.is_some() => {
-                self.gusto = None;
+                self.cierra_gusto(ctx);
                 suelta_foco(ctx);
                 self.enfocar = self.zona == Zona::Escribir && abierto;
             }
@@ -452,6 +457,7 @@ impl Ventana {
                 None => self.avisa("Elige un grupo primero"),
             },
             _ if !abierto => self.avisa("Abre un chat primero"),
+            Cosa::FondoChat => self.abre_gusto_en(Seccion::Fondo, true),
             Cosa::BuscarAqui => self.en_chat = Some(EnChat::nueva()),
             Cosa::AlFinal => {
                 self.charla.elegido = self.charla.filas.last().map(|f| f.m.id.clone());
@@ -577,7 +583,7 @@ impl Ventana {
         if !mensaje {
             let abierto = !self.charla.jid.is_empty();
             for c in Cosa::TODAS {
-                let chat = matches!(c, Cosa::BuscarAqui | Cosa::AlFinal | Cosa::FotoChat | Cosa::PedirViejos | Cosa::CerrarChat) || c.grupo() == Grupo::Escribir;
+                let chat = matches!(c, Cosa::BuscarAqui | Cosa::AlFinal | Cosa::FotoChat | Cosa::PedirViejos | Cosa::FondoChat | Cosa::CerrarChat) || c.grupo() == Grupo::Escribir;
                 if !c.grupo().eq(&Grupo::Mensaje) && c.grupo() != Grupo::Visor && *c != Cosa::Comandos && (abierto || !chat) {
                     let sino = |si: bool| Some(if si { "sí" } else { "no" });
                     let si = match c {

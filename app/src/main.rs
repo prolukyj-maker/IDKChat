@@ -15,6 +15,7 @@ mod bandeja;
 mod burbuja;
 mod cerrojo;
 mod equipo;
+mod escritorio;
 mod fondo;
 mod especial;
 mod formato;

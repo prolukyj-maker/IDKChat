@@ -1,6 +1,6 @@
 //! Lo que la persona elige, guardado en `ventana.json`.
 
-use crate::aspecto::{Aspecto, Letra};
+use crate::aspecto::{Aspecto, Letra, Temas};
 use crate::atajos::Atajos;
 use crate::reglas::{Ahora, Gustos};
 use crate::tema::{Modo, Paleta};
@@ -74,6 +74,8 @@ pub struct Ajustes {
     pub carpeta: Option<PathBuf>,
     pub modo: Modo,
     pub aspecto: Aspecto,
+    /// Los temas propios que guardó.
+    pub temas: Temas,
     pub avisar: bool,
     pub muestra: Muestra,
     /// Segundos que calla un grupo después de avisar; 0, nunca.
@@ -117,6 +119,7 @@ impl Ajustes {
             carpeta: None,
             modo: Modo::de(&v["modo"]),
             aspecto: Aspecto::de(&v["aspecto"]),
+            temas: Temas::de(&v["temas"], Aspecto::de(&v["aspecto"]).propio),
             avisar: v["avisar"].as_bool().unwrap_or(true),
             muestra: Muestra::de(&v["aviso_muestra"]),
             pausa: v["aviso_pausa"].as_u64().map_or(300, |p| p.min(86_400) as u32),
@@ -134,6 +137,7 @@ impl Ajustes {
         json!({
             "modo": self.modo.clave(),
             "aspecto": self.aspecto.guarda(),
+            "temas": self.temas.guarda(),
             "avisar": self.avisar,
             "aviso_muestra": self.muestra.clave(),
             "aviso_pausa": self.pausa,

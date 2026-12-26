@@ -215,6 +215,8 @@ pub struct Chat {
     /// Un grupo del que ya no soy parte.
     pub fuera: bool,
     pub interes: Interes,
+    /// Su propio fondo, como lo escribió la ventana: aquí no se interpreta.
+    pub fondo: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -375,6 +377,8 @@ pub enum Orden {
     Chat { chat: String, cambio: Cambio },
     /// De qué avisa ese chat en este equipo.
     Interes { chat: String, interes: Interes },
+    /// El fondo de un solo chat; sin nada, el de todos.
+    Fondo { chat: String, fondo: Option<String> },
     /// Pide lo que se sabe de un grupo; responde `Evento::Grupo`.
     Grupo { chat: String },
     CambiaGrupo { chat: String, cambio: CambioGrupo },

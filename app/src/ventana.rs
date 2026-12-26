@@ -34,7 +34,7 @@ mod llave;
 mod teclado;
 #[cfg(test)]
 pub(crate) use pruebas_teclado::captura_de;
-use gusto::Gusto;
+use gusto::{Gusto, Prueba, Seccion};
 use extras::{EnChat, Panel, Reenvio, Visor};
 use teclado::{Comandos, Pagina, Pregunta, Teclado, Zona, a_la_vista, botones, marco, mueve};
 
@@ -173,6 +173,8 @@ pub struct Ventana {
     comandos: Option<Comandos>,
     /// El panel de personalizar.
     gusto: Option<Gusto>,
+    /// Un tema puesto solo para verlo.
+    prueba: Option<Prueba>,
     trayendo: Option<std::sync::mpsc::Receiver<crate::aspecto::Traido>>,
     /// El otro dibujo de fondo, solo si se usa.
     rayas: Option<egui::TextureHandle>,
@@ -329,6 +331,7 @@ impl Ventana {
             zona: Zona::Lista,
             comandos: None,
             gusto: None,
+            prueba: None,
             trayendo: None,
             rayas: None,
             teclado: None,
@@ -354,7 +357,7 @@ impl Ventana {
     }
 
     fn pal(&self) -> Paleta {
-        self.aj.paleta()
+        self.prueba.as_ref().map_or_else(|| self.aj.paleta(), Prueba::paleta)
     }
     fn avisa(&mut self, t: impl Into<String>) {
         self.avisos.push((t.into(), Instant::now()));
@@ -1108,7 +1111,7 @@ impl Ventana {
         let t0 = ahora();
         let mut c = std::mem::take(&mut self.charla);
         let nombres = Nombres(&self.nombres);
-        let estilo = self.aj.aspecto.estilo();
+        let estilo = self.aj.aspecto.estilo(self.fondo_ya().tapiz == crate::aspecto::Tapiz::Foto);
         let ancho = r.width() - 6.0;
         let mut u = ui.new_child(UiBuilder::new().max_rect(r).id_salt(("charla", &c.jid)));
         u.set_clip_rect(r);

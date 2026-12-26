@@ -951,6 +951,7 @@ impl Nucleo {
             Orden::FotoGrande { jid } => self.pide_foto(jid, true)?,
             Orden::Leido { chat } => self.leido(chat)?,
             Orden::Chat { chat, cambio } => self.cambia(chat, cambio)?,
+            Orden::Fondo { chat, fondo } => self.chats_sucios |= h.pon_fondo(&chat, fondo.as_deref())?,
             Orden::Interes { chat, interes } => self.chats_sucios |= h.pon_interes(&chat, interes)?,
             Orden::Pulsar { chat, id, hoja, boton, fila } => self.pulsa(chat, id, hoja, boton, fila)?,
             Orden::Votar { chat, id, opciones } => self.vota(chat, id, opciones)?,

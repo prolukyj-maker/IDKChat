@@ -207,7 +207,14 @@ impl Ventana {
     pub(super) fn entradas_pagina(&self, c: &Comandos) -> Option<Vec<Entrada>> {
         Some(match &c.pagina {
             Pagina::Todo | Pagina::Mensaje => return None,
-            Pagina::Chat(j) => self.entradas_chat(j),
+            Pagina::Chat(j) => {
+                let mut v = self.entradas_chat(j);
+                if *j == self.charla.jid {
+                    let al_lado = if self.chats.iter().any(|c| c.jid == *j && c.fondo.is_some()) { "propio" } else { "como los demás" };
+                    v.insert(v.len().saturating_sub(2), Entrada { titulo: "Fondo de este chat…".into(), al_lado: al_lado.into(), haz: Haz::Cosa(crate::atajos::Cosa::FondoChat) });
+                }
+                v
+            }
             Pagina::Grupo(chat) => self.entradas_grupo(chat),
             Pagina::Interes(chat) => {
                 let ya = self.chats.iter().find(|c| c.jid == *chat).map(|c| c.interes);

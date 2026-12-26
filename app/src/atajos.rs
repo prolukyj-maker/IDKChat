@@ -62,6 +62,8 @@ cosas! {
     IrEscribir "ir_escribir" "Ir a escribir" General ["Ctrl+Down"];
     Tema "tema" "Cambiar entre tinta, papel y tu tema" General [];
     Aspecto "aspecto" "Personalizar: colores, letra, globos y fondo" General ["Ctrl+Comma"];
+    Temas "temas" "Temas: elegir uno, guardar el tuyo" General [];
+    DePantalla "tema_pantalla" "Sacar los colores del fondo de pantalla" General [];
     Agrandar "agrandar" "Agrandar todo" General ["Ctrl+Plus" "Ctrl+Equals" "Ctrl+Shift+Plus"];
     Achicar "achicar" "Achicar todo" General ["Ctrl+Minus"];
     TamNormal "tam_normal" "Tamaño normal" General ["Ctrl+0"];
@@ -92,6 +94,7 @@ cosas! {
     PedirViejos "pedir_viejos" "Pedir mensajes anteriores al teléfono" Chats [];
     OpcionesChat "opciones_chat" "Opciones del chat" Chats ["Ctrl+M"];
     InfoGrupo "info_grupo" "Información del grupo" Chats ["Ctrl+I"];
+    FondoChat "fondo_chat" "Fondo solo para este chat" Chats [];
     CerrarChat "cerrar_chat" "Cerrar el chat" Chats ["Ctrl+W"];
     Adjuntar "adjuntar" "Adjuntar archivos" Escribir ["Ctrl+O"];
     Emojis "emojis" "Emojis" Escribir ["Ctrl+E"];
@@ -121,7 +124,7 @@ cosas! {
 }
 
 /// Las que no se cambian: moverse es igual en todas partes.
-pub const FIJAS: [(&str, &str); 10] = [
+pub const FIJAS: [(&str, &str); 11] = [
     ("↑ ↓ Inicio Fin RePág AvPág", "Moverse por chats, mensajes y listas"),
     ("Enter", "Abrir lo elegido, o enviar"),
     ("Mayús+Enter", "Bajar de línea al escribir"),
@@ -131,6 +134,7 @@ pub const FIJAS: [(&str, &str); 10] = [
     ("1 a 6 en un mensaje", "Reaccionar con 👍 ❤️ 😂 😮 😢 🔥"),
     ("← →  viendo una foto", "Foto anterior o siguiente"),
     ("Mayús+flechas en una foto", "Moverla cuando está acercada"),
+    ("Ctrl+Z  Ctrl+Mayús+Z", "Personalizando: deshacer y rehacer"),
     ("Retroceso sin texto", "Quitar el último adjunto"),
 ];
 

@@ -438,6 +438,10 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 tx.manda(Evento::Codigo("DEMO1234".into()));
                 luego.push_back((en(300), Orden::PedirCodigo(n.chars().filter(char::is_ascii_digit).collect())));
             }
+            Orden::Fondo { chat, fondo } => {
+                let _ = d.h.pon_fondo(&chat, fondo.as_deref());
+                d.chats();
+            }
             Orden::Interes { chat, interes } => {
                 let _ = d.h.pon_interes(&chat, interes);
                 d.chats();

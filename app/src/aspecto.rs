@@ -51,13 +51,17 @@ const fn de(fondo: u32, panel: u32, texto: u32, realce: u32) -> Colores {
 }
 
 /// Para no empezar de cero: siempre una tinta sobre un papel.
-pub const MUESTRAS: [(&str, Colores); 6] = [
+pub const MUESTRAS: [(&str, Colores); 10] = [
     ("Tinta", de(0x0E0E10, 0x151518, 0xF4F2EC, 0xF4F2EC)),
     ("Papel", de(0xF6F4EE, 0xFFFEFA, 0x121214, 0x121214)),
     ("Noche", de(0x000000, 0x000000, 0xF2F2F2, 0xF2F2F2)),
     ("Periódico", de(0xE9DFC8, 0xF3EBD8, 0x2A2118, 0x3B2C1D)),
     ("Cianotipo", de(0x0C2340, 0x123057, 0xEAF2FA, 0xEAF2FA)),
     ("Riso", de(0xFFF4EE, 0xFFFBF8, 0x3A0D14, 0xC4203A)),
+    ("Pizarra", de(0x16241E, 0x1D2E27, 0xECF2E8, 0xF2E6B8)),
+    ("Brasa", de(0x16100E, 0x201815, 0xF6EBE2, 0xE8784A)),
+    ("Lluvia", de(0xE4E9EE, 0xF4F7F9, 0x1B2530, 0x2F4A66)),
+    ("Sakura", de(0xFBEFF2, 0xFFF9FA, 0x3B1F2B, 0x8C2F54)),
 ];
 
 fn luz(c: Color32) -> f32 {
@@ -140,6 +144,147 @@ impl Colores {
     }
 }
 
+// ── Temas con nombre ─────────────────────────────────────────────────────
+
+/// Los temas que guardó la persona, y con cuál está.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Temas {
+    pub lista: Vec<(String, Colores)>,
+    pub actual: Option<String>,
+}
+const TOPE_TEMAS: usize = 60;
+
+fn limpio(t: &str) -> Option<String> {
+    let t: String = t.trim().chars().filter(|c| !c.is_control()).take(24).collect();
+    (!t.is_empty()).then_some(t)
+}
+
+impl Temas {
+    /// `propio`: los colores en uso. Antes solo cabía uno, sin nombre: ese se
+    /// guarda para que elegir otro no lo borre.
+    pub fn de(v: &Value, propio: Option<Colores>) -> Self {
+        let mut t = Temas::default();
+        match v["lista"].as_array() {
+            Some(l) => {
+                for x in l {
+                    if let (Some(n), Some(c)) = (x["nombre"].as_str(), Colores::lee(&x["colores"])) {
+                        let _ = t.pon(n, c);
+                    }
+                }
+                t.actual = v["actual"].as_str().filter(|n| t.busca(n).is_some()).map(str::to_owned);
+            }
+            None => {
+                if let Some(c) = propio.filter(|c| !MUESTRAS.iter().any(|m| m.1 == *c)) {
+                    let _ = t.pon("Mi tema", c);
+                }
+            }
+        }
+        t
+    }
+    pub fn guarda(&self) -> Value {
+        json!({ "actual": self.actual, "lista": self.lista.iter().map(|(n, c)| json!({ "nombre": n, "colores": c.guarda() })).collect::<Vec<_>>() })
+    }
+    pub fn busca(&self, nombre: &str) -> Option<Colores> {
+        self.lista.iter().find(|x| x.0 == nombre).map(|x| x.1)
+    }
+    /// Lo guarda y queda como el actual; con un nombre que ya está, lo cambia.
+    pub fn pon(&mut self, nombre: &str, c: Colores) -> Result<(), &'static str> {
+        let n = limpio(nombre).ok_or("ponle un nombre")?;
+        let caben = self.lista.len() < TOPE_TEMAS;
+        match self.lista.iter_mut().find(|x| x.0 == n) {
+            Some(x) => x.1 = c,
+            None if !caben => return Err("ya no caben más temas: borra alguno"),
+            None => self.lista.push((n.clone(), c)),
+        }
+        self.actual = Some(n);
+        Ok(())
+    }
+    /// Le cambia el nombre al actual.
+    pub fn llama(&mut self, nombre: &str) -> Result<(), &'static str> {
+        let n = limpio(nombre).ok_or("ponle un nombre")?;
+        if self.actual.as_ref() != Some(&n) && self.busca(&n).is_some() {
+            return Err("ya hay otro con ese nombre");
+        }
+        let x = self.lista.iter_mut().find(|x| Some(&x.0) == self.actual.as_ref()).ok_or("elige antes uno de los tuyos")?;
+        x.0.clone_from(&n);
+        self.actual = Some(n);
+        Ok(())
+    }
+    /// Borra el actual de la lista; los colores en uso no cambian.
+    pub fn borra(&mut self) {
+        if let Some(n) = self.actual.take() {
+            self.lista.retain(|x| x.0 != n);
+        }
+    }
+}
+
+// ── Colores de una imagen ────────────────────────────────────────────────
+
+/// El mismo tono con esa luz (0 negro, 1 blanco).
+fn con_luz(x: Color32, meta: f32) -> Color32 {
+    let sube = luz(x) < meta;
+    let punta = if sube { Color32::WHITE } else { Color32::BLACK };
+    let (mut a, mut b) = (0.0, 1.0);
+    for _ in 0..12 {
+        let k = (a + b) / 2.0;
+        if (luz(mezcla(x, punta, k)) < meta) == sube { a = k } else { b = k }
+    }
+    mezcla(x, punta, b)
+}
+/// (tono en grados, viveza de 0 a 1).
+fn tono(x: Color32) -> (f32, f32) {
+    let v = [x.r(), x.g(), x.b()].map(f32::from);
+    let (max, min) = (v[0].max(v[1]).max(v[2]), v[0].min(v[1]).min(v[2]));
+    let d = max - min;
+    if d < 1.0 {
+        return (0.0, 0.0);
+    }
+    let h = if max == v[0] { (v[1] - v[2]) / d } else if max == v[1] { (v[2] - v[0]) / d + 2.0 } else { (v[0] - v[1]) / d + 4.0 };
+    ((h * 60.0).rem_euclid(360.0), d / max.max(60.0))
+}
+
+/// Temas hechos con los colores de una imagen: uno oscuro y uno claro por
+/// cada color que destaque, hasta dos.
+pub fn de_imagen(d: &[u8]) -> Result<Vec<Colores>, String> {
+    Ok(de_puntos(&crate::imagenes::puntos(d)?))
+}
+fn de_puntos(p: &[Color32]) -> Vec<Colores> {
+    // Se juntan los parecidos: 16 pasos por color.
+    let mut cajas = std::collections::BTreeMap::<u16, [u32; 4]>::new();
+    for x in p.iter().filter(|x| x.a() > 127) {
+        let k = u16::from(x.r() >> 4) << 8 | u16::from(x.g() >> 4) << 4 | u16::from(x.b() >> 4);
+        let e = cajas.entry(k).or_default();
+        for (e, v) in e.iter_mut().zip([1, x.r().into(), x.g().into(), x.b().into()]) {
+            *e += v;
+        }
+    }
+    let total: u32 = cajas.values().map(|e| e[0]).sum();
+    let v: Vec<(f32, Color32)> = cajas.values().map(|e| (e[0] as f32 / total as f32, Color32::from_rgb((e[1] / e[0]) as u8, (e[2] / e[0]) as u8, (e[3] / e[0]) as u8))).collect();
+    let mejor = |f: &dyn Fn(f32, Color32) -> f32| v.iter().map(|x| (f(x.0, x.1), x.1)).filter(|x| x.0 > 0.0).max_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1);
+    let Some(base) = mejor(&|n, x| n * (0.3 + tono(x).1)) else { return vec![] };
+    // El del fondo va apagado: detrás de los mensajes no debe gritar.
+    let gris = con_luz(Color32::GRAY, luz(base));
+    let base = mezcla(base, gris, 0.55);
+    let vivo = |n: f32, x: Color32| if n > 0.002 && tono(x).1 > 0.3 { n.sqrt() * tono(x).1 * (0.2 + luz(x).sqrt()) } else { 0.0 };
+    let uno = mejor(&vivo);
+    let otro = uno.and_then(|u| {
+        mejor(&|n, x| {
+            let d = (tono(x).0 - tono(u).0).abs();
+            if d.min(360.0 - d) > 45.0 { vivo(n, x) } else { 0.0 }
+        })
+    });
+    let hace = |r: Option<Color32>| {
+        let oscuro = Colores { fondo: con_luz(base, 0.008), panel: con_luz(base, 0.016), texto: con_luz(base, 0.88), realce: r.map_or(con_luz(base, 0.88), |r| con_luz(r, luz(r).clamp(0.3, 0.7))) };
+        let claro = Colores { fondo: con_luz(base, 0.86), panel: con_luz(base, 0.95), texto: con_luz(base, 0.012), realce: r.map_or(con_luz(base, 0.012), |r| con_luz(r, luz(r).clamp(0.03, 0.14))) };
+        [oscuro.arreglados(), claro.arreglados()]
+    };
+    let mut t = hace(uno).to_vec();
+    if otro.is_some() {
+        t.extend(hace(otro));
+    }
+    t
+}
+
 pub fn hex(c: Color32) -> String {
     format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
 }
@@ -168,11 +313,49 @@ pub struct Aspecto {
     pub globo: Globo,
     pub tapiz: Tapiz,
     pub nota: u8,
+    /// Archivo de la foto del fondo, dentro de la carpeta de datos.
+    pub foto: String,
 }
 impl Default for Aspecto {
     fn default() -> Self {
         Self::de(&Value::Null)
     }
+}
+
+/// El fondo de un chat. Cada uno puede tener el suyo.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Fondo {
+    pub tapiz: Tapiz,
+    pub foto: String,
+    pub nota: u8,
+}
+impl Fondo {
+    /// Como se guarda junto al chat: «foto|fondo-1a2b.jpg|35».
+    pub fn escribe(&self) -> String {
+        format!("{}|{}|{}", self.tapiz.clave(), self.foto, self.nota)
+    }
+    pub fn lee(t: &str) -> Option<Fondo> {
+        let mut p = t.split('|');
+        let tapiz = p.next()?;
+        let tapiz = Tapiz::TODOS.iter().copied().find(|x| x.clave() == tapiz)?;
+        let foto = p.next().filter(|f| es_foto(f)).unwrap_or_default().to_owned();
+        let nota = p.next().and_then(|n| n.parse().ok()).unwrap_or(NOTA.2).clamp(NOTA.0, NOTA.1);
+        Some(Fondo { tapiz: if tapiz == Tapiz::Foto && foto.is_empty() { Tapiz::Puntos } else { tapiz }, foto, nota })
+    }
+}
+/// Solo nombres que ponemos nosotros: nada de rutas.
+fn es_foto(t: &str) -> bool {
+    t == FOTO || t.strip_prefix("fondo-").and_then(|t| t.strip_suffix(".jpg")).is_some_and(|t| t.len() == 16 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+/// Guarda una foto de fondo y devuelve su nombre. Cada foto tiene el suyo:
+/// puede haber varias, y deshacer necesita la anterior.
+pub fn guarda_foto(dir: &Path, d: &[u8]) -> Result<String, String> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    d.hash(&mut h);
+    let n = format!("fondo-{:016x}.jpg", h.finish());
+    pon(&dir.join(&n), d).map_err(|e| e.to_string())?;
+    Ok(n)
 }
 
 /// Lo que un mensaje necesita saber para medirse y pintarse.
@@ -226,6 +409,7 @@ impl Aspecto {
             globo: Globo::de(&v["globos"]),
             tapiz: Tapiz::de(&v["fondo"]),
             nota: num(&v["fondo_nota"], (f32::from(NOTA.0), f32::from(NOTA.1), f32::from(NOTA.2))) as u8,
+            foto: v["fondo_foto"].as_str().filter(|t| es_foto(t)).unwrap_or(FOTO).to_owned(),
         }
     }
     pub fn guarda(&self) -> Value {
@@ -238,6 +422,7 @@ impl Aspecto {
             "globos": self.globo.clave(),
             "fondo": self.tapiz.clave(),
             "fondo_nota": self.nota,
+            "fondo_foto": self.foto,
         })
     }
     pub fn paleta(&self, m: Modo) -> Paleta {
@@ -246,8 +431,15 @@ impl Aspecto {
             (m, _) => m.paleta(),
         }
     }
-    pub fn estilo(&self) -> Estilo {
-        Estilo { k: self.tam / LETRA.2, densidad: self.densidad, globo: self.globo, foto: self.tapiz == Tapiz::Foto }
+    pub fn fondo(&self) -> Fondo {
+        Fondo { tapiz: self.tapiz, foto: self.foto.clone(), nota: self.nota }
+    }
+    pub fn pon_fondo(&mut self, f: Fondo) {
+        (self.tapiz, self.foto, self.nota) = (f.tapiz, f.foto, f.nota);
+    }
+    /// `foto`: si el chat abierto tiene una detrás.
+    pub fn estilo(&self, foto: bool) -> Estilo {
+        Estilo { k: self.tam / LETRA.2, densidad: self.densidad, globo: self.globo, foto }
     }
     pub fn alto_chat(&self) -> f32 {
         match self.densidad {
@@ -273,6 +465,7 @@ pub struct Letra {
 const TOPE_LETRA: u64 = 40 * 1024 * 1024;
 const NORMAL: &str = "letra.ttf";
 const FUERTE: &str = "letra-fuerte.ttf";
+/// La única que cabía antes de que cada chat pudiera tener la suya.
 pub const FOTO: &str = "fondo.jpg";
 
 impl Letra {
@@ -394,6 +587,7 @@ impl Paquete {
             return Err("lo hizo una versión más nueva de IDKChat".into());
         }
         let mut aspecto = Aspecto::de(&v["aspecto"]);
+        aspecto.foto = FOTO.into();
         let foto = match v["foto"].as_str().filter(|_| aspecto.tapiz == Tapiz::Foto) {
             Some(t) => Some(crate::imagenes::para_fondo(&base64::engine::general_purpose::STANDARD.decode(t).map_err(|_| "la foto viene dañada")?)?),
             None => None,
@@ -415,8 +609,13 @@ pub enum Traido {
     Nada,
     Foto(Result<Vec<u8>, String>),
     Letra(Result<Letra, String>),
+    /// Temas sacados de una imagen.
+    Colores(Result<Vec<Colores>, String>),
     Paquete(Result<Box<Paquete>, String>),
     Guardado(Result<PathBuf, String>),
+}
+pub fn lee_colores(r: &Path) -> Result<Vec<Colores>, String> {
+    de_imagen(&lee(r, 64 * 1024 * 1024)?)
 }
 pub fn lee_foto(r: &Path) -> Result<Vec<u8>, String> {
     crate::imagenes::para_fondo(&lee(r, 64 * 1024 * 1024)?)
@@ -454,6 +653,68 @@ mod pruebas {
     }
 
     #[test]
+    fn los_colores_de_cualquier_imagen_se_leen() {
+        let lisa = |c: u32| vec![super::c(c); 500];
+        // Un cielo con un sol, un arcoíris, ruido, grises y de un solo color.
+        let cielo: Vec<Color32> = (0..1000).map(|i| if i % 20 == 0 { c(0xF08020) } else { c(0x3070B0 + i % 8) }).collect();
+        let arco: Vec<Color32> = (0..4096u32).map(|i| c(i * 4099 & 0xFFFFFF)).collect();
+        for (n, p) in [("cielo", cielo.clone()), ("arco", arco), ("negro", lisa(0)), ("blanco", lisa(0xFFFFFF)), ("gris", lisa(0x808080)), ("azul", lisa(0x0000FF)), ("amarillo", lisa(0xFFFF00))] {
+            let v = de_puntos(&p);
+            assert!(v.len() == 2 || v.len() == 4, "{n}");
+            for (k, x) in v.iter().enumerate() {
+                assert!(contraste(x.texto, x.fondo) >= 7.0 && contraste(x.texto, x.panel) >= 7.0, "{n} {x:?}");
+                assert!(contraste(x.realce, x.fondo) >= 2.5, "el resalte se distingue: {n} {x:?}");
+                assert!(contraste(x.paleta().sobre_realce, x.realce) >= LEGIBLE, "{n} {x:?}");
+                assert_eq!(x.paleta().oscuro, k % 2 == 0, "{n}: uno oscuro y uno claro");
+            }
+        }
+        // El sol manda en el resalte y el cielo en el fondo.
+        let v = de_puntos(&cielo);
+        let t: Vec<f32> = v.iter().map(|x| tono(x.realce).0).collect();
+        assert_eq!(v.len(), 4);
+        assert!(t.iter().any(|t| (10.0..50.0).contains(t)) && t.iter().any(|t| (190.0..230.0).contains(t)), "{t:?}");
+        assert!((180.0..240.0).contains(&tono(v[0].fondo).0));
+        assert!(de_puntos(&[]).is_empty() && de_puntos(&[Color32::TRANSPARENT; 9]).is_empty());
+        assert_eq!(de_imagen(&jpg(300)).unwrap().len() % 2, 0);
+        assert!(de_imagen(b"nada").is_err());
+    }
+
+    #[test]
+    fn temas_con_nombre() {
+        let (a, b) = (MUESTRAS[3].1, MUESTRAS[4].1);
+        let mut t = Temas::default();
+        assert!(t.pon("  ", a).is_err() && t.llama("x").is_err());
+        t.pon(" Uno ", a).unwrap();
+        t.pon("Dos", b).unwrap();
+        assert_eq!((t.lista.len(), t.actual.as_deref()), (2, Some("Dos")));
+        assert!(t.llama("Uno").is_err(), "no pisa a otro");
+        t.llama("Tres").unwrap();
+        t.pon("Uno", b).unwrap();
+        assert_eq!((t.lista.len(), t.busca("Uno"), t.busca("Dos")), (2, Some(b), None));
+        assert_eq!(Temas::de(&t.guarda(), None), t);
+        t.borra();
+        assert_eq!((t.lista.len(), t.actual.as_deref()), (1, None));
+        // El tema sin nombre de antes no se pierde; uno de los listos no se copia.
+        let mio = Colores { realce: Color32::RED, ..a };
+        assert_eq!(Temas::de(&Value::Null, Some(mio)).busca("Mi tema"), Some(mio));
+        assert_eq!(Temas::de(&Value::Null, Some(a)), Temas::default());
+    }
+
+    #[test]
+    fn el_fondo_de_un_chat_se_escribe_y_se_lee() {
+        let d = tempfile::tempdir().unwrap();
+        let foto = guarda_foto(d.path(), b"una").unwrap();
+        assert_ne!(foto, guarda_foto(d.path(), b"otra").unwrap());
+        assert!(d.path().join(&foto).exists());
+        let f = Fondo { tapiz: Tapiz::Foto, foto, nota: 60 };
+        assert_eq!(Fondo::lee(&f.escribe()), Some(f));
+        assert_eq!(Fondo::lee("rayas||35").map(|f| f.tapiz), Some(Tapiz::Rayas));
+        // Nada de salirse de la carpeta.
+        assert_eq!(Fondo::lee("foto|../../otra.jpg|35").map(|f| (f.tapiz, f.foto)), Some((Tapiz::Puntos, String::new())));
+        assert_eq!(Fondo::lee("no sé"), None);
+    }
+
+    #[test]
     fn colores_escritos() {
         assert_eq!(de_hex(" #1a2B3c "), Some(c(0x1A2B3C)));
         assert_eq!(de_hex("1a2B3c").map(hex).as_deref(), Some("#1A2B3C"));
@@ -468,7 +729,7 @@ mod pruebas {
 
     #[test]
     fn exportar_e_importar_da_lo_mismo() {
-        let a = Aspecto { propio: Some(MUESTRAS[4].1), letra: Some("Lora".into()), tam: 17.5, zoom: 120, densidad: Densidad::Compacta, globo: Globo::Recto, tapiz: Tapiz::Foto, nota: 60 };
+        let a = Aspecto { propio: Some(MUESTRAS[4].1), letra: Some("Lora".into()), tam: 17.5, zoom: 120, densidad: Densidad::Compacta, globo: Globo::Recto, tapiz: Tapiz::Foto, nota: 60, foto: FOTO.into() };
         let p = Paquete { modo: Modo::Propio, aspecto: a.clone(), atajos: json!({"tema": ["Ctrl+T"]}), foto: Some(jpg(400)) };
         let q = Paquete::lee(p.escribe().as_bytes()).ok().expect("se entiende");
         assert_eq!((q.aspecto, q.modo, q.atajos), (a, Modo::Propio, p.atajos));

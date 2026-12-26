@@ -1,7 +1,7 @@
 //! Imágenes en pantalla: se decodifican en otro hilo, se guardan a la medida
 //! en que se ven y se sueltan cuando dejan de usarse.
 
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions, Vec2, vec2};
+use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions, Vec2, vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -163,6 +163,12 @@ pub fn para_fondo(d: &[u8]) -> Result<Vec<u8>, String> {
     let mut v = vec![];
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut v, 86).encode(&px, a as u32, b as u32, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
     Ok(v)
+}
+
+/// Los colores de una imagen, en pequeño.
+pub fn puntos(d: &[u8]) -> Result<Vec<Color32>, String> {
+    let (i, _) = decodifica(d, 128)?.into_iter().next().ok_or("la imagen está vacía")?;
+    Ok(i.pixels().to_vec())
 }
 
 fn a_medida(i: image::RgbaImage, lado: u32) -> ColorImage {

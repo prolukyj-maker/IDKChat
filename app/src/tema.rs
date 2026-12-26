@@ -15,7 +15,7 @@ pub enum Modo {
 }
 
 /// Colores por su función, para que los dos modos compartan el dibujo.
-#[derive(Clone, Copy)]
+#[derive(PartialEq, Clone, Copy)]
 pub struct Paleta {
     pub fondo: Color32,
     pub panel: Color32,

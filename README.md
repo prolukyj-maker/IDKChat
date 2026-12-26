@@ -80,10 +80,14 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   bandeja. Abrirlo otra vez muestra el que ya estaba. En el menú se cambia eso y
   se elige si inicia con el sistema. Ctrl+Q lo cierra del todo.
 
-- **Personalizar** (Ctrl+,): tinta, papel o un tema propio con cuatro colores,
-  otra letra, tamaños, densidad, forma de los globos y fondo del chat. Si unos
-  colores no se leen, la letra se ajusta. «Exportar» lo guarda en un archivo con
-  los atajos y la foto de fondo, para llevarlo a otro equipo; la letra no va.
+- **Personalizar** (Ctrl+,): un panel por secciones y con búsqueda. Los temas
+  listos se ven puestos antes de aceptarlos; los tuyos se guardan con nombre, se
+  hacen a mano con cuatro colores o salen del fondo de pantalla o de una imagen.
+  Si unos colores no se leen, la letra se ajusta. También la letra, tamaños,
+  densidad, forma de los globos y fondo, para todos los chats o solo para uno.
+  Ctrl+Z y Ctrl+Mayús+Z deshacen y rehacen mientras el panel está abierto.
+  «Exportar» guarda lo que usas en un archivo con los atajos y la foto de fondo,
+  para llevarlo a otro equipo; la letra no va.
 
 ## Lo que usa del sistema
 

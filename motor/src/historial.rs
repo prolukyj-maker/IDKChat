@@ -423,6 +423,21 @@ impl Historial {
     pub fn interes(&self, chat: &str) -> Res<Interes> {
         Ok(interes_de(self.marcado(chat, SOLO_MENCIONES)?, self.marcado(chat, SIN_AVISOS)?))
     }
+    /// El fondo de ese chat. Es una marca más, así que acompaña al chat cuando
+    /// se juntan sus dos identidades.
+    pub fn pon_fondo(&self, chat: &str, fondo: Option<&str>) -> Res<bool> {
+        let que = fondo.map(|f| format!("fondo:{f}"));
+        if let Some(q) = &que
+            && self.marcado(chat, q)?
+        {
+            return Ok(false);
+        }
+        let n = self.db.prepare_cached("DELETE FROM marcas WHERE chat=? AND que>='fondo:' AND que<'fondo;'")?.execute([chat])?;
+        Ok(match que {
+            Some(q) => self.pon_marca(chat, &q, true)?,
+            None => n > 0,
+        })
+    }
     /// Por qué ese mensaje es para mí, si lo es.
     pub fn por(&self, m: &Mensaje) -> Res<Por> {
         if m.nombra.iter().any(|n| n.yo) {
@@ -778,7 +793,8 @@ impl Historial {
         let mut q = self.db.prepare_cached(
             "SELECT c.jid,c.hora,c.sin_leer,c.fijado,c.silenciado=1 OR c.silenciado>unixepoch(),c.archivado,n.nombre,m.texto,m.tipo,m.mio,m.entrega,m.autor,
                EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='no_leido'), EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='fuera'), m.id,
-               EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='solo_menciones'), EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='sin_avisos')
+               EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='solo_menciones'), EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='sin_avisos'),
+               (SELECT substr(que,7) FROM marcas WHERE chat=c.jid AND que>='fondo:' AND que<'fondo;' LIMIT 1)
              FROM chats c LEFT JOIN nombres n ON n.jid=c.jid
              LEFT JOIN mensajes m ON m.chat=c.jid AND m.id=(SELECT id FROM mensajes WHERE chat=c.jid ORDER BY hora DESC,id DESC LIMIT 1)
              WHERE c.hora>0 ORDER BY c.fijado DESC,c.hora DESC,c.jid",
@@ -807,6 +823,7 @@ impl Historial {
                         marcado: r.get(12)?,
                         fuera: r.get(13)?,
                         interes: interes_de(r.get(15)?, r.get(16)?),
+                        fondo: r.get(17)?,
                         resumen,
                         de: String::new(),
                         nombra: vec![],
@@ -1287,6 +1304,22 @@ mod pruebas {
         assert!(h.chats().unwrap().is_empty());
         h.guarda(&msj(ANA, "d", 40, "volví")).unwrap();
         assert_eq!(h.chats().unwrap().len(), 1);
+    }
+    #[test]
+    fn el_fondo_de_un_chat_va_con_el() {
+        const LID: &str = "77000011122233@lid";
+        let h = Historial::en_memoria().unwrap();
+        h.guarda(&msj(LID, "a", 10, "a")).unwrap();
+        let ve = |h: &Historial| h.chats().unwrap()[0].fondo.clone();
+        assert_eq!(ve(&h), None);
+        assert!(h.pon_fondo(LID, Some("rayas||35")).unwrap() && !h.pon_fondo(LID, Some("rayas||35")).unwrap());
+        assert!(h.pon_fondo(LID, Some("liso||35")).unwrap());
+        assert_eq!(ve(&h).as_deref(), Some("liso||35"));
+        // Al saberse su teléfono, el chat cambia de identidad y no lo pierde.
+        assert!(h.une(LID, ANA).unwrap());
+        assert_eq!((h.chats().unwrap()[0].jid.as_str(), ve(&h).as_deref()), (ANA, Some("liso||35")));
+        assert!(h.pon_fondo(ANA, None).unwrap() && !h.pon_fondo(ANA, None).unwrap());
+        assert_eq!(ve(&h), None);
     }
     #[test]
     fn de_que_avisa_y_por_que() {
