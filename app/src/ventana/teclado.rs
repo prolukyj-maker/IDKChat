@@ -147,7 +147,7 @@ impl Comandos {
 impl Ventana {
     /// Hay algo encima que se queda con las teclas.
     pub(super) fn tapado(&self) -> bool {
-        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.panel.is_some() || self.grabacion.is_some()
+        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.panel.is_some() || self.grabacion.is_some()
     }
 
     pub(super) fn a_zona(&mut self, ctx: &egui::Context, z: Zona) {
@@ -296,6 +296,10 @@ impl Ventana {
         if c != Cosa::Ayuda {
             self.teclado = None;
         }
+        // Estos se ven mejor con el panel abierto.
+        if !matches!(c, Cosa::Aspecto | Cosa::Tema | Cosa::Agrandar | Cosa::Achicar | Cosa::TamNormal | Cosa::Exportar | Cosa::Importar) {
+            self.gusto = None;
+        }
         if c.grupo() == Grupo::Mensaje {
             let Some(i) = self.elegido() else { return };
             let m = self.charla.filas[i].m.clone();
@@ -339,10 +343,20 @@ impl Ventana {
             Cosa::IrMensajes => self.a_zona(ctx, Zona::Mensajes),
             Cosa::IrEscribir => self.a_zona(ctx, Zona::Escribir),
             Cosa::Tema => {
-                self.aj.modo = if self.aj.modo == Modo::Tinta { Modo::Papel } else { Modo::Tinta };
-                tema::aplica(ctx, self.aj.modo);
-                self.guarda_ajustes();
+                let m = self.aj.siguiente_modo();
+                self.cambia_modo(ctx, m);
             }
+            Cosa::Aspecto if self.gusto.is_some() => {
+                self.gusto = None;
+                suelta_foco(ctx);
+                self.enfocar = self.zona == Zona::Escribir && abierto;
+            }
+            Cosa::Aspecto => self.abre_gusto(),
+            Cosa::Agrandar => self.agranda(ctx, 1),
+            Cosa::Achicar => self.agranda(ctx, -1),
+            Cosa::TamNormal => self.agranda(ctx, 0),
+            Cosa::Exportar => self.exporta(ctx),
+            Cosa::Importar => self.importa(ctx),
             Cosa::Avisar => {
                 self.aj.avisar = !self.aj.avisar;
                 self.guarda_ajustes();

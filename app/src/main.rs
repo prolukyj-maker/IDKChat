@@ -9,6 +9,7 @@
 
 mod ajustes;
 mod arrastre;
+mod aspecto;
 mod atajos;
 mod bandeja;
 mod burbuja;
@@ -85,7 +86,9 @@ fn main() -> eframe::Result {
         }
     };
     let icono = image::load_from_memory(include_bytes!("../recursos/icono.png")).map(|i| i.into_rgba8()).ok().map(|i| egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() });
-    let aj = ajustes::Ajustes::abre((!demo).then(|| datos.join("ventana.json")));
+    let mut aj = ajustes::Ajustes::abre((!demo).then(|| datos.join("ventana.json")));
+    // La demostración también deja probar una letra o una foto, sin guardarlas.
+    aj.carpeta = Some(if demo { motor.carpeta_envios() } else { datos.clone() });
     let mut m = Memoria::nueva(motor, aj);
     m.bandeja = bandeja::Bandeja::nueva(m.buzon.clone());
     unica.atiende(m.buzon.clone());
@@ -110,7 +113,7 @@ fn main() -> eframe::Result {
             }
             Sigue::Responde(r) => {
                 // De tamaño fijo: así los escritorios en mosaico la dejan flotando.
-                let v = v.with_title("Responder - IDKChat").with_inner_size(responde::TAM).with_resizable(false);
+                let v = v.with_title("Responder - IDKChat").with_inner_size(responde::TAM.map(|x| x * m.aj.aspecto.escala())).with_resizable(false);
                 eframe::run_native("idkchat", opciones(v), Box::new(move |cc| Ok(Box::new(responde::Responde::nueva(cc, m, c, r)))))?;
             }
         }

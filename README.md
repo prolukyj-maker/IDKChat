@@ -21,7 +21,8 @@ todo se elimina esa carpeta.
   recibe `Evento`; no sabe qué librería hay debajo.
   - `conexion.rs` y `decodifica.rs` son los únicos que usan `whatsapp-rust`.
   - `historial.rs`, la base y la importación. `demo.rs`, el motor de mentira.
-- `app/`: la ventana (egui). `tema.rs` colores y tramas, `burbuja.rs` los
+- `app/`: la ventana (egui). `tema.rs` tinta, papel y
+  tramas, `aspecto.rs` lo que se personaliza, `burbuja.rs` los
   mensajes, `formato.rs` sus estilos, `imagenes.rs` fotos y stickers,
   `sonido.rs` audio, video y grabación, `atajos.rs` las teclas, `portapapeles.rs` y `arrastre.rs`
   copiar, pegar y soltar. `ventana.rs` y su carpeta, lo demás: `teclado.rs`
@@ -65,6 +66,11 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   bandeja. Abrirlo otra vez muestra el que ya estaba. En el menú se cambia eso y
   se elige si inicia con el sistema. Ctrl+Q lo cierra del todo.
 
+- **Personalizar** (Ctrl+,): tinta, papel o un tema propio con cuatro colores,
+  otra letra, tamaños, densidad, forma de los globos y fondo del chat. Si unos
+  colores no se leen, la letra se ajusta. «Exportar» lo guarda en un archivo con
+  los atajos y la foto de fondo, para llevarlo a otro equipo; la letra no va.
+
 ## Lo que usa del sistema
 
 - `ffmpeg`, y `pacat`/`parec` (vienen con `libpulse`) o `pw-cat`: audio, video
@@ -91,6 +97,7 @@ los atajos; **Ctrl+K** abre la paleta de comandos, que también busca chats.
   Ctrl+O adjunta, Ctrl+E emojis, Ctrl+Mayús+E stickers, Ctrl+R graba.
 - **Chats:** Alt+↑/↓ cambia de chat, Alt+Mayús+↓ va al siguiente sin leer,
   Ctrl+F busca en el chat y Ctrl+Mayús+F en todos.
+- **Tamaño:** Ctrl++ y Ctrl+- agrandan y achican todo; Ctrl+0 lo deja normal.
 - **Esc** siempre vuelve un paso atrás.
 
 ## Pruebas y registro

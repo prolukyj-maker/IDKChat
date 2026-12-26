@@ -32,10 +32,12 @@ enum Que {
 pub struct Columna {
     trozos: Vec<(Rect, Que)>,
     pub tam: Vec2,
+    /// Por cuánto se multiplica la letra.
+    k: f32,
 }
 impl Columna {
-    fn con(ancho: f32) -> Self {
-        Columna { trozos: vec![], tam: vec2(ancho, 0.0) }
+    fn con(ancho: f32, k: f32) -> Self {
+        Columna { trozos: vec![], tam: vec2(ancho, 0.0), k }
     }
     fn pon(&mut self, alto: f32, q: Que) {
         let y = if self.trozos.is_empty() { 0.0 } else { self.tam.y + ENTRE };
@@ -49,8 +51,8 @@ impl Columna {
         }
     }
     fn boton(&mut self, ui: &Ui, texto: &str, nota: &str, a: Option<Accion>) {
-        let g = letras(ui, texto, tema::fuerte(13.5), self.tam.x - 20.0, 3);
-        let n = (!nota.is_empty()).then(|| letras(ui, nota, tema::normal(11.0), self.tam.x - 20.0, 1));
+        let g = letras(ui, texto, tema::fuerte(13.5 * self.k), self.tam.x - 20.0, 3);
+        let n = (!nota.is_empty()).then(|| letras(ui, nota, tema::normal(11.0 * self.k), self.tam.x - 20.0, 1));
         let alto = g.size().y + n.as_ref().map(|n| n.size().y).unwrap_or(0.0) + 14.0;
         self.pon(alto.max(32.0), Que::Boton(g, n, a));
     }
@@ -127,13 +129,13 @@ fn nota_boton(b: &Boton) -> String {
 
 /// `texto`: ancho del texto del mensaje, para que todo quede parejo.
 /// `nombre`: cómo se llama alguien, para saber quién votó.
-pub fn mide(ui: &Ui, m: &Mensaje, util: f32, texto: f32, hoja: usize, nombre: &dyn Fn(&str) -> String) -> Partes {
+pub fn mide(ui: &Ui, m: &Mensaje, util: f32, texto: f32, hoja: usize, k: f32, nombre: &dyn Fn(&str) -> String) -> Partes {
     let w = ANCHO.max(texto).min(util);
     let mut p = Partes::default();
     match &m.extra {
         Extra::Nada => {}
         Extra::Botones(b) if b.hojas.len() > 1 => {
-            let mut v: Vec<Columna> = b.hojas.iter().enumerate().map(|(i, h)| tarjeta(ui, m, h, i, b.hojas.len(), w)).collect();
+            let mut v: Vec<Columna> = b.hojas.iter().enumerate().map(|(i, h)| tarjeta(ui, m, h, i, b.hojas.len(), w, k)).collect();
             // Todas miden lo mismo: pasar de una a otra no mueve el chat.
             let alto = v.iter().map(|c| c.tam.y).fold(0.0, f32::max);
             let mut c = v.swap_remove(hoja.min(b.hojas.len() - 1));
@@ -142,19 +144,19 @@ pub fn mide(ui: &Ui, m: &Mensaje, util: f32, texto: f32, hoja: usize, nombre: &d
         }
         Extra::Botones(b) => {
             let Some(h) = b.hojas.first() else { return p };
-            let mut a = Columna::con(w);
+            let mut a = Columna::con(w, k);
             if !h.foto.is_empty() {
                 a.pon(w * 0.5, Que::Foto(0));
             }
-            a.texto(ui, &h.titulo, tema::fuerte(14.5), false);
+            a.texto(ui, &h.titulo, tema::fuerte(14.5 * k), false);
             p.arriba = Some(a).filter(|a| !a.trozos.is_empty());
-            let mut c = Columna::con(w);
-            c.texto(ui, &h.pie, tema::normal(12.0), true);
+            let mut c = Columna::con(w, k);
+            c.texto(ui, &h.pie, tema::normal(12.0 * k), true);
             pon_botones(ui, &mut c, m, h, 0);
             p.abajo = Some(c).filter(|c| !c.trozos.is_empty());
         }
         Extra::Encuesta(e) => {
-            let mut a = Columna::con(w);
+            let mut a = Columna::con(w, k);
             let cerrada = e.cierra > 0 && e.cierra <= chrono::Utc::now().timestamp();
             let como = match e.hasta {
                 _ if cerrada => "Encuesta cerrada".to_owned(),
@@ -162,35 +164,35 @@ pub fn mide(ui: &Ui, m: &Mensaje, util: f32, texto: f32, hoja: usize, nombre: &d
                 0 => "Encuesta: elige una o varias".into(),
                 n => format!("Encuesta: elige hasta {n}"),
             };
-            a.texto(ui, &como, tema::normal(12.0), true);
+            a.texto(ui, &como, tema::normal(12.0 * k), true);
             p.arriba = Some(a);
-            let mut c = Columna::con(w);
+            let mut c = Columna::con(w, k);
             for (i, o) in e.opciones.iter().enumerate() {
                 let n = e.cuenta(i);
-                let texto = letras(ui, o.trim(), tema::normal(14.0), w - 62.0, 4);
-                let cuenta = letras(ui, &n.to_string(), tema::fuerte(12.5), 40.0, 1);
+                let texto = letras(ui, o.trim(), tema::normal(14.0 * k), w - 62.0, 4);
+                let cuenta = letras(ui, &n.to_string(), tema::fuerte(12.5 * k), 40.0, 1);
                 let quienes = e.votos.iter().filter(|v| v.1.contains(&i)).map(|v| nombre(&v.0)).collect::<Vec<_>>().join("\n");
                 let parte = n as f32 / e.votos.len().max(1) as f32;
                 c.pon(texto.size().y + 18.0, Que::Opcion { texto, cuenta, parte, mia: e.mios.contains(&i), varias: e.hasta != 1, accion: puede_votar(e, cerrada).then_some(Accion::Votar(i)), quienes });
             }
             if !e.votable {
-                c.texto(ui, "Para votar en esta, usa tu teléfono.", tema::normal(12.0), true);
+                c.texto(ui, "Para votar en esta, usa tu teléfono.", tema::normal(12.0 * k), true);
             }
             p.abajo = Some(c);
         }
         Extra::Lugar(l) => {
-            let mut a = Columna::con(w);
+            let mut a = Columna::con(w, k);
             a.pon(w * 0.46, Que::Mapa);
             p.arriba = Some(a);
-            let mut c = Columna::con(w);
+            let mut c = Columna::con(w, k);
             c.boton(ui, "Ver en el mapa", &format!("Abre {}", sitio(&l.enlace())), Some(Accion::Enlace(l.enlace())));
             p.abajo = Some(c);
         }
         Extra::Personas(v) => {
-            let mut c = Columna::con(w.min(250.0));
-            for k in v.iter().take(12) {
-                c.texto(ui, if k.nombre.is_empty() { "Contacto" } else { &k.nombre }, tema::fuerte(14.0), false);
-                for t in &k.telefonos {
+            let mut c = Columna::con(w.min(250.0), k);
+            for x in v.iter().take(12) {
+                c.texto(ui, if x.nombre.is_empty() { "Contacto" } else { &x.nombre }, tema::fuerte(14.0 * k), false);
+                for t in &x.telefonos {
                     if t.whatsapp.is_empty() {
                         c.boton(ui, &t.visto, "Copia el número", Some(Accion::Copiar(t.visto.clone())));
                     } else {
@@ -199,17 +201,17 @@ pub fn mide(ui: &Ui, m: &Mensaje, util: f32, texto: f32, hoja: usize, nombre: &d
                 }
             }
             if v.len() > 12 {
-                c.texto(ui, &format!("y {} más", v.len() - 12), tema::normal(12.0), true);
+                c.texto(ui, &format!("y {} más", v.len() - 12), tema::normal(12.0 * k), true);
             }
             p.abajo = Some(c);
         }
         Extra::Html => {
-            let mut c = Columna::con(w);
+            let mut c = Columna::con(w, k);
             c.boton(ui, "Abrir la página", "Aislada, en tu navegador", Some(Accion::Html));
             p.abajo = Some(c);
         }
         Extra::UnaVez { estado: UnaVez::Aqui, .. } if !m.mio => {
-            let mut c = Columna::con(w);
+            let mut c = Columna::con(w, k);
             c.boton(ui, "Abrir", "Solo una vez", Some(Accion::AbrirUnaVez));
             p.abajo = Some(c);
         }
@@ -228,15 +230,15 @@ fn pon_botones(ui: &Ui, c: &mut Columna, m: &Mensaje, h: &Hoja, i: usize) {
     }
 }
 
-fn tarjeta(ui: &Ui, m: &Mensaje, h: &Hoja, i: usize, n: usize, w: f32) -> Columna {
-    let mut c = Columna::con(w);
+fn tarjeta(ui: &Ui, m: &Mensaje, h: &Hoja, i: usize, n: usize, w: f32, k: f32) -> Columna {
+    let mut c = Columna::con(w, k);
     c.pon(26.0, Que::Pasa(i, n));
     if !h.foto.is_empty() {
         c.pon(w * 0.5, Que::Foto(i));
     }
-    c.texto(ui, &h.titulo, tema::fuerte(14.0), false);
-    c.texto(ui, &h.texto, tema::normal(13.5), false);
-    c.texto(ui, &h.pie, tema::normal(12.0), true);
+    c.texto(ui, &h.titulo, tema::fuerte(14.0 * k), false);
+    c.texto(ui, &h.texto, tema::normal(13.5 * k), false);
+    c.texto(ui, &h.pie, tema::normal(12.0 * k), true);
     pon_botones(ui, &mut c, m, h, i);
     c
 }

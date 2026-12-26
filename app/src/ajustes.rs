@@ -1,7 +1,8 @@
 //! Lo que la persona elige, guardado en `ventana.json`.
 
+use crate::aspecto::{Aspecto, Letra};
 use crate::atajos::Atajos;
-use crate::tema::Modo;
+use crate::tema::{Modo, Paleta};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -31,7 +32,10 @@ impl Muestra {
 pub struct Ajustes {
     /// Dónde se guardan; la demostración no guarda nada.
     pub archivo: Option<PathBuf>,
+    /// Donde van la letra y la foto del fondo que se elijan.
+    pub carpeta: Option<PathBuf>,
     pub modo: Modo,
+    pub aspecto: Aspecto,
     pub avisar: bool,
     pub muestra: Muestra,
     /// Velocidad de las notas de voz.
@@ -66,7 +70,9 @@ impl Ajustes {
     fn de(v: &Value) -> Self {
         Ajustes {
             archivo: None,
-            modo: if v["modo"].as_str() == Some("papel") { Modo::Papel } else { Modo::Tinta },
+            carpeta: None,
+            modo: Modo::de(&v["modo"]),
+            aspecto: Aspecto::de(&v["aspecto"]),
             avisar: v["avisar"].as_bool().unwrap_or(true),
             muestra: Muestra::de(&v["aviso_muestra"]),
             vel: v["velocidad"].as_f64().map(|v| v as f32).filter(|v| [1.0, 1.5, 2.0].contains(v)).unwrap_or(1.0),
@@ -79,7 +85,8 @@ impl Ajustes {
 
     fn json(&self) -> Value {
         json!({
-            "modo": if self.modo == Modo::Papel { "papel" } else { "tinta" },
+            "modo": self.modo.clave(),
+            "aspecto": self.aspecto.guarda(),
             "avisar": self.avisar,
             "aviso_muestra": self.muestra.clave(),
             "velocidad": self.vel,
@@ -88,6 +95,22 @@ impl Ajustes {
             "segundo_plano": self.segundo_plano,
             "explicado": self.explicado,
         })
+    }
+
+    pub fn paleta(&self) -> Paleta {
+        self.aspecto.paleta(self.modo)
+    }
+    /// La letra elegida, si su copia sigue bien.
+    pub fn letra(&self) -> Option<Letra> {
+        Letra::guardada(self.carpeta.as_ref()?, self.aspecto.letra.as_ref()?)
+    }
+    /// Tinta, papel y, si hay uno, el tema propio.
+    pub fn siguiente_modo(&self) -> Modo {
+        match self.modo {
+            Modo::Tinta => Modo::Papel,
+            Modo::Papel if self.aspecto.propio.is_some() => Modo::Propio,
+            _ => Modo::Tinta,
+        }
     }
 
     /// Se escribe aparte y se cambia de golpe: un corte de luz no deja el
@@ -113,6 +136,11 @@ mod pruebas {
         let mut a = Ajustes::abre(Some(r.clone()));
         assert!(a.avisar && a.segundo_plano && !a.explicado);
         (a.avisar, a.segundo_plano, a.vel, a.modo) = (false, false, 1.5, Modo::Papel);
+        assert_eq!(a.siguiente_modo(), Modo::Tinta);
+        a.aspecto.propio = Some(crate::aspecto::MUESTRAS[3].1);
+        assert_eq!(a.siguiente_modo(), Modo::Propio);
+        a.modo = Modo::Propio;
+        a.aspecto.tam = 18.0;
         a.muestra = a.muestra.siguiente();
         assert_eq!(a.muestra, Muestra::Nombre);
         a.atajos.pon(Cosa::Tema, Combo::lee("Ctrl+T").unwrap()).unwrap();

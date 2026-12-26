@@ -13,7 +13,7 @@ pub(super) fn abre(tam: [f32; 2], modo: Modo) -> Banco {
         v.aj.modo = modo;
         // Nada de avisos en el escritorio de quien prueba.
         v.aj.avisar = false;
-        tema::aplica(&cc.egui_ctx, modo);
+        tema::aplica(&cc.egui_ctx, modo.paleta());
         v
     });
     hasta(&mut h, "llegan los chats", |v| !v.chats.is_empty());
@@ -314,7 +314,7 @@ fn silenciar_un_chat_y_ocultar_los_avisos() {
     con_chat(&mut h, MORA);
     h.state_mut().aj.modo = Modo::Papel;
     let c = h.ctx.clone();
-    tema::aplica(&c, Modo::Papel);
+    tema::aplica(&c, Modo::Papel.paleta());
     let p = pos2(1080.0 - 70.0, CABECERA / 2.0);
     for pressed in [true, false] {
         h.event(egui::Event::PointerMoved(p));
@@ -536,4 +536,144 @@ fn lugares_personas_y_paginas() {
     t(&mut h, Key::Enter);
     t(&mut h, Key::Enter);
     hasta(&mut h, "abre el chat de esa persona", |v| v.charla.jid.starts_with("573000000016"));
+}
+
+// ── Personalizar ─────────────────────────────────────────────────────────
+use crate::aspecto::{Aspecto, Densidad, Globo, MUESTRAS, Paquete, Tapiz, Traido};
+use egui_kittest::kittest::Queryable;
+
+fn toca(h: &mut Banco, t: &str) {
+    h.get_by_label(t).click();
+    h.run_steps(4);
+}
+/// Una foto con luces y sombras, para ver si se lee encima.
+fn foto_prueba() -> Vec<u8> {
+    let i = image::RgbImage::from_fn(900, 600, |x, y| if (x / 90 + y / 75) % 2 == 0 { image::Rgb([240, (x / 4) as u8, 60]) } else { image::Rgb([20, 60, (y / 3) as u8]) });
+    let mut d = std::io::Cursor::new(vec![]);
+    i.write_to(&mut d, image::ImageFormat::Png).unwrap();
+    crate::imagenes::para_fondo(&d.into_inner()).unwrap()
+}
+
+#[test]
+fn personalizar_a_la_vista_y_guardado() {
+    let d = tempfile::tempdir().unwrap();
+    let mut h = abre([1080.0, 860.0], Modo::Tinta);
+    let v = h.state_mut();
+    (v.aj.carpeta, v.aj.archivo) = (Some(d.path().into()), Some(d.path().join("ventana.json")));
+    con_chat(&mut h, GRUPO);
+    tecla(&mut h, CTRL, Key::Comma);
+    assert!(h.state().gusto.is_some());
+    captura(&mut h, "gusto-tinta");
+    // Con teclas: de «Tinta» a «Papel».
+    t(&mut h, Key::Tab);
+    t(&mut h, Key::Enter);
+    assert_eq!(h.state().aj.modo, Modo::Papel);
+    captura(&mut h, "gusto-papel");
+    toca(&mut h, "Mi tema");
+    assert_eq!(h.state().aj.aspecto.propio.map(|c| c.fondo), Some(Modo::Papel.paleta().fondo), "empieza con lo que se veía");
+    toca(&mut h, "Cianotipo");
+    toca(&mut h, "Compacta");
+    toca(&mut h, "Rectos");
+    toca(&mut h, "Rayas");
+    let a = h.state().aj.aspecto.clone();
+    assert_eq!((a.propio, a.densidad, a.globo, a.tapiz), (Some(MUESTRAS[4].1), Densidad::Compacta, Globo::Recto, Tapiz::Rayas));
+    captura(&mut h, "gusto-propio");
+    // Todo quedó en el disco.
+    let b = crate::ajustes::Ajustes::abre(Some(d.path().join("ventana.json")));
+    assert_eq!((b.modo, &b.aspecto), (Modo::Propio, &a));
+    t(&mut h, Key::Escape);
+    assert!(h.state().gusto.is_none() && !h.state().charla.jid.is_empty(), "Esc cierra el panel, no el chat");
+    // Cambiar de tema pasa también por el propio.
+    h.state_mut().aj.modo = Modo::Papel;
+    let c = h.ctx.clone();
+    h.state_mut().pide(&c, Cosa::Tema);
+    assert_eq!(h.state().aj.modo, Modo::Propio);
+}
+
+#[test]
+fn foto_de_fondo_letra_y_tamanos() {
+    let d = tempfile::tempdir().unwrap();
+    let mut h = abre([1080.0, 860.0], Modo::Papel);
+    h.state_mut().aj.carpeta = Some(d.path().into());
+    con_chat(&mut h, MORA);
+    let c = h.ctx.clone();
+    h.state_mut().abre_gusto();
+    h.state_mut().recibe_traido(&c, Traido::Foto(Ok(foto_prueba())));
+    let letra = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("recursos/Shippori-ExtraBold.ttf");
+    h.state_mut().recibe_traido(&c, Traido::Letra(crate::aspecto::Letra::abre(&letra)));
+    h.run_steps(4);
+    assert_eq!(h.state().aj.aspecto.letra.as_deref(), Some("Shippori-ExtraBold"));
+    assert!(d.path().join("fondo.jpg").exists() && d.path().join("letra.ttf").exists());
+    captura(&mut h, "gusto-foto-letra");
+    // Un archivo que no sirve no cambia nada y lo dice.
+    h.state_mut().recibe_traido(&c, Traido::Foto(Err("no es una imagen".into())));
+    assert_eq!(h.state().aj.aspecto.tapiz, Tapiz::Foto);
+    // Agrandar todo, con su atajo y a la medida siguiente.
+    let antes = h.ctx.content_rect().width();
+    h.state_mut().gusto = None;
+    h.state_mut().aj.aspecto = Aspecto { tam: 20.0, globo: Globo::Redondo, densidad: Densidad::Amplia, ..h.state().aj.aspecto.clone() };
+    tecla(&mut h, CTRL, Key::Plus);
+    assert_eq!(h.state().aj.aspecto.zoom, 110);
+    assert!((antes / h.ctx.content_rect().width() - 1.1).abs() < 0.01);
+    captura(&mut h, "gusto-grande");
+    tecla(&mut h, CTRL, Key::Num0);
+    assert_eq!(h.state().aj.aspecto.zoom, 100);
+    // Dejarlo como venía pregunta, y borra las copias.
+    h.state_mut().abre_gusto();
+    h.run_steps(3);
+    toca(&mut h, "Como venía…");
+    captura(&mut h, "gusto-fabrica");
+    t(&mut h, Key::Escape);
+    assert!(h.state().gusto.is_some() && h.state().aj.aspecto.tam == 20.0, "Esc solo cancela la pregunta");
+    toca(&mut h, "Como venía…");
+    toca(&mut h, "Dejar como venía");
+    assert_eq!(h.state().aj.aspecto, Aspecto::default());
+    assert!(!d.path().join("fondo.jpg").exists() && !d.path().join("letra.ttf").exists());
+}
+
+#[test]
+fn llevar_el_aspecto_a_otro_equipo() {
+    let (d, e) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut h = abre([1080.0, 860.0], Modo::Tinta);
+    let c = h.ctx.clone();
+    let v = h.state_mut();
+    v.aj.carpeta = Some(d.path().into());
+    v.recibe_traido(&c, Traido::Foto(Ok(foto_prueba())));
+    (v.aj.modo, v.aj.aspecto.propio, v.aj.aspecto.letra) = (Modo::Propio, Some(MUESTRAS[3].1), Some("Lora".into()));
+    v.aj.atajos.pon(Cosa::Tema, crate::atajos::Combo::lee("Ctrl+T").unwrap()).unwrap();
+    let archivo = v.paquete().escribe();
+    assert!(!archivo.contains(d.path().to_str().unwrap()), "no lleva rutas del equipo");
+    // El otro equipo.
+    let mut h = abre([1080.0, 860.0], Modo::Papel);
+    h.state_mut().aj.carpeta = Some(e.path().into());
+    con_chat(&mut h, MORA);
+    let c = h.ctx.clone();
+    h.state_mut().recibe_traido(&c, Traido::Paquete(Paquete::lee(archivo.as_bytes()).map(Box::new)));
+    h.run_steps(4);
+    captura(&mut h, "gusto-importar");
+    // El foco está en «Cancelar»: un Enter de más no cambia nada.
+    t(&mut h, Key::Enter);
+    assert!(h.state().aj.modo == Modo::Papel && h.state().gusto.as_ref().unwrap().trae.is_none());
+    h.state_mut().recibe_traido(&c, Traido::Paquete(Paquete::lee(archivo.as_bytes()).map(Box::new)));
+    h.run_steps(4);
+    toca(&mut h, "Usarlo");
+    let a = &h.state().aj;
+    assert_eq!((a.modo, a.aspecto.propio, a.aspecto.tapiz), (Modo::Propio, Some(MUESTRAS[3].1), Tapiz::Foto));
+    assert_eq!(a.aspecto.letra, None, "la letra no viaja");
+    assert_eq!(a.atajos.visto(Cosa::Tema), "Ctrl+T");
+    assert!(e.path().join("fondo.jpg").exists());
+    captura(&mut h, "gusto-importado");
+}
+
+#[test]
+fn personalizar_en_ventana_angosta() {
+    let mut h = abre([480.0, 640.0], Modo::Papel);
+    con_chat(&mut h, MORA);
+    h.state_mut().aj.aspecto.zoom = 130;
+    let c = h.ctx.clone();
+    h.state_mut().viste(&c);
+    tecla(&mut h, CTRL, Key::Comma);
+    captura(&mut h, "gusto-angosta");
+    t(&mut h, Key::Escape);
+    captura(&mut h, "angosta-grande");
 }

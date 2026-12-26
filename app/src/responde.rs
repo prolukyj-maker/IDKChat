@@ -34,8 +34,9 @@ pub struct Responde {
 
 impl Responde {
     pub fn nueva(cc: &eframe::CreationContext, m: Memoria, casa: Rc<RefCell<Option<Memoria>>>, de: Recibido) -> Self {
-        tema::pon_fuentes(&cc.egui_ctx);
-        tema::aplica(&cc.egui_ctx, m.aj.modo);
+        tema::pon_fuentes(&cc.egui_ctx, m.aj.letra());
+        tema::aplica(&cc.egui_ctx, m.aj.paleta());
+        cc.egui_ctx.set_zoom_factor(m.aj.aspecto.escala());
         let c = cc.egui_ctx.clone();
         m.despierta(Arc::new(move || c.request_repaint()));
         Responde { portapapeles: Portapapeles::nuevo(m.motor.carpeta_envios()), m: Some(m), casa, de, texto: String::new(), enfocar: true }
@@ -78,7 +79,7 @@ impl eframe::App for Responde {
             }
             ctx.request_repaint();
         }
-        let pal = m.aj.modo.paleta();
+        let pal = m.aj.paleta();
         ui.painter().rect_filled(ui.max_rect(), 0, pal.panel);
         let (mut envia, mut abre) = (false, false);
         let mut cancela = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));

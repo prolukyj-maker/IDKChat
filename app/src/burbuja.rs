@@ -2,6 +2,7 @@
 //! se pinta solo si está a la vista: por eso una conversación enorme cuesta
 //! lo mismo que una corta.
 
+use crate::aspecto::Estilo;
 use crate::especial::{self, Partes};
 use crate::formato;
 use crate::imagenes::{Fuente, Imagenes};
@@ -14,7 +15,6 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub const MARGEN: f32 = 26.0;
-const RELLENO: Vec2 = vec2(12.0, 8.0);
 const COLA: f32 = 9.0;
 /// Lo que se corren los mensajes ajenos en un grupo para dejar ver la foto.
 const SANGRIA: f32 = 36.0;
@@ -125,6 +125,7 @@ pub struct Oyendo {
 
 pub struct Contexto<'a> {
     pub pal: Paleta,
+    pub estilo: Estilo,
     pub trama: &'a egui::TextureHandle,
     pub imagenes: &'a mut Imagenes,
     pub bajando: bool,
@@ -221,17 +222,18 @@ impl Fila {
     }
 
     /// Alto total que ocupa en la conversación.
-    pub fn alto(&mut self, ui: &Ui, ancho: f32, ahora: i64, nombres: &Nombres) -> f32 {
+    pub fn alto(&mut self, ui: &Ui, ancho: f32, ahora: i64, nombres: &Nombres, e: &Estilo) -> f32 {
         if self.medida.as_ref().is_none_or(|x| (x.ancho_dado - ancho).abs() > 0.5) {
-            self.medida = Some(self.mide(ui, ancho, ahora, nombres));
+            self.medida = Some(self.mide(ui, ancho, ahora, nombres, e));
         }
         self.medida.as_ref().map(|x| x.alto).unwrap_or(0.0)
     }
 
-    fn mide(&self, ui: &Ui, ancho: f32, ahora: i64, nombres: &Nombres) -> Medida {
+    fn mide(&self, ui: &Ui, ancho: f32, ahora: i64, nombres: &Nombres, est: &Estilo) -> Medida {
         let m = &self.m;
+        let (k, relleno) = (est.k, est.relleno());
         let max = ((ancho - 2.0 * MARGEN - if self.sitio.grupo { SANGRIA } else { 0.0 }) * 0.72).clamp(160.0, 520.0);
-        let util = max - 2.0 * RELLENO.x;
+        let util = max - 2.0 * relleno.x;
         let sticker = m.tipo == Tipo::Sticker;
 
         let etiqueta = format!("{}{}", if m.editado { "editado · " } else { "" }, hora_corta(m.hora));
@@ -240,7 +242,7 @@ impl Fila {
         let ancho_hora = hora.size().x + if m.mio && m.tipo != Tipo::Eliminado { 21.0 } else { 0.0 };
 
         let dia = self.sitio.dia.then(|| ui.fonts_mut(|f| f.layout_no_wrap(dia_largo(m.hora, ahora), tema::fuerte(11.5), Color32::PLACEHOLDER)));
-        let autor = self.sitio.autor.then(|| una_linea(ui, &nombres.de(&m.autor), tema::fuerte(12.5), util, 1));
+        let autor = self.sitio.autor.then(|| una_linea(ui, &nombres.de(&m.autor), tema::fuerte(12.5 * k), util, 1));
 
         let mut medio = None;
         let mut detalle = None;
@@ -283,9 +285,9 @@ impl Fila {
         let ancho_texto = medio.filter(|_| detalle.is_none() && !sticker).map(|x| x.x).unwrap_or(util);
         let texto = (!cuerpo.is_empty()).then(|| {
             let grande = m.tipo == Tipo::Texto && m.cita.is_none() && solo_emojis(&cuerpo);
-            let fuente = tema::normal(if grande { 34.0 } else if aviso { 13.0 } else { 14.5 });
+            let fuente = tema::normal(k * if grande { 34.0 } else if aviso { 13.0 } else { 14.5 });
             let mut j = LayoutJob { wrap: egui::text::TextWrapping { max_width: ancho_texto, ..Default::default() }, ..Default::default() };
-            let base = egui::TextFormat { font_id: fuente.clone(), color: Color32::PLACEHOLDER, line_height: (!grande).then_some(20.0), italics: aviso, ..Default::default() };
+            let base = egui::TextFormat { font_id: fuente.clone(), color: Color32::PLACEHOLDER, line_height: (!grande).then_some(20.0 * k), italics: aviso, ..Default::default() };
             if aviso || grande {
                 j.append(&cuerpo, 0.0, base);
             } else {
@@ -295,9 +297,9 @@ impl Fila {
                 for (t, e) in x.tramos {
                     let mut f = base.clone();
                     if e & formato::CODIGO != 0 {
-                        f.font_id = egui::FontId::monospace(13.0);
+                        f.font_id = egui::FontId::monospace(13.0 * k);
                     } else if e & formato::NEGRITA != 0 {
-                        f.font_id = tema::fuerte(14.5);
+                        f.font_id = tema::fuerte(14.5 * k);
                     }
                     f.italics = e & (formato::CURSIVA | formato::CITA) != 0;
                     if e & formato::TACHADO != 0 {
@@ -326,10 +328,10 @@ impl Fila {
             ui.fonts_mut(|f| f.layout_job(j))
         });
 
-        let partes = especial::mide(ui, m, util, texto.as_ref().map(|t| t.size().x).unwrap_or(0.0), self.hoja, &|j| nombres.de(j));
+        let partes = especial::mide(ui, m, util, texto.as_ref().map(|t| t.size().x).unwrap_or(0.0), self.hoja, k, &|j| nombres.de(j));
         let cita = m.cita.as_ref().map(|c| {
-            let quien = una_linea(ui, &nombres.de(&c.autor), tema::fuerte(12.0), util - 22.0, 1);
-            let que = una_linea(ui, &if c.texto.is_empty() { "Mensaje".to_owned() } else { nombres.plano(&c.texto) }, tema::normal(12.5), util - 22.0, 3);
+            let quien = una_linea(ui, &nombres.de(&c.autor), tema::fuerte(12.0 * k), util - 22.0, 1);
+            let que = una_linea(ui, &if c.texto.is_empty() { "Mensaje".to_owned() } else { nombres.plano(&c.texto) }, tema::normal(12.5 * k), util - 22.0, 3);
             let alto = quien.size().y + que.size().y + 10.0;
             (quien, que, alto)
         });
@@ -381,13 +383,13 @@ impl Fila {
             None => h += 15.0 + partes.abajo.as_ref().map(|a| a.tam.y + 3.0).unwrap_or(0.0),
         }
         w = w.max(ancho_hora);
-        let globo = if sticker { vec2(148.0, h + if cita.is_some() { 6.0 } else { 0.0 }) } else { vec2(w, h) + RELLENO * 2.0 };
+        let globo = if sticker { vec2(148.0, h + if cita.is_some() { 6.0 } else { 0.0 }) } else { vec2(w, h) + relleno * 2.0 };
 
         let reacciones = (!m.reacciones.is_empty()).then(|| {
             let t = m.reacciones.iter().map(|(e, n)| if *n > 1 { format!("{e} {n}") } else { e.clone() }).collect::<Vec<_>>().join("  ");
             ui.fonts_mut(|f| f.layout_no_wrap(t, tema::normal(13.0), Color32::PLACEHOLDER))
         });
-        let alto = globo.y + if self.sitio.primero { 10.0 } else { 3.0 } + if dia.is_some() { 44.0 } else { 0.0 } + if reacciones.is_some() { 19.0 } else { 0.0 };
+        let alto = globo.y + est.separa(self.sitio.primero) + if dia.is_some() { 44.0 } else { 0.0 } + if reacciones.is_some() { 19.0 } else { 0.0 };
         Medida { ancho_dado: ancho, alto, globo, dia, autor, cita, medio, detalle, texto, enlaces: enl, hora, hora_al_lado, reacciones, partes }
     }
 
@@ -408,10 +410,14 @@ impl Fila {
             let linea = Stroke::new(1.0, pal.linea);
             p.hline(r.left() + MARGEN..=caja.left() - 10.0, c.y, linea);
             p.hline(caja.right() + 10.0..=r.right() - MARGEN, c.y, linea);
+            if cx.estilo.foto {
+                p.rect_filled(caja, 9, pal.fondo);
+            }
             p.galley(caja.center() - d.size() / 2.0, d.clone(), pal.tenue);
             y += 44.0;
         }
-        y += if self.sitio.primero { 10.0 } else { 3.0 };
+        y += cx.estilo.separa(self.sitio.primero);
+        let relleno = cx.estilo.relleno();
 
         let g = if m.mio { Rect::from_min_size(pos2(r.right() - MARGEN - x.globo.x, y), x.globo) } else { Rect::from_min_size(pos2(r.left() + MARGEN + if self.sitio.grupo { SANGRIA } else { 0.0 }, y), x.globo) };
         let resp = ui.interact(g, id, Sense::click());
@@ -422,21 +428,21 @@ impl Fila {
         if cx.elegido {
             let punta = if self.sitio.primero && m.tipo != Tipo::Sticker { COLA } else { 0.0 };
             let r = if m.mio { g.with_max_x(g.right() + punta) } else { g.with_min_x(g.left() - punta) };
-            p.rect_stroke(r.expand(4.0), 9, Stroke::new(2.5, pal.texto), StrokeKind::Middle);
+            p.rect_stroke(r.expand(4.0), cx.estilo.esquina(), Stroke::new(2.5, pal.texto), StrokeKind::Middle);
         }
         let sticker = m.tipo == Tipo::Sticker;
         let (fondo, tinta, suave) = if sticker {
             (Color32::TRANSPARENT, pal.texto, pal.tenue)
         } else if m.mio {
-            (pal.realce, pal.sobre_realce, if pal.realce.r() > 128 { Color32::from_rgb(104, 102, 96) } else { Color32::from_rgb(176, 174, 166) })
+            (pal.realce, pal.sobre_realce, pal.sobre_tenue)
         } else {
             (pal.panel, pal.texto, pal.tenue)
         };
         if !sticker {
-            globo(&p, g, m.mio, self.sitio.primero, fondo, if m.mio { Stroke::NONE } else { Stroke::new(1.5, pal.texto) });
+            globo(&p, g, m.mio, self.sitio.primero, cx.estilo.esquina(), fondo, if m.mio && !pal.borde_propio { Stroke::NONE } else { Stroke::new(1.5, pal.texto) });
         }
 
-        let dentro = if sticker { g } else { g.shrink2(RELLENO) };
+        let dentro = if sticker { g } else { g.shrink2(relleno) };
         let mut c = dentro.min;
         if let Some(a) = &x.autor {
             p.galley(c, a.clone(), tinta);
@@ -502,7 +508,7 @@ impl Fila {
         let marcas = m.mio && m.tipo != Tipo::Eliminado;
         let ancho = x.hora.size().x + if marcas { 21.0 } else { 0.0 };
         let sobre_foto = x.hora_al_lado && x.texto.is_none();
-        let fin = if sobre_foto { g.max - vec2(if sticker { 2.0 } else { RELLENO.x + 8.0 }, if sticker { 0.0 } else { RELLENO.y + 7.0 }) } else { dentro.max };
+        let fin = if sobre_foto { g.max - vec2(if sticker { 2.0 } else { relleno.x + 8.0 }, if sticker { 0.0 } else { relleno.y + 7.0 }) } else { dentro.max };
         let ph = fin - vec2(ancho, x.hora.size().y);
         let color = if sobre_foto {
             let caja = Rect::from_min_max(ph, fin).expand2(vec2(7.0, 3.0));
@@ -761,8 +767,7 @@ fn menu(r: &Response, m: &Mensaje, acc: &mut Option<Accion>) {
 }
 
 /// El globo, con su punta si abre la racha.
-fn globo(p: &Painter, r: Rect, mio: bool, punta: bool, fondo: Color32, borde: Stroke) {
-    let n = 9;
+fn globo(p: &Painter, r: Rect, mio: bool, punta: bool, n: u8, fondo: Color32, borde: Stroke) {
     let esquina = CornerRadius { nw: if punta && !mio { 0 } else { n }, ne: if punta && mio { 0 } else { n }, sw: n, se: n };
     if !punta {
         p.rect(r, esquina, fondo, borde, StrokeKind::Middle);
@@ -772,7 +777,8 @@ fn globo(p: &Painter, r: Rect, mio: bool, punta: bool, fondo: Color32, borde: St
     let mut v: Vec<Pos2> = vec![];
     let rad = n as f32;
     let arco = |v: &mut Vec<Pos2>, c: Pos2, a: f32| {
-        for i in 0..=6 {
+        // Sin redondeo, la esquina es un solo punto.
+        for i in 0..=if n == 0 { 0 } else { 6 } {
             let t = (a + i as f32 * 15.0).to_radians();
             v.push(c + vec2(t.cos(), t.sin()) * rad);
         }

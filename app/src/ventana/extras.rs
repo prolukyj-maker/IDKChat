@@ -575,11 +575,12 @@ impl Ventana {
         self.hallado = self.hallado.min(n.saturating_sub(1));
         let elegido = self.hallado;
         let entra = con_foco && ui.input(|i| i.key_pressed(Key::Enter));
+        let alto_chat = self.aj.aspecto.alto_chat();
         let mut k = 0;
         let mut marca = |ui: &Ui| {
             let si = k == elegido && con_foco;
             if k == elegido && mira {
-                let r = Rect::from_min_size(ui.cursor().min, vec2(1.0, ALTO_CHAT));
+                let r = Rect::from_min_size(ui.cursor().min, vec2(1.0, alto_chat));
                 ui.scroll_to_rect(if k == 0 { r.with_min_y(r.top() - 40.0) } else { r }, None);
             }
             k += 1;

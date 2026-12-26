@@ -12,6 +12,7 @@ egui = { version = "0.38", features = ["default_fonts", "monochrome_emoji_fonts"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif"] }
 webp-animation = "0.9"
 serde_json = "1"
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 qrcode = { version = "0.14", default-features = false }
 memmap2 = "0.9"

@@ -60,7 +60,13 @@ cosas! {
     IrLista "ir_lista" "Ir a la lista de chats" General ["Ctrl+L"];
     IrMensajes "ir_mensajes" "Elegir un mensaje" General ["Ctrl+Up"];
     IrEscribir "ir_escribir" "Ir a escribir" General ["Ctrl+Down"];
-    Tema "tema" "Cambiar entre tinta y papel" General [];
+    Tema "tema" "Cambiar entre tinta, papel y tu tema" General [];
+    Aspecto "aspecto" "Personalizar: colores, letra, globos y fondo" General ["Ctrl+Comma"];
+    Agrandar "agrandar" "Agrandar todo" General ["Ctrl+Plus" "Ctrl+Equals" "Ctrl+Shift+Plus"];
+    Achicar "achicar" "Achicar todo" General ["Ctrl+Minus"];
+    TamNormal "tam_normal" "Tamaño normal" General ["Ctrl+0"];
+    Exportar "aspecto_exporta" "Exportar el aspecto y los atajos" General [];
+    Importar "aspecto_importa" "Importar un aspecto" General [];
     Avisar "avisar" "Activar o apagar las notificaciones" General [];
     Muestra "aviso_muestra" "Lo que enseñan las notificaciones" General [];
     Desvincular "desvincular" "Desvincular este equipo" General [];
@@ -182,6 +188,7 @@ impl Combo {
             Key::Plus => "+",
             Key::Minus => "-",
             Key::Equals => "=",
+            Key::Comma => ",",
             Key::Menu => "Menú",
             k => k.name(),
         };

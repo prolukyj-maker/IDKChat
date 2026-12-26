@@ -26,14 +26,15 @@ mod extras;
 #[cfg(test)]
 mod pruebas_teclado;
 mod chats;
+mod gusto;
 mod teclado;
 #[cfg(test)]
 pub(crate) use pruebas_teclado::captura_de;
+use gusto::Gusto;
 use extras::{EnChat, Panel, Reenvio, Visor};
 use teclado::{Comandos, Pagina, Pregunta, Teclado, Zona, a_la_vista, botones, marco, mueve};
 
 const ANCHO_LISTA: f32 = 336.0;
-const ALTO_CHAT: f32 = 68.0;
 const CABECERA: f32 = 62.0;
 /// Por debajo de este ancho se ve la lista o la conversación, no ambas.
 const ANGOSTA: f32 = 720.0;
@@ -146,6 +147,11 @@ pub struct Ventana {
     pregunta: Option<Pregunta>,
     zona: Zona,
     comandos: Option<Comandos>,
+    /// El panel de personalizar.
+    gusto: Option<Gusto>,
+    trayendo: Option<std::sync::mpsc::Receiver<crate::aspecto::Traido>>,
+    /// El otro dibujo de fondo, solo si se usa.
+    rayas: Option<egui::TextureHandle>,
     teclado: Option<Teclado>,
     /// El chat elegido con el teclado, que no siempre es el abierto.
     chat_elegido: Option<String>,
@@ -220,8 +226,11 @@ impl Ventana {
     /// `casa`: dónde dejar las cosas al cerrarse.
     pub fn nueva(cc: &eframe::CreationContext, m: Memoria, casa: Rc<RefCell<Option<Memoria>>>) -> Self {
         let ctx = &cc.egui_ctx;
-        tema::pon_fuentes(ctx);
-        tema::aplica(ctx, m.aj.modo);
+        tema::pon_fuentes(ctx, m.aj.letra());
+        tema::aplica(ctx, m.aj.paleta());
+        ctx.set_zoom_factor(m.aj.aspecto.escala());
+        // El tamaño se cambia con nuestros atajos, que además lo recuerdan.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let c = ctx.clone();
         m.despierta(Arc::new(move || c.request_repaint()));
         let i = image::load_from_memory(include_bytes!("../recursos/idk.png")).expect("recurso propio").into_rgba8();
@@ -292,6 +301,9 @@ impl Ventana {
             pregunta: None,
             zona: Zona::Lista,
             comandos: None,
+            gusto: None,
+            trayendo: None,
+            rayas: None,
             teclado: None,
             chat_elegido: None,
             lista_mira: false,
@@ -313,7 +325,7 @@ impl Ventana {
     }
 
     fn pal(&self) -> Paleta {
-        self.aj.modo.paleta()
+        self.aj.paleta()
     }
     fn avisa(&mut self, t: impl Into<String>) {
         self.avisos.push((t.into(), Instant::now()));
@@ -492,6 +504,7 @@ impl Ventana {
                 Err(_) => ctx.request_repaint_after(Duration::from_millis(150)),
             }
         }
+        self.mira_traido(ctx);
         while let Ok(r) = self.recados.try_recv() {
             match r {
                 Recado::Motor => {}
@@ -678,12 +691,14 @@ impl Ventana {
                 ui.label(egui::RichText::new(if y.nombre.is_empty() { "Tu cuenta" } else { &y.nombre }).font(tema::fuerte(13.0)));
                 ui.separator();
             }
-            let otro = if self.aj.modo == Modo::Tinta { "Pasar a papel" } else { "Pasar a tinta" };
+            let otro = format!("Pasar a {}", self.aj.siguiente_modo().nombre());
             let b = |t: &str| egui::Button::selectable(false, t.to_owned()).min_size(vec2(232.0, 28.0));
-            if ui.add(b(otro)).clicked() {
-                self.aj.modo = if self.aj.modo == Modo::Tinta { Modo::Papel } else { Modo::Tinta };
-                tema::aplica(ui.ctx(), self.aj.modo);
-                self.guarda_ajustes();
+            if ui.add(b(&otro)).clicked() {
+                self.pide(ui.ctx(), crate::atajos::Cosa::Tema);
+                ui.close();
+            }
+            if ui.add(b("Personalizar…")).clicked() {
+                self.pide(ui.ctx(), crate::atajos::Cosa::Aspecto);
                 ui.close();
             }
             if ui.add(b(if self.aj.avisar { "Notificaciones: sí" } else { "Notificaciones: no" })).clicked() {
@@ -825,10 +840,10 @@ impl Ventana {
         if std::mem::take(&mut self.lista_mira)
             && let Some(i) = self.chat_elegido.as_ref().and_then(|j| ver.iter().position(|i| self.chats[*i].jid == *j))
         {
-            let y = i as f32 * ALTO_CHAT;
-            area = area.vertical_scroll_offset(a_la_vista(ui.data(|d| d.get_temp(desplazada)).unwrap_or(0.0), alto, y, y + ALTO_CHAT));
+            let y = i as f32 * self.aj.aspecto.alto_chat();
+            area = area.vertical_scroll_offset(a_la_vista(ui.data(|d| d.get_temp(desplazada)).unwrap_or(0.0), alto, y, y + self.aj.aspecto.alto_chat()));
         }
-        let s = area.show_rows(ui, ALTO_CHAT, ver.len(), |ui, rango| {
+        let s = area.show_rows(ui, self.aj.aspecto.alto_chat(), ver.len(), |ui, rango| {
             for i in rango {
                 let c = self.chats[ver[i]].clone();
                 let marcado = self.zona == Zona::Lista && self.chat_elegido.as_ref() == Some(&c.jid);
@@ -860,14 +875,16 @@ impl Ventana {
 
     fn un_chat(&mut self, ui: &mut Ui, c: &Chat, sal: &str, marcado: bool) -> bool {
         let pal = self.pal();
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ALTO_CHAT), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), self.aj.aspecto.alto_chat()), Sense::hover());
         if !ui.is_rect_visible(r) {
             return false;
         }
         let resp = ui.interact(r, ui.scope_id().with((sal, &c.jid)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let elegido = sal.is_empty() && self.charla.jid == c.jid;
         let caja = r.shrink2(vec2(0.0, 2.0));
-        let (tinta, tenue) = if elegido { (pal.sobre_realce, if self.aj.modo == Modo::Tinta { Color32::from_rgb(92, 90, 84) } else { Color32::from_rgb(186, 184, 176) }) } else { (pal.texto, pal.tenue) };
+        // Lo que sobra o falta de alto se reparte arriba y abajo.
+        let aire = (caja.height() - 64.0) / 2.0;
+        let (tinta, tenue) = if elegido { (pal.sobre_realce, pal.sobre_tenue) } else { (pal.texto, pal.tenue) };
         if elegido {
             ui.painter().rect_filled(caja, 4, pal.realce);
         } else if resp.hovered() {
@@ -877,22 +894,22 @@ impl Ventana {
             // Por dentro y con aire, para que se note también sobre el abierto.
             marco(ui.painter(), caja.shrink(if elegido { 4.0 } else { 1.5 }), tinta);
         }
-        self.avatar(ui, pos2(caja.left() + 33.0, caja.center().y), 22.0, &c.jid, &c.nombre, elegido);
+        self.avatar(ui, pos2(caja.left() + 33.0, caja.center().y), 22.0f32.min(caja.height() / 2.0 - 5.0), &c.jid, &c.nombre, elegido);
         let p = ui.painter();
         let (izq, der) = (caja.left() + 68.0, caja.right() - 11.0);
         let hora = ui.fonts_mut(|f| f.layout_no_wrap(burbuja::cuando(c.hora, ahora()), tema::normal(11.5), Color32::PLACEHOLDER));
         let resalta = (c.sin_leer > 0 || c.marcado) && !c.silenciado;
-        p.galley(pos2(der - hora.size().x, caja.top() + 13.0), hora.clone(), if resalta { tinta } else { tenue });
+        p.galley(pos2(der - hora.size().x, caja.top() + 13.0 + aire), hora.clone(), if resalta { tinta } else { tenue });
         let corta = |t: &str, f, ancho: f32| {
             let mut j = egui::text::LayoutJob::simple_singleline(t.to_owned(), f, Color32::PLACEHOLDER);
             j.wrap = egui::text::TextWrapping::truncate_at_width(ancho.max(20.0));
             ui.fonts_mut(|x| x.layout_job(j))
         };
         let n = corta(&c.nombre, tema::fuerte(14.5), der - hora.size().x - 12.0 - izq);
-        p.galley(pos2(izq, caja.top() + 11.0), n, tinta);
+        p.galley(pos2(izq, caja.top() + 11.0 + aire), n, tinta);
 
         // Segunda línea: escribiendo, borrador o el último mensaje.
-        let y = caja.top() + 35.0;
+        let y = caja.top() + 35.0 + aire;
         let mut fin = der;
         if c.sin_leer == 0 && c.marcado {
             p.circle(pos2(der - 10.0, y + 9.0), 6.0, if c.silenciado { Color32::TRANSPARENT } else { tinta }, Stroke::new(1.2, tinta));
@@ -1009,8 +1026,7 @@ impl Ventana {
         let abajo = Rect::from_min_max(pos2(r.left(), r.bottom() - alto), r.max);
         let techo = if self.en_chat.is_some() { self.barra_buscar(ui, Rect::from_min_size(cab.left_bottom(), vec2(r.width(), 48.0))) } else { cab.bottom() };
         let medio = Rect::from_min_max(pos2(r.left(), techo), pos2(r.right(), abajo.top()));
-        ui.painter().rect_filled(medio, 0, pal.fondo);
-        tema::pinta_trama(&ui.painter().with_clip_rect(medio), &self.trama, medio, 16.0, pal.trama);
+        self.pinta_fondo(ui, medio);
         self.mensajes(ui, medio);
         self.redactor(ui, abajo);
         self.pinta_panel(ui.ctx(), abajo);
@@ -1021,6 +1037,7 @@ impl Ventana {
         let t0 = ahora();
         let mut c = std::mem::take(&mut self.charla);
         let nombres = Nombres(&self.nombres);
+        let estilo = self.aj.aspecto.estilo();
         let ancho = r.width() - 6.0;
         let mut u = ui.new_child(UiBuilder::new().max_rect(r).id_salt(("charla", &c.jid)));
         u.set_clip_rect(r);
@@ -1031,7 +1048,7 @@ impl Ventana {
         let mut tope = Vec::with_capacity(c.filas.len() + 1);
         for f in &mut c.filas {
             tope.push(y);
-            y += f.alto(&u, ancho, t0, &nombres);
+            y += f.alto(&u, ancho, t0, &nombres, &estilo);
         }
         tope.push(y);
         let total = y + 16.0;
@@ -1146,6 +1163,7 @@ impl Ventana {
                     gif,
                     audio: self.audio.as_ref().filter(|a| a.clave == clave).map(|a| Oyendo { parte: if a.dura > 0.0 { (a.posicion() / a.dura) as f32 } else { 0.0 }, segundos: a.posicion(), sonando: a.sonando(), vel: a.vel }),
                     pal,
+                    estilo,
                     trama: &self.trama,
                     imagenes: &mut self.imagenes,
                     bajando: self.bajando.contains(&k),
@@ -1157,7 +1175,7 @@ impl Ventana {
                     accion = Some((i, a));
                 }
                 if f.sitio.grupo && f.sitio.primero {
-                    let y = caja.top() + if f.sitio.dia { 54.0 } else { 10.0 } + burbuja::RADIO_FOTO;
+                    let y = caja.top() + if f.sitio.dia { 44.0 } else { 0.0 } + estilo.separa(true) + burbuja::RADIO_FOTO;
                     caras.push((pos2(caja.left() + burbuja::MARGEN + 2.0, y), f.m.autor.clone(), i));
                 }
             }
@@ -1358,7 +1376,7 @@ impl Ventana {
 
     // ── Escribir ─────────────────────────────────────────────────────────
     fn alto_redactor(&self, ui: &Ui, ancho: f32) -> f32 {
-        let g = ui.fonts_mut(|f| f.layout(if self.texto.is_empty() { "x".into() } else { self.texto.clone() }, tema::normal(14.5), Color32::WHITE, (ancho - 200.0).max(80.0)));
+        let g = ui.fonts_mut(|f| f.layout(if self.texto.is_empty() { "x".into() } else { self.texto.clone() }, tema::normal(self.aj.aspecto.tam), Color32::WHITE, (ancho - 200.0).max(80.0)));
         let texto = g.size().y.min(150.0);
         texto + 40.0 + if self.cita.is_some() { 54.0 } else { 0.0 } + if self.editando.is_some() { 40.0 } else { 0.0 } + if self.adjuntos.is_empty() { 0.0 } else { 88.0 }
     }
@@ -1465,11 +1483,12 @@ impl Ventana {
         let mut u = ui.new_child(UiBuilder::new().max_rect(dentro));
         u.set_clip_rect(caja.shrink(2.0));
         let ancho = dentro.width();
+        let tam = self.aj.aspecto.tam;
         let cambio = egui::ScrollArea::vertical()
             .id_salt("texto")
             .auto_shrink(false)
             .show(&mut u, |ui| {
-                let e = egui::TextEdit::multiline(&mut self.texto).id(id).font(tema::normal(14.5)).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_rows(1).desired_width(ancho).return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)).hint_text(egui::RichText::new("Escribe un mensaje").color(pal.tenue));
+                let e = egui::TextEdit::multiline(&mut self.texto).id(id).font(tema::normal(tam)).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_rows(1).desired_width(ancho).return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)).hint_text(egui::RichText::new("Escribe un mensaje").color(pal.tenue));
                 let r = ui.add(e);
                 if std::mem::take(&mut self.enfocar) {
                     r.request_focus();
@@ -1785,6 +1804,7 @@ impl eframe::App for Ventana {
         self.pinta_pregunta(&ctx);
         self.pinta_comandos(&ctx);
         self.pinta_teclado(&ctx);
+        self.pinta_gusto(&ctx);
         self.pinta_foco(&ctx);
         self.pinta_avisos(ui, r);
         // Esc deshace lo último: cita, adjunto y luego cierra el chat.

@@ -1,5 +1,7 @@
-//! Tinta y papel: solo blanco, negro y tramas.
+//! Tinta y papel: solo blanco, negro y tramas. Quien quiera otros colores los
+//! pone en `aspecto.rs`.
 
+use crate::aspecto::Letra;
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Rect, Stroke, TextureHandle, TextureOptions, pos2, vec2};
 use std::sync::Arc;
 
@@ -8,6 +10,8 @@ pub enum Modo {
     #[default]
     Tinta,
     Papel,
+    /// Los colores que eligió la persona.
+    Propio,
 }
 
 /// Colores por su función, para que los dos modos compartan el dibujo.
@@ -21,15 +25,38 @@ pub struct Paleta {
     /// Lo que resalta: globos propios, chat elegido, contadores.
     pub realce: Color32,
     pub sobre_realce: Color32,
+    /// Lo secundario encima de lo que resalta.
+    pub sobre_tenue: Color32,
     pub realce_tenue: Color32,
     pub trama: Color32,
+    pub oscuro: bool,
+    /// Los globos propios se confunden con el fondo: van con borde.
+    pub borde_propio: bool,
 }
 
 impl Modo {
+    pub fn clave(self) -> &'static str {
+        match self {
+            Modo::Tinta => "tinta",
+            Modo::Papel => "papel",
+            Modo::Propio => "propio",
+        }
+    }
+    pub fn de(v: &serde_json::Value) -> Self {
+        [Modo::Papel, Modo::Propio].into_iter().find(|m| v.as_str() == Some(m.clave())).unwrap_or_default()
+    }
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Modo::Tinta => "tinta",
+            Modo::Papel => "papel",
+            Modo::Propio => "mi tema",
+        }
+    }
+    /// Los de fábrica. El propio vive en `Aspecto`; sin él, tinta.
     pub fn paleta(self) -> Paleta {
         let c = Color32::from_rgb;
         match self {
-            Modo::Tinta => Paleta {
+            Modo::Tinta | Modo::Propio => Paleta {
                 fondo: c(14, 14, 16),
                 panel: c(21, 21, 24),
                 linea: c(52, 52, 57),
@@ -37,8 +64,11 @@ impl Modo {
                 tenue: c(152, 150, 144),
                 realce: c(244, 242, 236),
                 sobre_realce: c(14, 14, 16),
+                sobre_tenue: c(92, 90, 84),
                 realce_tenue: c(98, 96, 90),
                 trama: Color32::from_white_alpha(8),
+                oscuro: true,
+                borde_propio: false,
             },
             Modo::Papel => Paleta {
                 fondo: c(246, 244, 238),
@@ -48,8 +78,11 @@ impl Modo {
                 tenue: c(104, 102, 96),
                 realce: c(18, 18, 20),
                 sobre_realce: c(250, 248, 243),
+                sobre_tenue: c(186, 184, 176),
                 realce_tenue: c(168, 166, 158),
                 trama: Color32::from_black_alpha(13),
+                oscuro: false,
+                borde_propio: false,
             },
         }
     }
@@ -130,7 +163,9 @@ fn del_sistema() -> &'static [(&'static str, &'static [u8])] {
     })
 }
 
-pub fn pon_fuentes(ctx: &egui::Context) {
+/// `propia`: la letra que eligió la persona, ya comprobada. Los títulos siguen
+/// con la suya, que es parte de cómo es IDKChat.
+pub fn pon_fuentes(ctx: &egui::Context, propia: Option<Letra>) {
     let mut f = FontDefinitions::default();
     let mut pon = |n: &str, d: FontData| {
         f.font_data.insert(n.to_owned(), Arc::new(d));
@@ -142,6 +177,22 @@ pub fn pon_fuentes(ctx: &egui::Context) {
     pon("mate", FontData::from_static(include_bytes!("../recursos/NotoMath.ttf")));
     pon("simbolos", FontData::from_static(include_bytes!("../recursos/NotoSimbolos.ttf")));
     pon("simbolos2", FontData::from_static(include_bytes!("../recursos/NotoSimbolos2.ttf")));
+    let (mut base_n, mut base_f) = ("inter", "inter600");
+    if let Some(l) = propia {
+        let normal = FontData::from_owned(l.normal);
+        let fuerte = l.fuerte.map(FontData::from_owned).or_else(|| {
+            // Una letra variable trae la negrita adentro.
+            let a = normal.variation_axes().into_iter().find(|a| a.tag.to_string() == "wght")?;
+            let peso = egui::FontTweak { coords: egui::epaint::text::VariationCoords::new([(b"wght", 650f32.clamp(a.range.min, a.range.max))]), ..Default::default() };
+            Some(normal.clone().tweak(peso))
+        });
+        if let Some(f) = fuerte {
+            pon("propia600", f);
+            base_f = "propia600";
+        }
+        pon("propia", normal);
+        base_n = "propia";
+    }
     let extra: Vec<String> = del_sistema()
         .iter()
         .map(|(n, d)| {
@@ -160,17 +211,16 @@ pub fn pon_fuentes(ctx: &egui::Context) {
         v.dedup();
         v
     };
-    f.families.insert(FontFamily::Proportional, cadena("inter"));
-    f.families.insert(FontFamily::Name(FUERTE.into()), cadena("inter600"));
+    f.families.insert(FontFamily::Proportional, cadena(base_n));
+    f.families.insert(FontFamily::Name(FUERTE.into()), cadena(base_f));
     f.families.insert(FontFamily::Name(TITULO.into()), cadena("shippori"));
     let mono = f.families.get(&FontFamily::Monospace).and_then(|m| m.first().cloned());
     f.families.insert(FontFamily::Monospace, cadena(mono.as_deref().unwrap_or("inter")));
     ctx.set_fonts(f);
 }
 
-pub fn aplica(ctx: &egui::Context, modo: Modo) {
-    let p = modo.paleta();
-    let mut v = if modo == Modo::Tinta { egui::Visuals::dark() } else { egui::Visuals::light() };
+pub fn aplica(ctx: &egui::Context, p: Paleta) {
+    let mut v = if p.oscuro { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = p.fondo;
     v.window_fill = p.panel;
     v.window_stroke = Stroke::new(1.5, p.texto);
@@ -213,6 +263,20 @@ pub fn aplica(ctx: &egui::Context, modo: Modo) {
             s.text_styles.insert(e, f);
         }
     });
+}
+
+/// Rayas finas en diagonal, como las que se rayan a mano para una sombra.
+pub fn rayas(ctx: &egui::Context) -> TextureHandle {
+    const N: usize = 32;
+    let mut i = egui::ColorImage::filled([N, N], Color32::TRANSPARENT);
+    for y in 0..N {
+        for x in 0..N {
+            // Lejanía a la raya más próxima; se repite cada media baldosa.
+            let d = ((x + y) % (N / 2)) as f32 + 0.5 - 4.0;
+            i[(x, y)] = Color32::from_white_alpha(((2.6 - d.abs()).clamp(0.0, 1.0) * 255.0) as u8);
+        }
+    }
+    ctx.load_texture("rayas", i, TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, mipmap_mode: Some(egui::TextureFilter::Linear), ..TextureOptions::LINEAR })
 }
 
 /// Trama de puntos: una baldosa que se repite, dibujada una sola vez.
