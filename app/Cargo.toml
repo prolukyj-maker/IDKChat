@@ -29,6 +29,7 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 raw-window-handle = "0.6"
 rustix = { version = "1", features = ["event", "std"] }
 notify-rust = "4"
+ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", default-features = false, features = ["eframe", "wgpu"] }

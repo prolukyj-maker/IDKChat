@@ -63,6 +63,10 @@ cosas! {
     Tema "tema" "Cambiar entre tinta y papel" General [];
     Avisar "avisar" "Activar o apagar las notificaciones" General [];
     Desvincular "desvincular" "Desvincular este equipo" General [];
+    SegundoPlano "segundo_plano" "Seguir recibiendo al cerrar la ventana" General [];
+    InicioSolo "inicio_solo" "Iniciar con el sistema" General [];
+    CerrarVentana "cerrar_ventana" "Cerrar la ventana" General ["Ctrl+Shift+W"];
+    Salir "salir" "Salir de IDKChat" General ["Ctrl+Q"];
     BuscarChats "buscar_chats" "Buscar chats, contactos y mensajes" Chats ["Ctrl+Shift+F"];
     SiguienteChat "chat_siguiente" "Chat siguiente" Chats ["Alt+Down"];
     AnteriorChat "chat_anterior" "Chat anterior" Chats ["Alt+Up"];

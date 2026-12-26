@@ -436,7 +436,7 @@ impl Ventana {
         self.audio = None;
         let Some(ruta) = m.archivo.clone() else { return };
         // Las canciones a su velocidad; la que se elige es para voces.
-        let vel = if m.tipo == Tipo::Voz { self.vel } else { 1.0 };
+        let vel = if m.tipo == Tipo::Voz { self.aj.vel } else { 1.0 };
         match Audio::nuevo(clave, ruta, m.medio.as_ref().map(|x| f64::from(x.segundos)).unwrap_or(0.0), vel) {
             Ok(a) => self.audio = Some(a),
             Err(e) => self.avisa(e),
@@ -858,7 +858,7 @@ impl Ventana {
     }
 
     pub(super) fn cuenta_sin_leer(&mut self, ctx: &egui::Context) {
-        let n = self.chats.iter().filter(|c| !c.silenciado && !c.archivado).map(|c| c.sin_leer).sum();
+        let n = crate::bandeja::sin_leer(&self.chats);
         if n != self.sin_leer {
             self.sin_leer = n;
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(if n > 0 { format!("({n}) IDKChat") } else { "IDKChat".into() }));

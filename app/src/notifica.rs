@@ -1,28 +1,39 @@
 //! Avisos del escritorio. Al tocar uno se abre su chat.
 
-use eframe::egui;
+use crate::fondo::{Buzon, Recado};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone)]
 pub struct Notifica {
-    tx: Sender<String>,
-    /// Chats que la persona tocó.
-    pub tocados: Receiver<String>,
+    /// Por dónde se cuenta lo que la persona tocó.
+    buzon: Buzon,
     /// El aviso de cada chat se reemplaza, no se amontona.
     ids: Arc<Mutex<HashMap<String, u32>>>,
 }
 
 impl Notifica {
-    pub fn nuevo() -> Self {
-        let (tx, tocados) = channel();
-        Notifica { tx, tocados, ids: Default::default() }
+    pub fn nuevo(buzon: Buzon) -> Self {
+        Notifica { buzon, ids: Default::default() }
     }
 
+    /// Algo que dice el propio programa.
     #[cfg(target_os = "linux")]
-    pub fn manda(&self, ctx: &egui::Context, chat: String, titulo: String, texto: String, foto: Option<PathBuf>) {
-        let (tx, ids, ctx) = (self.tx.clone(), self.ids.clone(), ctx.clone());
+    pub fn dice(&self, titulo: &str, texto: &str) {
+        let (titulo, texto) = (titulo.to_owned(), texto.to_owned());
+        std::thread::spawn(move || {
+            if let Err(e) = notify_rust::Notification::new().appname("IDKChat").summary(&titulo).body(&escapa(&texto)).icon("idkchat").show() {
+                log::warn!("notificación: {e}");
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub fn dice(&self, _: &str, _: &str) {}
+
+    #[cfg(target_os = "linux")]
+    pub fn manda(&self, chat: String, titulo: String, texto: String, foto: Option<PathBuf>) {
+        let (buzon, ids) = (self.buzon.clone(), self.ids.clone());
         std::thread::spawn(move || {
             let mut n = notify_rust::Notification::new();
             n.appname("IDKChat").summary(&titulo).body(&escapa(&texto)).icon("idkchat").action("default", "Abrir").hint(notify_rust::Hint::DesktopEntry("idkchat".into())).hint(notify_rust::Hint::Category("im.received".into()));
@@ -37,8 +48,7 @@ impl Notifica {
                     ids.lock().unwrap_or_else(|e| e.into_inner()).insert(chat.clone(), h.id());
                     h.wait_for_action(|a| {
                         if a == "default" {
-                            let _ = tx.send(chat);
-                            ctx.request_repaint();
+                            buzon.manda(Recado::Chat(chat));
                         }
                     });
                 }
@@ -47,7 +57,7 @@ impl Notifica {
         });
     }
     #[cfg(not(target_os = "linux"))]
-    pub fn manda(&self, _: &egui::Context, _: String, _: String, _: String, _: Option<PathBuf>) {}
+    pub fn manda(&self, _: String, _: String, _: String, _: Option<PathBuf>) {}
 }
 
 /// Algunos servidores de avisos leen HTML: lo que escriba otra persona no

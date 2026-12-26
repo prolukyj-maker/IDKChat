@@ -9,10 +9,10 @@ type Banco = Harness<'static, Ventana>;
 
 pub(super) fn abre(tam: [f32; 2], modo: Modo) -> Banco {
     let mut h = Harness::builder().with_size(tam).with_step_dt(0.05).build_eframe(move |cc| {
-        let mut v = Ventana::nueva(cc, Motor::demo(), None);
-        v.modo = modo;
+        let mut v = Ventana::nueva(cc, Memoria::nueva(Motor::demo(), Default::default()), Default::default());
+        v.aj.modo = modo;
         // Nada de avisos en el escritorio de quien prueba.
-        v.avisar = false;
+        v.aj.avisar = false;
         tema::aplica(&cc.egui_ctx, modo);
         v
     });
@@ -161,7 +161,7 @@ fn paleta_de_comandos() {
     captura(&mut h, "paleta-tinta");
     escribe(&mut h, "papel");
     t(&mut h, Key::Enter);
-    assert!(h.state().modo == Modo::Papel && h.state().comandos.is_none());
+    assert!(h.state().aj.modo == Modo::Papel && h.state().comandos.is_none());
     tecla(&mut h, CTRL, Key::K);
     escribe(&mut h, "mora");
     t(&mut h, Key::Enter);
@@ -192,16 +192,16 @@ fn ayuda_y_cambiar_un_atajo() {
     assert!(h.state().teclado.as_ref().unwrap().espera.is_some());
     tecla(&mut h, CTRL, Key::T);
     assert!(h.state().teclado.as_ref().unwrap().espera.is_none());
-    assert_eq!(h.state().atajos.visto(Cosa::Tema), "Ctrl+T");
+    assert_eq!(h.state().aj.atajos.visto(Cosa::Tema), "Ctrl+T");
     // Esc al esperar teclas cancela eso, no cierra la ayuda.
     t(&mut h, Key::Enter);
     t(&mut h, Key::Escape);
     assert!(h.state().teclado.as_ref().is_some_and(|t| t.espera.is_none()));
     t(&mut h, Key::Escape);
     assert!(h.state().teclado.is_none());
-    let antes = h.state().modo;
+    let antes = h.state().aj.modo;
     tecla(&mut h, CTRL, Key::T);
-    assert!(h.state().modo != antes);
+    assert!(h.state().aj.modo != antes);
 }
 
 #[test]

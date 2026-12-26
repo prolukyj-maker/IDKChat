@@ -25,7 +25,8 @@ todo se elimina esa carpeta.
   mensajes, `formato.rs` sus estilos, `imagenes.rs` fotos y stickers,
   `sonido.rs` audio, video y grabación, `atajos.rs` las teclas, `portapapeles.rs` y `arrastre.rs`
   copiar, pegar y soltar. `ventana.rs` y su carpeta, lo demás: `teclado.rs`
-  las zonas, la paleta y la ayuda.
+  las zonas, la paleta y la ayuda. `fondo.rs` guarda lo que sigue vivo sin
+  ventana, con `bandeja.rs` e `instancia.rs`; `ajustes.rs`, lo que se elige.
 
 Para usar un fork propio de `whatsapp-rust`, está el `[patch.crates-io]` listo
 en `Cargo.toml`. La versión va fijada a propósito.
@@ -46,6 +47,9 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   dentro de un chat. Escribe un número con código de país para un chat nuevo.
 - **Stickers:** clic derecho en uno para guardarlo.
 - **Notificaciones** del escritorio; al tocar una se abre su chat.
+- **Segundo plano:** al cerrar la ventana sigue recibiendo, con su icono en la
+  bandeja. Abrirlo otra vez muestra el que ya estaba. En el menú se cambia eso y
+  se elige si inicia con el sistema. Ctrl+Q lo cierra del todo.
 
 ## Lo que usa del sistema
 
@@ -56,7 +60,7 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 
 ## Qué falta
 
-Bandeja, estados, canales, comunidades, votar en encuestas, HTML Rich, estudio
+Estados, canales, comunidades, votar en encuestas, HTML Rich, estudio
 de stickers y administrar grupos. Tampoco se pueden seleccionar trozos de un
 mensaje: se copia entero.
 

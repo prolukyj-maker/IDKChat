@@ -111,19 +111,23 @@ fn busca_fuentes() -> std::collections::HashMap<String, std::path::PathBuf> {
 }
 
 /// Se abren proyectadas en memoria: solo se cargan las páginas que se usan.
-fn del_sistema() -> Vec<(String, FontData)> {
-    let hay = busca_fuentes();
-    DEL_SISTEMA
-        .iter()
-        .filter_map(|(n, nombres)| {
-            let f = std::fs::File::open(nombres.iter().find_map(|r| hay.get(*r))?).ok()?;
-            // SAFETY: las fuentes del sistema no se reescriben en uso; los
-            // gestores de paquetes las reemplazan por un archivo nuevo.
-            let m = unsafe { memmap2::Mmap::map(&f) }.ok()?;
-            let datos: &'static [u8] = Box::leak(Box::new(m));
-            Some((n.to_string(), FontData::from_static(datos)))
-        })
-        .collect()
+/// Una vez por programa, aunque la ventana se cierre y se vuelva a abrir.
+fn del_sistema() -> &'static [(&'static str, &'static [u8])] {
+    static V: std::sync::OnceLock<Vec<(&'static str, &'static [u8])>> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let hay = busca_fuentes();
+        DEL_SISTEMA
+            .iter()
+            .filter_map(|(n, nombres)| {
+                let f = std::fs::File::open(nombres.iter().find_map(|r| hay.get(*r))?).ok()?;
+                // SAFETY: las fuentes del sistema no se reescriben en uso; los
+                // gestores de paquetes las reemplazan por un archivo nuevo.
+                let m = unsafe { memmap2::Mmap::map(&f) }.ok()?;
+                let datos: &'static [u8] = Box::leak(Box::new(m));
+                Some((*n, datos))
+            })
+            .collect()
+    })
 }
 
 pub fn pon_fuentes(ctx: &egui::Context) {
@@ -139,10 +143,10 @@ pub fn pon_fuentes(ctx: &egui::Context) {
     pon("simbolos", FontData::from_static(include_bytes!("../recursos/NotoSimbolos.ttf")));
     pon("simbolos2", FontData::from_static(include_bytes!("../recursos/NotoSimbolos2.ttf")));
     let extra: Vec<String> = del_sistema()
-        .into_iter()
+        .iter()
         .map(|(n, d)| {
-            pon(&n, d);
-            n
+            pon(n, FontData::from_static(d));
+            n.to_string()
         })
         .collect();
     let base = f.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();

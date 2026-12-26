@@ -1,0 +1,166 @@
+//! Una sola copia abierta por carpeta de datos, e iniciar con el sistema.
+//!
+//! Dos copias con la misma sesión se echarían la una a la otra. La segunda le
+//! pide a la primera que se muestre y termina.
+
+use crate::fondo::{Buzon, Recado};
+use std::path::{Path, PathBuf};
+
+pub enum Llegada {
+    /// Es la única: hay que guardarla mientras el programa viva.
+    Primera(Instancia),
+    /// Ya había otra, y se le avisó.
+    YaEstaba,
+}
+
+pub struct Instancia {
+    #[cfg(unix)]
+    oye: Option<std::os::unix::net::UnixListener>,
+    /// El candado se suelta solo si el programa muere: no quedan restos.
+    _candado: std::fs::File,
+    enchufe: PathBuf,
+}
+
+/// `datos` distingue unas copias de otras.
+pub fn llega(dir: &Path, datos: &Path) -> std::io::Result<Llegada> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::path::absolute(datos)?.hash(&mut h);
+    let base = dir.join(format!("idkchat-{:016x}", h.finish()));
+    let candado = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(base.with_extension("candado"))?;
+    let enchufe = base.with_extension("sock");
+    match candado.try_lock() {
+        Ok(()) => {
+            #[cfg(unix)]
+            let oye = {
+                let _ = std::fs::remove_file(&enchufe);
+                Some(std::os::unix::net::UnixListener::bind(&enchufe)?)
+            };
+            Ok(Llegada::Primera(Instancia {
+                #[cfg(unix)]
+                oye,
+                _candado: candado,
+                enchufe,
+            }))
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            llama(&enchufe)?;
+            Ok(Llegada::YaEstaba)
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+fn llama(enchufe: &Path) -> std::io::Result<()> {
+    // La otra puede estar todavía arrancando.
+    let mut r = Ok(());
+    for _ in 0..20 {
+        match std::os::unix::net::UnixStream::connect(enchufe) {
+            Ok(_) => return Ok(()),
+            Err(e) => r = Err(e),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    r
+}
+#[cfg(not(unix))]
+fn llama(_: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+impl Instancia {
+    /// Desde ahora, abrir otra copia muestra esta.
+    pub fn atiende(&mut self, buzon: Buzon) {
+        #[cfg(unix)]
+        if let Some(o) = self.oye.take() {
+            std::thread::spawn(move || {
+                // No se lee nada: conectarse ya es el recado.
+                for _ in o.incoming().flatten() {
+                    buzon.manda(Recado::Abrir);
+                }
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = (buzon, Recado::Abrir);
+    }
+}
+impl Drop for Instancia {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.enchufe);
+    }
+}
+
+/// Dónde poner el enchufe: una carpeta del usuario que se vacía al reiniciar.
+pub fn carpeta(datos: &Path) -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(|| datos.to_owned())
+}
+
+// ── Iniciar con el sistema ───────────────────────────────────────────────
+
+fn archivo_inicio() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let c = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?;
+    Some(c.join("autostart").join("idkchat.desktop"))
+}
+
+/// `None` si en este sistema no se sabe hacer.
+pub fn inicia_solo() -> Option<bool> {
+    archivo_inicio().map(|a| a.is_file())
+}
+pub fn pon_inicio(si: bool) -> std::io::Result<()> {
+    let a = archivo_inicio().ok_or(std::io::ErrorKind::Unsupported)?;
+    pon_inicio_en(&a, si, &std::env::current_exe()?)
+}
+
+fn pon_inicio_en(a: &Path, si: bool, programa: &Path) -> std::io::Result<()> {
+    if !si {
+        return match std::fs::remove_file(a) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    if let Some(d) = a.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    // Las comillas y los signos especiales de una ruta rara van escapados.
+    let p: String = programa.to_string_lossy().chars().flat_map(|c| match c {
+        '"' | '`' | '$' | '\\' => vec!['\\', '\\', c],
+        '%' => vec!['%', '%'],
+        c => vec![c],
+    }).collect();
+    std::fs::write(a, format!("[Desktop Entry]\nType=Application\nName=IDKChat\nComment=WhatsApp de escritorio\nExec=\"{p}\" --oculto\nIcon=idkchat\nX-GNOME-Autostart-enabled=true\n"))
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn la_segunda_llama_a_la_primera() {
+        let d = tempfile::tempdir().unwrap();
+        let datos = d.path().join("datos");
+        let Llegada::Primera(mut a) = llega(d.path(), &datos).unwrap() else { panic!("no había otra") };
+        let m = crate::fondo::Memoria::nueva(idkchat_motor::Motor::demo(), Default::default());
+        a.atiende(m.buzon.clone());
+        assert!(matches!(llega(d.path(), &datos).unwrap(), Llegada::YaEstaba));
+        assert_eq!(m.recados.recv_timeout(std::time::Duration::from_secs(2)), Ok(Recado::Abrir));
+        // Otra carpeta de datos es otra cuenta: no estorba.
+        assert!(matches!(llega(d.path(), &d.path().join("otros")).unwrap(), Llegada::Primera(_)));
+        drop(a);
+        assert!(matches!(llega(d.path(), &datos).unwrap(), Llegada::Primera(_)));
+    }
+
+    #[test]
+    fn inicio_con_el_sistema() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("autostart/idkchat.desktop");
+        pon_inicio_en(&a, true, Path::new("/opt/mis cosas/idk$chat")).unwrap();
+        assert!(std::fs::read_to_string(&a).unwrap().contains("Exec=\"/opt/mis cosas/idk\\\\$chat\" --oculto\n"));
+        pon_inicio_en(&a, false, Path::new("x")).unwrap();
+        pon_inicio_en(&a, false, Path::new("x")).unwrap();
+        assert!(!a.exists());
+    }
+}

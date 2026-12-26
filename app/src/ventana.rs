@@ -1,7 +1,9 @@
 //! La ventana: vincular, chats a la izquierda y conversación a la derecha.
 
-use crate::atajos::Atajos;
+use crate::ajustes::Ajustes;
+use crate::bandeja::Bandeja;
 use crate::burbuja::{self, Accion, Contexto, Fila, Nombres, Oyendo, Sitio};
+use crate::fondo::{Memoria, Recado};
 use crate::imagenes::Imagenes;
 use crate::notifica::Notifica;
 use crate::paneles::{Selector, aspa};
@@ -12,7 +14,9 @@ use eframe::egui::{self, Align2, Color32, Key, Modifiers, Rect, Sense, Shape, St
 use idkchat_motor::historial::sin_tildes;
 use idkchat_motor::{Chat, Conexion, Evento, Mensaje, Motor, Orden, Tipo};
 use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -69,9 +73,14 @@ struct Yo {
 }
 
 pub struct Ventana {
-    motor: Motor,
-    modo: Modo,
-    ajustes: Option<PathBuf>,
+    motor: Rc<Motor>,
+    aj: Ajustes,
+    buzon: crate::fondo::Buzon,
+    recados: std::sync::mpsc::Receiver<Recado>,
+    bandeja: Bandeja,
+    /// Aquí queda todo al cerrar la ventana, para la siguiente.
+    casa: Rc<RefCell<Option<Memoria>>>,
+    salir: bool,
     trama: egui::TextureHandle,
     idk: egui::TextureHandle,
     imagenes: Imagenes,
@@ -108,11 +117,9 @@ pub struct Ventana {
     panel: Option<Panel>,
     selector: Selector,
     audio: Option<Audio>,
-    vel: f32,
     gifs: HashMap<String, Video>,
     grabacion: Option<Grabacion>,
     notifica: Notifica,
-    avisar: bool,
     sin_leer: u32,
     contactos: Vec<(String, String)>,
     /// Mensajes encontrados desde la lista de chats.
@@ -132,7 +139,6 @@ pub struct Ventana {
     foco: bool,
     confirma_desvincular: bool,
     pregunta: Option<Pregunta>,
-    atajos: Atajos,
     zona: Zona,
     comandos: Option<Comandos>,
     teclado: Option<Teclado>,
@@ -196,35 +202,33 @@ fn destino_libre(dir: &std::path::Path, nombre: &str) -> PathBuf {
 }
 
 impl Ventana {
-    pub fn nueva(cc: &eframe::CreationContext, motor: Motor, ajustes: Option<PathBuf>) -> Self {
+    /// `casa`: dónde dejar las cosas al cerrarse.
+    pub fn nueva(cc: &eframe::CreationContext, m: Memoria, casa: Rc<RefCell<Option<Memoria>>>) -> Self {
         let ctx = &cc.egui_ctx;
-        let guardado: serde_json::Value = ajustes.as_ref().and_then(|a| std::fs::read(a).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let papel = guardado["modo"].as_str() == Some("papel") || std::env::var("IDKCHAT_MODO").as_deref() == Ok("papel");
-        let modo = if papel { Modo::Papel } else { Modo::Tinta };
         tema::pon_fuentes(ctx);
-        tema::aplica(ctx, modo);
+        tema::aplica(ctx, m.aj.modo);
         let c = ctx.clone();
-        motor.al_recibir(Arc::new(move || c.request_repaint()));
+        m.despierta(Arc::new(move || c.request_repaint()));
         let i = image::load_from_memory(include_bytes!("../recursos/idk.png")).expect("recurso propio").into_rgba8();
         let i = egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw());
-        let envios = motor.carpeta_envios();
-        let recientes = guardado["emojis"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-        Ventana {
+        let envios = m.motor.carpeta_envios();
+        let mut selector = Selector::nuevo(m.aj.emojis.clone());
+        selector.stickers = m.stickers;
+        let abierto = m.abierto;
+        let mut v = Ventana {
             portapapeles: Portapapeles::nuevo(envios.clone()),
             #[cfg(target_os = "linux")]
             arrastre: crate::arrastre::Arrastre::nuevo(cc, envios),
             encima: false,
             habia_menu: false,
             panel: None,
-            selector: Selector::nuevo(recientes),
+            selector,
             audio: None,
-            vel: guardado["velocidad"].as_f64().map(|v| v as f32).filter(|v| [1.0, 1.5, 2.0].contains(v)).unwrap_or(1.0),
             gifs: HashMap::new(),
             grabacion: None,
-            notifica: Notifica::nuevo(),
-            avisar: guardado["avisar"].as_bool().unwrap_or(true),
+            notifica: m.notifica,
             sin_leer: 0,
-            contactos: vec![],
+            contactos: m.contactos,
             hallados: vec![],
             buscado: Default::default(),
             en_chat: None,
@@ -234,26 +238,30 @@ impl Ventana {
             menciones: vec![],
             mencion_elegida: 0,
             miembros: HashMap::new(),
-            motor,
-            modo,
-            ajustes,
+            motor: m.motor,
+            aj: m.aj,
+            buzon: m.buzon,
+            recados: m.recados,
+            bandeja: m.bandeja,
+            casa,
+            salir: false,
             trama: tema::trama(ctx),
             idk: ctx.load_texture("idk", i, egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR }),
             imagenes: Imagenes::nuevas(ctx.clone()),
-            conexion: Conexion::Iniciando,
+            conexion: m.conexion,
             codigo: None,
             numero: String::new(),
-            yo: None,
-            sincronizando: None,
-            chats: vec![],
-            nombres: HashMap::new(),
-            fotos: HashMap::new(),
+            yo: m.yo.map(|nombre| Yo { nombre }),
+            sincronizando: m.sincronizando,
+            chats: m.chats,
+            nombres: m.nombres,
+            fotos: m.fotos,
             fotos_pedidas: HashSet::new(),
             escribiendo: HashMap::new(),
             filtro: Filtro::Todos,
             buscar: String::new(),
             charla: Charla::default(),
-            borradores: HashMap::new(),
+            borradores: m.borradores,
             texto: String::new(),
             cita: None,
             adjuntos: vec![],
@@ -267,7 +275,6 @@ impl Ventana {
             foco: true,
             confirma_desvincular: false,
             pregunta: None,
-            atajos: Atajos::de(&guardado["atajos"]),
             zona: Zona::Lista,
             comandos: None,
             teclado: None,
@@ -281,20 +288,22 @@ impl Ventana {
             elegir: None,
             qr: None,
             sin_qr: Instant::now(),
+        };
+        if !abierto.is_empty() {
+            v.abre_chat(&abierto);
         }
+        v
     }
 
     fn pal(&self) -> Paleta {
-        self.modo.paleta()
+        self.aj.modo.paleta()
     }
     fn avisa(&mut self, t: impl Into<String>) {
         self.avisos.push((t.into(), Instant::now()));
     }
-    fn guarda_ajustes(&self) {
-        if let Some(a) = &self.ajustes {
-            let m = if self.modo == Modo::Papel { "papel" } else { "tinta" };
-            let _ = std::fs::write(a, serde_json::json!({ "modo": m, "avisar": self.avisar, "velocidad": self.vel, "emojis": self.selector.recientes, "atajos": self.atajos.guarda() }).to_string());
-        }
+    fn guarda_ajustes(&mut self) {
+        self.aj.emojis.clone_from(&self.selector.recientes);
+        self.aj.guarda();
     }
 
     // ── Lo que llega del motor ───────────────────────────────────────────
@@ -330,9 +339,9 @@ impl Ventana {
                     self.cuenta_sin_leer(ctx);
                 }
                 Evento::Nuevo { chat, titulo, texto } => {
-                    if self.avisar && !(self.foco && self.charla.jid == chat) {
+                    if self.aj.avisar && !(self.foco && self.charla.jid == chat) {
                         let foto = self.fotos.get(&chat).cloned();
-                        self.notifica.manda(ctx, chat, titulo, Nombres(&self.nombres).plano(&texto), foto);
+                        self.notifica.manda(chat, titulo, Nombres(&self.nombres).plano(&texto), foto);
                     }
                 }
                 Evento::Contactos(v) => self.contactos = v,
@@ -440,12 +449,31 @@ impl Ventana {
                 Err(_) => ctx.request_repaint_after(Duration::from_millis(150)),
             }
         }
-        while let Ok(j) = self.notifica.tocados.try_recv() {
-            self.visor = None;
-            self.abre_chat(&j);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        while let Ok(r) = self.recados.try_recv() {
+            match r {
+                Recado::Motor => {}
+                Recado::CambiaAvisos => {
+                    self.aj.avisar = !self.aj.avisar;
+                    self.guarda_ajustes();
+                }
+                Recado::Salir => self.sal(ctx),
+                Recado::Abrir | Recado::Chat(_) => {
+                    if let Recado::Chat(j) = r {
+                        self.visor = None;
+                        self.abre_chat(&j);
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            }
         }
+        self.bandeja.pon(&self.chats, self.aj.avisar);
+    }
+
+    /// Cierra el programa del todo.
+    fn sal(&mut self, ctx: &egui::Context) {
+        self.salir = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn pagina(&mut self, v: Vec<Mensaje>, anteriores: bool, hay_mas: bool) {
@@ -605,22 +633,39 @@ impl Ventana {
                 ui.label(egui::RichText::new(if y.nombre.is_empty() { "Tu cuenta" } else { &y.nombre }).font(tema::fuerte(13.0)));
                 ui.separator();
             }
-            let otro = if self.modo == Modo::Tinta { "Pasar a papel" } else { "Pasar a tinta" };
+            let otro = if self.aj.modo == Modo::Tinta { "Pasar a papel" } else { "Pasar a tinta" };
             let b = |t: &str| egui::Button::selectable(false, t.to_owned()).min_size(vec2(206.0, 28.0));
             if ui.add(b(otro)).clicked() {
-                self.modo = if self.modo == Modo::Tinta { Modo::Papel } else { Modo::Tinta };
-                tema::aplica(ui.ctx(), self.modo);
+                self.aj.modo = if self.aj.modo == Modo::Tinta { Modo::Papel } else { Modo::Tinta };
+                tema::aplica(ui.ctx(), self.aj.modo);
                 self.guarda_ajustes();
                 ui.close();
             }
-            if ui.add(b(if self.avisar { "Notificaciones: sí" } else { "Notificaciones: no" })).clicked() {
-                self.avisar = !self.avisar;
+            if ui.add(b(if self.aj.avisar { "Notificaciones: sí" } else { "Notificaciones: no" })).clicked() {
+                self.aj.avisar = !self.aj.avisar;
                 self.guarda_ajustes();
+                ui.close();
+            }
+            if ui.add(b(if self.aj.segundo_plano { "Seguir al cerrar: sí" } else { "Seguir al cerrar: no" })).clicked() {
+                self.pide(ui.ctx(), crate::atajos::Cosa::SegundoPlano);
+                ui.close();
+            }
+            if let Some(si) = crate::instancia::inicia_solo()
+                && ui.add(b(if si { "Iniciar con el sistema: sí" } else { "Iniciar con el sistema: no" })).clicked()
+            {
+                self.pide(ui.ctx(), crate::atajos::Cosa::InicioSolo);
+                ui.close();
+            }
+            if ui.add(b("Ayuda y atajos")).clicked() {
+                self.pide(ui.ctx(), crate::atajos::Cosa::Ayuda);
                 ui.close();
             }
             if ui.add(b("Desvincular este equipo")).clicked() {
                 self.confirma_desvincular = true;
                 ui.close();
+            }
+            if ui.add(b("Salir")).clicked() {
+                self.sal(ui.ctx());
             }
         });
 
@@ -774,7 +819,7 @@ impl Ventana {
         let resp = ui.interact(r, ui.scope_id().with((sal, &c.jid)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let elegido = sal.is_empty() && self.charla.jid == c.jid;
         let caja = r.shrink2(vec2(0.0, 2.0));
-        let (tinta, tenue) = if elegido { (pal.sobre_realce, if self.modo == Modo::Tinta { Color32::from_rgb(92, 90, 84) } else { Color32::from_rgb(186, 184, 176) }) } else { (pal.texto, pal.tenue) };
+        let (tinta, tenue) = if elegido { (pal.sobre_realce, if self.aj.modo == Modo::Tinta { Color32::from_rgb(92, 90, 84) } else { Color32::from_rgb(186, 184, 176) }) } else { (pal.texto, pal.tenue) };
         if elegido {
             ui.painter().rect_filled(caja, 4, pal.realce);
         } else if resp.hovered() {
@@ -1155,13 +1200,13 @@ impl Ventana {
                 self.avisa_error(r);
             }
             Accion::Velocidad => {
-                self.vel = match self.vel {
+                self.aj.vel = match self.aj.vel {
                     v if v < 1.2 => 1.5,
                     v if v < 1.8 => 2.0,
                     _ => 1.0,
                 };
                 self.guarda_ajustes();
-                let v = self.vel;
+                let v = self.aj.vel;
                 let r = self.audio.as_mut().map(|a| a.velocidad(v));
                 self.avisa_error(r);
             }
@@ -1556,6 +1601,39 @@ impl eframe::App for Ventana {
             g.descarta();
         }
         self.guarda_ajustes();
+        self.motor.manda(Orden::Foco(false));
+        let abierto = self.charla.jid.clone();
+        self.deja_borrador();
+        // El archivo que sonaba o se veía termina con la ventana.
+        (self.audio, self.visor) = (None, None);
+        self.gifs.clear();
+        let mut m = Memoria {
+            motor: self.motor.clone(),
+            aj: std::mem::take(&mut self.aj),
+            buzon: self.buzon.clone(),
+            recados: std::mem::replace(&mut self.recados, std::sync::mpsc::channel().1),
+            notifica: self.notifica.clone(),
+            bandeja: std::mem::replace(&mut self.bandeja, Bandeja::ninguna()),
+            conexion: self.conexion.clone(),
+            yo: self.yo.take().map(|y| y.nombre),
+            sincronizando: self.sincronizando,
+            chats: std::mem::take(&mut self.chats),
+            nombres: std::mem::take(&mut self.nombres),
+            fotos: std::mem::take(&mut self.fotos),
+            contactos: std::mem::take(&mut self.contactos),
+            stickers: std::mem::take(&mut self.selector.stickers),
+            borradores: std::mem::take(&mut self.borradores),
+            abierto,
+            salir: self.salir,
+        };
+        // Nadie va a dibujar ya: que nada intente despertar a esta ventana.
+        m.despierta(Arc::new(|| {}));
+        if m.sigue() && !m.aj.explicado {
+            m.aj.explicado = true;
+            m.aj.guarda();
+            m.notifica.dice("IDKChat sigue abierto", "Te avisará de lo que llegue. Vuelve a abrirlo desde la bandeja o el menú; para cerrarlo del todo, elige Salir.");
+        }
+        *self.casa.borrow_mut() = Some(m);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();

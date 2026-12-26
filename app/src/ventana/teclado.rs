@@ -156,7 +156,7 @@ impl Ventana {
             return;
         }
         if self.visor.is_some() {
-            if let Some(c) = self.atajos.pulsado(ctx, &[Grupo::Visor]) {
+            if let Some(c) = self.aj.atajos.pulsado(ctx, &[Grupo::Visor]) {
                 self.pide_visor(c);
             }
             return;
@@ -166,7 +166,7 @@ impl Ventana {
         if self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.grabacion.is_some() || self.habia_menu {
             return;
         }
-        if let Some(c) = self.atajos.pulsado(ctx, &Grupo::SIEMPRE) {
+        if let Some(c) = self.aj.atajos.pulsado(ctx, &Grupo::SIEMPRE) {
             self.pide(ctx, c);
             return;
         }
@@ -205,7 +205,7 @@ impl Ventana {
             self.haz(ctx, i, Accion::Reaccionar(if m.mi_reaccion == e { String::new() } else { e.to_owned() }));
             return;
         }
-        if let Some(c) = self.atajos.pulsado(ctx, &[Grupo::Mensaje]) {
+        if let Some(c) = self.aj.atajos.pulsado(ctx, &[Grupo::Mensaje]) {
             self.pide(ctx, c);
         }
     }
@@ -290,15 +290,29 @@ impl Ventana {
             Cosa::IrMensajes => self.a_zona(ctx, Zona::Mensajes),
             Cosa::IrEscribir => self.a_zona(ctx, Zona::Escribir),
             Cosa::Tema => {
-                self.modo = if self.modo == Modo::Tinta { Modo::Papel } else { Modo::Tinta };
-                tema::aplica(ctx, self.modo);
+                self.aj.modo = if self.aj.modo == Modo::Tinta { Modo::Papel } else { Modo::Tinta };
+                tema::aplica(ctx, self.aj.modo);
                 self.guarda_ajustes();
             }
             Cosa::Avisar => {
-                self.avisar = !self.avisar;
+                self.aj.avisar = !self.aj.avisar;
                 self.guarda_ajustes();
-                self.avisa(if self.avisar { "Notificaciones activadas" } else { "Notificaciones apagadas" });
+                self.avisa(if self.aj.avisar { "Notificaciones activadas" } else { "Notificaciones apagadas" });
             }
+            Cosa::SegundoPlano => {
+                self.aj.segundo_plano = !self.aj.segundo_plano;
+                self.guarda_ajustes();
+                self.avisa(if self.aj.segundo_plano { "Al cerrar la ventana seguirá recibiendo mensajes" } else { "Al cerrar la ventana se cerrará del todo" });
+            }
+            Cosa::InicioSolo => {
+                let si = !crate::instancia::inicia_solo().unwrap_or(false);
+                match crate::instancia::pon_inicio(si) {
+                    Ok(()) => self.avisa(if si { "Se abrirá solo, sin ventana, al iniciar sesión" } else { "Ya no se abrirá solo" }),
+                    Err(e) => self.avisa(format!("No se pudo cambiar: {e}")),
+                }
+            }
+            Cosa::CerrarVentana => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Cosa::Salir => self.sal(ctx),
             Cosa::Desvincular => self.confirma_desvincular = true,
             Cosa::BuscarChats => {
                 if self.angosta {
@@ -400,7 +414,7 @@ impl Ventana {
         let mut v: Vec<Entrada> = vec![];
         let de_atajo: Vec<(Cosa, Accion)> = Cosa::TODAS.iter().filter(|c| c.grupo() == Grupo::Mensaje).filter_map(|c| Some((*c, self.accion_de(m, *c)?))).collect();
         let mut pon = |titulo: String, a: Accion| {
-            let al_lado = de_atajo.iter().find(|x| x.1 == a).map(|x| self.atajos.visto(x.0)).unwrap_or_default();
+            let al_lado = de_atajo.iter().find(|x| x.1 == a).map(|x| self.aj.atajos.visto(x.0)).unwrap_or_default();
             v.push(Entrada { titulo, al_lado, haz: Haz::Mensaje(m.id.clone(), a) });
         };
         if let Some((_, a)) = de_atajo.iter().find(|x| x.0 == Cosa::Abrir) {
@@ -452,7 +466,22 @@ impl Ventana {
             for c in Cosa::TODAS {
                 let chat = matches!(c, Cosa::BuscarAqui | Cosa::AlFinal | Cosa::FotoChat | Cosa::PedirViejos | Cosa::CerrarChat) || c.grupo() == Grupo::Escribir;
                 if !c.grupo().eq(&Grupo::Mensaje) && c.grupo() != Grupo::Visor && *c != Cosa::Comandos && (abierto || !chat) {
-                    v.push(Entrada { titulo: c.nombre().into(), al_lado: self.atajos.visto(*c), haz: Haz::Cosa(*c) });
+                    let si = match c {
+                        Cosa::Avisar => Some(self.aj.avisar),
+                        Cosa::SegundoPlano => Some(self.aj.segundo_plano),
+                        Cosa::InicioSolo => match crate::instancia::inicia_solo() {
+                            None => continue,
+                            x => x,
+                        },
+                        _ => None,
+                    };
+                    let teclas = self.aj.atajos.visto(*c);
+                    let al_lado = match si {
+                        Some(si) if teclas.is_empty() => if si { "sí" } else { "no" }.into(),
+                        Some(si) => format!("{}   {teclas}", if si { "sí" } else { "no" }),
+                        None => teclas,
+                    };
+                    v.push(Entrada { titulo: c.nombre().into(), al_lado, haz: Haz::Cosa(*c) });
                 }
             }
         }
@@ -559,7 +588,7 @@ impl Ventana {
                     t.nota = "Se quedó como estaba".into();
                 }
                 Some(k) => {
-                    match self.atajos.pon(c, k) {
+                    match self.aj.atajos.pon(c, k) {
                         Ok(otra) => {
                             t.espera = None;
                             t.nota = match otra {
@@ -583,7 +612,7 @@ impl Ventana {
         let q = sin_tildes(t.buscar.trim());
         let mut v = vec![];
         for g in Grupo::TODOS {
-            let c: Vec<_> = Cosa::TODAS.iter().filter(|c| c.grupo() == g && coincide(&format!("{} {}", c.nombre(), self.atajos.visto(**c)), &q)).map(|c| Renglon::Cosa(*c)).collect();
+            let c: Vec<_> = Cosa::TODAS.iter().filter(|c| c.grupo() == g && coincide(&format!("{} {}", c.nombre(), self.aj.atajos.visto(**c)), &q)).map(|c| Renglon::Cosa(*c)).collect();
             if !c.is_empty() {
                 v.push(Renglon::Titulo(g.nombre()));
                 v.extend(c);
@@ -620,7 +649,7 @@ impl Ventana {
         }
         let borra = t.espera.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Delete));
         if let Some(c) = actual.filter(|_| borra) {
-            self.atajos.quita(c);
+            self.aj.atajos.quita(c);
             self.guarda_ajustes();
             t.nota = format!("«{}» se quedó sin teclas", c.nombre());
         }
@@ -648,13 +677,13 @@ impl Ventana {
                             return;
                         }
                         Renglon::Cosa(c) if espera == Some(*c) => (Some(*c), c.nombre(), "Pulsa las teclas nuevas…".to_owned()),
-                        Renglon::Cosa(c) => (Some(*c), c.nombre(), self.atajos.visto(*c)),
+                        Renglon::Cosa(c) => (Some(*c), c.nombre(), self.aj.atajos.visto(*c)),
                         Renglon::Fija(k, n) => (None, *n, (*k).to_owned()),
                     };
                     let (fondo, tinta) = if i == t.i { (pal.realce, pal.sobre_realce) } else { (Color32::TRANSPARENT, pal.texto) };
                     ui.painter().rect_filled(r, 4, fondo);
                     ui.painter().text(r.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, nombre, tema::normal(14.0), tinta);
-                    let suyo = c.is_some_and(|c| self.atajos.cambiado(c));
+                    let suyo = c.is_some_and(|c| self.aj.atajos.cambiado(c));
                     ui.painter().text(r.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, if teclas.is_empty() { "sin teclas" } else { &teclas }, if suyo || espera.is_some() && espera == c { tema::fuerte(13.0) } else { tema::normal(13.0) }, tinta);
                     if c.is_some() && ui.interact(r, ui.scope_id().with(("atajo", i)), Sense::click()).clicked() {
                         (t.i, t.espera) = (i, c);
@@ -666,7 +695,7 @@ impl Ventana {
             ui.label(egui::RichText::new(if t.nota.is_empty() { " " } else { &t.nota }).color(pal.tenue));
             ui.horizontal(|ui| {
                 if ui.button("Dejar los de fábrica").clicked() {
-                    self.atajos.restaura();
+                    self.aj.atajos.restaura();
                     self.guarda_ajustes();
                     t.nota = "Atajos como venían".into();
                 }
