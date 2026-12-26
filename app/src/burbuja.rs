@@ -101,6 +101,10 @@ pub enum Accion {
     Transcribir,
     /// Pasar a esa tarjeta de un carrusel.
     Hoja(usize),
+    /// La foto de esa tarjeta, en grande.
+    VerHoja(usize),
+    /// Entrar al grupo al que invita ese botón.
+    Entrar(usize),
 }
 
 /// Nombres conocidos, por JID.
@@ -198,6 +202,12 @@ pub fn cuando(hora: i64, ahora: i64) -> String {
         2..=6 => DIAS[d.weekday().num_days_from_monday() as usize].into(),
         _ => format!("{}/{}/{:02}", d.day(), d.month(), d.year() % 100),
     }
+}
+/// «14 de marzo, 3:00 p. m.», con el año si no es este.
+pub fn dia_y_hora(hora: i64) -> String {
+    let t = local(hora);
+    let de = if t.year() == Local::now().year() { String::new() } else { format!(" de {}", t.year()) };
+    format!("{} de {}{de}, {}", t.day(), MESES[t.month0() as usize], hora_corta(hora))
 }
 pub fn peso(b: u64) -> String {
     match b {
@@ -785,6 +795,7 @@ pub fn opciones(m: &Mensaje) -> Vec<(String, Accion)> {
     op(!m.mi_reaccion.is_empty(), "Quitar mi reacción", Accion::Reaccionar(String::new()));
     op(m.mio && m.entrega == Entrega::Fallo, "Reintentar envío", Accion::Reintentar);
     op(m.mio && m.tipo != Tipo::Eliminado && m.entrega != Entrega::Pendiente, if m.entrega == Entrega::Fallo { "Descartar" } else { "Eliminar para todos" }, Accion::Eliminar);
+    v.extend(especial::opciones_adjuntas(m));
     v
 }
 

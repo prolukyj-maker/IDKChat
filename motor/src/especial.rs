@@ -3,6 +3,7 @@
 
 use crate::modelo::Tipo;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Extra {
@@ -17,8 +18,8 @@ pub enum Extra {
     UnaVez { que: Tipo, estado: UnaVez },
 }
 
-/// Botones, listas y carruseles se parecen tanto que son lo mismo: una o
-/// varias hojas, cada una con sus botones.
+/// Botones, listas, carruseles, cobros, pedidos e invitaciones se parecen
+/// tanto que son lo mismo: una o varias hojas, cada una con sus botones.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Botonera {
@@ -45,6 +46,34 @@ pub struct Hoja {
     #[serde(with = "hexa")]
     pub foto: Vec<u8>,
     pub botones: Vec<Boton>,
+    /// Medidas de la foto, o al menos su proporción; 0 si no se saben.
+    pub ancho: u32,
+    pub alto: u32,
+    /// Huella de la foto completa, si se puede bajar. La misma imagen en varios
+    /// mensajes se baja una sola vez.
+    pub clave: String,
+    /// La foto completa, si ya está aquí.
+    #[serde(skip)]
+    pub archivo: Option<PathBuf>,
+    /// Qué es: «Solicitud de pago», «Pedido»… Vacío en los botones de siempre.
+    pub rotulo: String,
+    pub estado: String,
+    /// Ya escrito, con su moneda.
+    pub monto: String,
+    pub datos: Vec<Dato>,
+    /// Acompaña a un mensaje de texto: la vista de un enlace o un anuncio.
+    pub adjunta: bool,
+}
+/// Un renglón de un recibo: `que` a la izquierda y lo demás a la derecha.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Dato {
+    pub que: String,
+    pub vale: String,
+    /// Una persona: se enseña su nombre.
+    pub jid: String,
+    /// Segundos Unix, si es una fecha.
+    pub hora: i64,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Boton {
@@ -58,6 +87,8 @@ pub enum Hace {
     Enlace(String),
     Copia(String),
     Lista(Vec<Seccion>),
+    /// Entra a un grupo con la invitación que trae el mensaje.
+    Entrar { grupo: String, codigo: String, vence: i64 },
     /// Pagos, catálogos y otros que solo entiende el teléfono.
     Telefono,
 }
@@ -82,6 +113,10 @@ pub struct Encuesta {
     pub hasta: u32,
     /// Segundos Unix en que se cierra; 0 = nunca.
     pub cierra: i64,
+    /// Un cuestionario, y cuál es la buena.
+    pub correcta: Option<usize>,
+    /// Quien quiera puede agregar opciones.
+    pub abierta: bool,
     /// Quién eligió qué. Se guarda aparte y se llena al leer.
     #[serde(skip)]
     pub votos: Vec<(String, Vec<usize>)>,

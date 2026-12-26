@@ -123,6 +123,8 @@ pub struct Ventana {
     nombres: HashMap<String, String>,
     fotos: HashMap<String, PathBuf>,
     fotos_pedidas: HashSet<String>,
+    /// Las fotos de tarjetas que ya se pidieron: (chat, mensaje, tarjeta).
+    hojas_pedidas: HashSet<(String, String, usize)>,
     escribiendo: HashMap<String, (String, Instant)>,
     filtro: Filtro,
     buscar: String,
@@ -318,6 +320,7 @@ impl Ventana {
             nombres: m.nombres,
             fotos: m.fotos,
             fotos_pedidas: HashSet::new(),
+            hojas_pedidas: HashSet::new(),
             escribiendo: HashMap::new(),
             filtro: Filtro::Todos,
             buscar: String::new(),
@@ -398,6 +401,7 @@ impl Ventana {
                     // Al reconectar se vuelven a intentar las que fallaron.
                     if self.conexion == Conexion::Conectado {
                         self.fotos_pedidas.clear();
+                        self.hojas_pedidas.clear();
                         self.fallos.clear();
                     }
                 }
@@ -1294,6 +1298,7 @@ impl Ventana {
                     }
                 }
             }
+            let con_red = self.conexion == Conexion::Conectado;
             let de = tope.partition_point(|t| *t + hueco < vista.min.y).saturating_sub(1);
             for i in de..c.filas.len() {
                 if tope[i] + hueco > vista.max.y {
@@ -1306,6 +1311,16 @@ impl Ventana {
                 let pesa = f.m.medio.as_ref().map(|m| m.bytes).unwrap_or(0);
                 if matches!(f.m.tipo, Tipo::Imagen | Tipo::Sticker | Tipo::Gif | Tipo::Voz) && f.m.archivo.is_none() && pesa < 16_000_000 && !self.bajando.contains(&k) && !self.fallos.contains_key(&k) {
                     bajar_solas.push(k.clone());
+                }
+                // La tarjeta a la vista y la que sigue, una vez cada una.
+                if let Extra::Botones(b) = &f.m.extra
+                    && con_red
+                {
+                    for (n, _) in b.hojas.iter().enumerate().skip(f.hoja).take(2).filter(|h| !h.1.clave.is_empty() && h.1.archivo.is_none()) {
+                        if self.hojas_pedidas.insert((k.0.clone(), k.1.clone(), n)) {
+                            self.motor.manda(Orden::FotoHoja { chat: k.0.clone(), id: k.1.clone(), hoja: n });
+                        }
+                    }
                 }
                 let clave = format!("{}|{}", k.0, k.1);
                 let gif = match &f.m.archivo {
@@ -1496,6 +1511,18 @@ impl Ventana {
                 let f = &mut self.charla.filas[i];
                 f.hoja = h;
                 f.cambia();
+            }
+            Accion::VerHoja(h) => {
+                if let Extra::Botones(b) = &m.extra
+                    && let Some(r) = b.hojas.get(h).and_then(|h| h.archivo.clone())
+                {
+                    self.ve(r, Some(Tipo::Imagen));
+                }
+            }
+            Accion::Entrar(boton) => {
+                let Extra::Botones(b) = &m.extra else { return };
+                let n = b.hojas.first().map(|h| h.titulo.as_str()).filter(|t| !t.is_empty()).unwrap_or("este grupo");
+                self.pregunta = Some(Pregunta { titulo: format!("¿Entrar a «{n}»?"), texto: "Quienes están en el grupo verán que entraste y tu número.".into(), boton: "Entrar", orden: Orden::Entrar { chat, id, boton } });
             }
             Accion::Enlace(u) => abre_fuera(std::ffi::OsStr::new(&u)),
             Accion::Oir => self.oye(&m),

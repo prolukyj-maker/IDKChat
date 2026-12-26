@@ -3,6 +3,7 @@
 //! Todo lo que llega aquí lo escribió otra persona: se recorta, solo se
 //! aceptan enlaces web y lo que no se entiende manda al teléfono.
 
+use super::ficha::{self, Fotos};
 use super::{Contenido, limpio, primero, recorta};
 use crate::especial::*;
 use crate::modelo::Tipo;
@@ -15,16 +16,16 @@ const FILAS: usize = 200;
 /// Una página más grande no se guarda.
 const TOPE_HTML: usize = 1024 * 1024;
 
-fn corto(t: Option<&str>) -> String {
+pub(super) fn corto(t: Option<&str>) -> String {
     recorta(&limpio(t), 200)
 }
-fn largo(t: Option<&str>) -> String {
+pub(super) fn largo(t: Option<&str>) -> String {
     recorta(&limpio(t), 4000)
 }
-fn foto(b: Option<&Vec<u8>>) -> Vec<u8> {
+pub(super) fn foto(b: Option<&Vec<u8>>) -> Vec<u8> {
     b.filter(|b| b.len() <= 64 * 1024).cloned().unwrap_or_default()
 }
-fn enlace(u: &str) -> Hace {
+pub(super) fn enlace(u: &str) -> Hace {
     let u = u.trim();
     let web = ["https://", "http://"].iter().any(|p| u.get(..p.len()).is_some_and(|i| i.eq_ignore_ascii_case(p)));
     if web && u.len() < 4096 && !u.chars().any(|c| c.is_control() || c.is_whitespace()) { Hace::Enlace(u.to_owned()) } else { Hace::Telefono }
@@ -77,7 +78,9 @@ pub(super) fn contenido(b: &wa::Message, afuera: &wa::Message) -> Option<Conteni
             // Sin recortar: el voto lleva la huella del nombre exacto.
             opciones: p.options.iter().filter_map(|o| o.option_name.clone()).take(64).collect(),
             hasta: p.selectable_options_count.unwrap_or(0),
-            cierra: p.end_time.filter(|t| *t > 0).map(|t| if t > 100_000_000_000 { t / 1000 } else { t }).unwrap_or(0),
+            cierra: p.end_time.map(ficha::segundos).unwrap_or(0),
+            correcta: p.correct_answer.as_option().and_then(|c| p.options.iter().position(|o| o.option_name.is_some() && o.option_name == c.option_name)),
+            abierta: p.allow_add_option == Some(true),
             ..Default::default()
         };
         // El texto sirve para buscar, reenviar y para versiones anteriores.
@@ -92,9 +95,10 @@ pub(super) fn contenido(b: &wa::Message, afuera: &wa::Message) -> Option<Conteni
     } else if let Some(x) = b.buttons_message.as_option() {
         use wa::message::buttons_message::Header;
         let mut h = Hoja { pie: corto(x.footer_text.as_deref()), ..Default::default() };
+        let mut fotos = Fotos::default();
         match &x.header {
             Some(Header::Text(t)) => h.titulo = corto(Some(t)),
-            Some(Header::ImageMessage(i)) => h.foto = foto(i.jpeg_thumbnail.as_ref()),
+            Some(Header::ImageMessage(i)) => fotos.pon(&mut h, 0, i),
             Some(Header::VideoMessage(i)) => h.foto = foto(i.jpeg_thumbnail.as_ref()),
             Some(Header::DocumentMessage(i)) => h.titulo = primero([i.file_name.as_deref(), i.title.as_deref()]),
             Some(Header::LocationMessage(i)) => h.foto = foto(i.jpeg_thumbnail.as_ref()),
@@ -108,6 +112,7 @@ pub(super) fn contenido(b: &wa::Message, afuera: &wa::Message) -> Option<Conteni
             });
         }
         una_hoja(&mut c, Clase::Botones, largo(x.content_text.as_deref()), h);
+        c.reserva = fotos.reserva();
     } else if let Some(x) = b.list_message.as_option() {
         let mut quedan = FILAS;
         let secciones: Vec<Seccion> = x
@@ -126,7 +131,7 @@ pub(super) fn contenido(b: &wa::Message, afuera: &wa::Message) -> Option<Conteni
         una_hoja(&mut c, Clase::Lista, largo(x.description.as_deref()), h);
     } else if let Some(x) = b.interactive_message.as_option() {
         interactivo(&mut c, x);
-    } else if let Some(x) = b.template_message.as_option() {
+    } else if let Some(x) = b.template_message.as_option().or(b.highly_structured_message.as_option().and_then(|x| x.hydrated_hsm.as_option())) {
         plantilla(&mut c, x);
     } else if let Some(x) = b.interactive_response_message.as_option() {
         c.tipo = Tipo::Texto;
@@ -142,17 +147,18 @@ pub(super) fn contenido(b: &wa::Message, afuera: &wa::Message) -> Option<Conteni
     Some(c)
 }
 
-fn una_hoja(c: &mut Contenido, clase: Clase, texto: String, h: Hoja) {
+pub(super) fn una_hoja(c: &mut Contenido, clase: Clase, texto: String, h: Hoja) {
     c.tipo = Tipo::Interactivo;
     c.texto = texto;
     if c.texto.is_empty() {
         c.texto = h.titulo.clone();
     }
-    let h = Hoja { titulo: if h.titulo == c.texto { String::new() } else { h.titulo }, ..h };
+    let mut h = Hoja { titulo: if h.titulo == c.texto { String::new() } else { h.titulo }, ..h };
+    ficha::mide(&mut h);
     c.extra = Extra::Botones(Botonera { clase, hojas: vec![h] });
 }
 
-fn hoja(x: &wa::message::InteractiveMessage) -> Hoja {
+fn hoja(x: &wa::message::InteractiveMessage, i: usize, fotos: &mut Fotos) -> Hoja {
     use wa::message::interactive_message::{InteractiveMessage as Que, header::Media};
     let mut h = Hoja {
         texto: largo(x.body.as_option().and_then(|t| t.text.as_deref())),
@@ -162,7 +168,20 @@ fn hoja(x: &wa::message::InteractiveMessage) -> Hoja {
     if let Some(k) = x.header.as_option() {
         h.titulo = [corto(k.title.as_deref()), corto(k.subtitle.as_deref())].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
         h.foto = match &k.media {
-            Some(Media::ImageMessage(i)) => foto(i.jpeg_thumbnail.as_ref()),
+            Some(Media::ImageMessage(x)) => {
+                fotos.pon(&mut h, i, x);
+                std::mem::take(&mut h.foto)
+            }
+            Some(Media::ProductMessage(x)) => {
+                if let Some(x) = x.product.as_option() {
+                    ficha::producto(&mut h, x, i, fotos);
+                }
+                std::mem::take(&mut h.foto)
+            }
+            Some(Media::DocumentMessage(d)) => {
+                h.datos.push(ficha::dato("Archivo", primero([d.file_name.as_deref(), d.title.as_deref(), Some("Documento")])));
+                foto(d.jpeg_thumbnail.as_ref())
+            }
             Some(Media::VideoMessage(i)) => foto(i.jpeg_thumbnail.as_ref()),
             Some(Media::LocationMessage(i)) => foto(i.jpeg_thumbnail.as_ref()),
             Some(Media::JpegThumbnail(i)) => foto(Some(i)),
@@ -171,26 +190,36 @@ fn hoja(x: &wa::message::InteractiveMessage) -> Hoja {
     }
     match &x.interactive_message {
         Some(Que::NativeFlowMessage(n)) => {
-            h.botones = n.buttons.iter().take(BOTONES).map(|b| nativo(b.name.as_deref().unwrap_or(""), b.button_params_json.as_deref().unwrap_or(""), "")).collect();
+            for b in n.buttons.iter().take(BOTONES) {
+                let (nombre, datos) = (b.name.as_deref().unwrap_or(""), b.button_params_json.as_deref().unwrap_or(""));
+                if !ficha::cobro_nativo(&mut h, nombre, datos) {
+                    h.botones.push(nativo(nombre, datos, ""));
+                }
+            }
+            ficha::oferta(&mut h, n.message_params_json.as_deref().unwrap_or(""));
         }
         Some(Que::ShopStorefrontMessage(_) | Que::CollectionMessage(_)) => h.botones.push(Boton { texto: "Ver el catálogo".into(), hace: Hace::Telefono }),
         _ => {}
     }
+    ficha::mide(&mut h);
     h
 }
 
 fn interactivo(c: &mut Contenido, x: &wa::message::InteractiveMessage) {
     use wa::message::interactive_message::InteractiveMessage as Que;
-    let mut h = hoja(x);
+    let mut fotos = Fotos::default();
+    let mut h = hoja(x, 0, &mut fotos);
     let texto = std::mem::take(&mut h.texto);
     match &x.interactive_message {
         Some(Que::CarouselMessage(k)) if !k.cards.is_empty() => {
             c.tipo = Tipo::Interactivo;
             c.texto = primero([Some(&texto), Some(&h.titulo), Some(&h.pie)]);
-            c.extra = Extra::Botones(Botonera { clase: Clase::Nativo, hojas: k.cards.iter().take(HOJAS).map(hoja).collect() });
+            c.extra = Extra::Botones(Botonera { clase: Clase::Nativo, hojas: k.cards.iter().take(HOJAS).enumerate().map(|(i, x)| hoja(x, i, &mut fotos)).collect() });
         }
+        _ if !h.rotulo.is_empty() => ficha::pon(c, h, texto),
         _ => una_hoja(c, Clase::Nativo, texto, h),
     }
+    c.reserva = fotos.reserva();
 }
 
 fn plantilla(c: &mut Contenido, x: &wa::message::TemplateMessage) {
@@ -206,9 +235,10 @@ fn plantilla(c: &mut Contenido, x: &wa::message::TemplateMessage) {
         return;
     };
     let mut h = Hoja { pie: corto(t.hydrated_footer_text.as_deref()), ..Default::default() };
+    let mut fotos = Fotos::default();
     match &t.title {
         Some(Title::HydratedTitleText(x)) => h.titulo = corto(Some(x)),
-        Some(Title::ImageMessage(i)) => h.foto = foto(i.jpeg_thumbnail.as_ref()),
+        Some(Title::ImageMessage(i)) => fotos.pon(&mut h, 0, i),
         Some(Title::VideoMessage(i)) => h.foto = foto(i.jpeg_thumbnail.as_ref()),
         Some(Title::LocationMessage(i)) => h.foto = foto(i.jpeg_thumbnail.as_ref()),
         Some(Title::DocumentMessage(i)) => h.titulo = primero([i.file_name.as_deref(), i.title.as_deref()]),
@@ -228,6 +258,7 @@ fn plantilla(c: &mut Contenido, x: &wa::message::TemplateMessage) {
         })
         .collect();
     una_hoja(c, Clase::Plantilla, largo(t.hydrated_content_text.as_deref()), h);
+    c.reserva = fotos.reserva();
 }
 
 /// Los botones nuevos traen lo suyo en un JSON.
@@ -393,6 +424,13 @@ fn rico(c: &mut Contenido, x: &wa::AIRichResponseMessage) {
             if let Some(k) = s.code_metadata.as_option() {
                 partes.push(format!("```{}```", k.code_blocks.iter().filter_map(|b| b.code_content.as_deref()).collect::<String>()));
             }
+            if let Some(l) = s.latex_metadata.as_option() {
+                partes.extend(l.text.clone().filter(|t| !t.trim().is_empty()));
+            }
+            let fotos = s.grid_image_metadata.as_option().map(|g| &g.image_urls[..]).unwrap_or_default().iter().chain(s.image_metadata.as_option().and_then(|i| i.image_url.as_option()));
+            for u in fotos.filter_map(|i| i.image_high_res_url.as_deref().or(i.image_preview_url.as_deref())).filter(|u| matches!(enlace(u), Hace::Enlace(_))).take(8) {
+                partes.push(format!("Imagen: {u}"));
+            }
             if let Some(t) = s.table_metadata.as_option() {
                 partes.extend(t.rows.iter().map(|f| f.items.join(" | ")));
             }
@@ -428,6 +466,37 @@ fn busca_html(v: &Value, hondo: usize) -> Option<String> {
     }
 }
 
+/// De Markdown a las marcas de WhatsApp, sin tocar lo que va como código.
+fn de_markdown(t: &str) -> String {
+    let mut codigo = false;
+    let mut v = vec![];
+    for l in t.trim().lines() {
+        if l.trim_start().starts_with("```") {
+            codigo = !codigo;
+        }
+        if codigo || l.contains('`') {
+            v.push(l.to_owned());
+            continue;
+        }
+        let l = l.replace("**", "*").replace("~~", "~");
+        let titulo = l.trim_start_matches('#');
+        v.push(match titulo.strip_prefix(' ') {
+            Some(x) if titulo.len() < l.len() => format!("*{}*", x.replace('*', "").trim()),
+            _ => l,
+        });
+    }
+    // Marcas de los chips de Meta: `{{X}}texto{{/X}}`.
+    let mut s = String::new();
+    let junto = v.join("\n");
+    let mut resto = junto.as_str();
+    while let Some(i) = resto.find("{{") {
+        let Some(f) = resto[i..].find("}}").filter(|f| !resto[i + 2..i + f].contains(char::is_whitespace)) else { break };
+        s.push_str(&resto[..i]);
+        resto = &resto[i + f + 2..];
+    }
+    s + resto
+}
+
 /// Los textos y tablas de una respuesta que no trae HTML.
 fn nativo_a_texto(v: &Value, hondo: usize, partes: &mut Vec<String>) {
     if hondo > 18 || partes.len() >= 60 {
@@ -437,10 +506,36 @@ fn nativo_a_texto(v: &Value, hondo: usize, partes: &mut Vec<String>) {
         Value::Array(a) => a.iter().for_each(|x| nativo_a_texto(x, hondo + 1, partes)),
         Value::Object(o) => {
             let tipo = o.get("__typename").and_then(Value::as_str).unwrap_or("");
+            let t = |k: &str| o.get(k).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+            let url = |k: &str| o.get(k).and_then(|x| x["url"].as_str().or(x["url_fallback"].as_str())).filter(|u| matches!(enlace(u), Hace::Enlace(_)));
+            if tipo.contains("CodeUX") {
+                let c: String = o.get("code_blocks").and_then(Value::as_array).into_iter().flatten().filter_map(|b| b["content"].as_str()).collect();
+                if !c.trim().is_empty() {
+                    partes.push(format!("```{}```", c.trim_end()));
+                }
+                return;
+            }
+            // Las fotos están en un sitio cualquiera: se deja el enlace, y solo
+            // se visita si la persona lo toca.
+            let suelto = match tipo {
+                _ if tipo.contains("Latex") => t("latex_expression").or(o.get("item").and_then(|i| i["latex_expression"].as_str())).map(|x| format!("```{x}```")),
+                _ if tipo.contains("StatusPrimitive") || tipo.contains("ProductItem") => t("title").map(str::to_owned),
+                "FOATextPrimitive" | "GenAIMetadataTextPrimitive" => t("text").map(de_markdown),
+                "GenAITaskPrimitive" => t("title").map(|x| [&format!("• {x}"), t("subtitle").unwrap_or("")].into_iter().filter(|t| !t.is_empty()).map(|t| t.to_string()).collect::<Vec<_>>().join("\n")),
+                "GenAIImagePrimitive" => url("full_image").or(url("preview_image")).map(|u| format!("Imagen: {u}")),
+                "GenAIImaginePrimitive" => url("media").map(|u| format!("Imagen: {u}")),
+                "GenAIReelPrimitive" => t("reels_url").map(|u| [t("reels_title").unwrap_or("Video"), u].join("\n")),
+                "GenAIPostPrimitive" => t("post_url").map(|u| [t("title").or(t("post_caption")).unwrap_or("Publicación"), u].join("\n")),
+                _ => None,
+            };
+            if let Some(x) = suelto {
+                partes.push(x);
+                return;
+            }
             if (tipo.contains("Markdown") || tipo.contains("TextUX"))
                 && let Some(t) = o.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty())
             {
-                partes.push(t.trim().to_owned());
+                partes.push(de_markdown(t));
                 return;
             }
             if tipo.contains("Table")
@@ -687,5 +782,15 @@ mod pruebas {
         let c = rica(r#"{"sections":[{"view_model":{"primitive":{"__typename":"GenAIMarkdownTextUXPrimitive","text":"*Hola*"}}},{"view_model":{"primitive":{"__typename":"GenATableUXPrimitive","rows":[{"cells":["a","b"]}]}}}]}"#);
         assert_eq!((c.texto.as_str(), c.extra), ("*Hola*\na | b", Extra::Nada));
         assert_eq!(rica("¿?").texto, "Mensaje HTML Rich");
+    }
+
+    #[test]
+    fn respuestas_de_ia_en_texto() {
+        assert_eq!(de_markdown("## Hola **tú**\nusa `a**b`\n{{X}}Uno{{/X}} y {{ dos }}\n```\n# no **toca**\n```"), "*Hola tú*\nusa `a**b`\nUno y {{ dos }}\n```\n# no **toca**\n```");
+        let p = |x: &str| rica(&format!(r#"{{"sections":[{{"view_model":{{"primitive":{x}}}}}]}}"#)).texto;
+        assert_eq!(p(r#"{"__typename":"GenAICodeUXPrimitive","code_blocks":[{"content":"let a"},{"content":" = 1;\n"}]}"#), "```let a = 1;```");
+        assert_eq!(p(r#"{"__typename":"GenAITaskPrimitive","title":"Pan","subtitle":"Hoy"}"#), "• Pan\nHoy");
+        assert_eq!(p(r#"{"__typename":"GenAIPostPrimitive","title":"Foto","post_url":"https://ejemplo.com/p"}"#), "Foto\nhttps://ejemplo.com/p");
+        assert_eq!(p(r#"{"__typename":"GenAIImaginePrimitive","media":{"url":"file:///etc/passwd"}}"#), "Mensaje HTML Rich", "un enlace raro no se enseña");
     }
 }

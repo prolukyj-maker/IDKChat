@@ -113,6 +113,8 @@ pub struct Historial {
     pub yo: String,
     /// Lo de una sola vista que falta abrir: cómo bajarlo. No toca el disco.
     una_vez: RefCell<HashMap<(String, String), Vec<u8>>>,
+    /// La carpeta con las fotos completas de las tarjetas.
+    pub hojas: PathBuf,
 }
 
 /// Minúsculas y sin tildes, para buscar.
@@ -219,7 +221,7 @@ impl Historial {
         db.execute_batch(ESQUEMA)?;
         use rusqlite::functions::FunctionFlags as F;
         db.create_scalar_function("sin_tildes", 1, F::SQLITE_UTF8 | F::SQLITE_DETERMINISTIC, |c| Ok(sin_tildes(c.get_raw(0).as_str().unwrap_or(""))))?;
-        Ok(Historial { db, yo: String::new(), una_vez: Default::default() })
+        Ok(Historial { db, yo: String::new(), una_vez: Default::default(), hojas: PathBuf::new() })
     }
 
     /// Agrupa muchas escrituras en una sola: el historial inicial trae miles.
@@ -556,7 +558,9 @@ impl Historial {
         let datos = serde_json::to_string(&c.extra).unwrap_or_default();
         let reserva = (!una_vez && !c.reserva.is_empty()).then_some(&c.reserva);
         self.db
-            .prepare_cached("INSERT INTO extras VALUES(?,?,?,?) ON CONFLICT(chat,id) DO UPDATE SET reserva=coalesce(reserva,excluded.reserva)")?
+            .prepare_cached("INSERT INTO extras VALUES(?,?,?,?) ON CONFLICT(chat,id) DO UPDATE SET
+                datos=CASE WHEN reserva IS NULL AND excluded.reserva IS NOT NULL THEN excluded.datos ELSE datos END,
+                reserva=coalesce(reserva,excluded.reserva)")?
             .execute(params![n.chat, n.id, datos, reserva])?;
         if una_vez && !n.mio && !c.reserva.is_empty() && self.extra(&n.chat, &n.id)? != abierta(&c.extra) {
             self.una_vez.borrow_mut().insert((n.chat.clone(), n.id.clone()), c.reserva.clone());
@@ -567,7 +571,36 @@ impl Historial {
         let t: Option<String> = self.db.prepare_cached("SELECT datos FROM extras WHERE chat=? AND id=?")?.query_row([chat, id], |r| r.get(0)).optional()?;
         Ok(t.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
     }
-    /// El secreto de una encuesta o la página de un mensaje Rich.
+    pub fn cambia_extra(&self, chat: &str, id: &str, x: &Extra) -> Res<bool> {
+        self.db.execute("UPDATE extras SET datos=?3 WHERE chat=?1 AND id=?2", params![chat, id, serde_json::to_string(x).unwrap_or_default()]).map(|n| n > 0)
+    }
+    /// Dónde queda la foto completa de una tarjeta.
+    pub fn foto_hoja(&self, clave: &str) -> PathBuf {
+        self.hojas.join(format!("{clave}.jpg"))
+    }
+    /// Borra las fotos de tarjetas que ya no son de ningún mensaje.
+    pub fn suelta_hojas(&self) -> Res<()> {
+        let Ok(v) = std::fs::read_dir(&self.hojas) else { return Ok(()) };
+        let v: Vec<PathBuf> = v.flatten().map(|e| e.path()).collect();
+        if v.is_empty() {
+            return Ok(());
+        }
+        let mut q = self.db.prepare("SELECT datos FROM extras WHERE datos LIKE '%\"clave\":\"_%'")?;
+        let mut usadas = std::collections::HashSet::new();
+        for t in q.query_map([], |r| r.get::<_, String>(0))? {
+            if let Ok(Extra::Botones(b)) = serde_json::from_str(&t?) {
+                usadas.extend(b.hojas.into_iter().map(|h| h.clave));
+            }
+        }
+        for a in v {
+            if !a.file_stem().and_then(|n| n.to_str()).is_some_and(|n| usadas.contains(n)) {
+                let _ = std::fs::remove_file(a);
+            }
+        }
+        Ok(())
+    }
+    /// El secreto de una encuesta, la página de un mensaje Rich o cómo bajar
+    /// las fotos de unas tarjetas.
     pub fn reserva(&self, chat: &str, id: &str) -> Res<Option<Vec<u8>>> {
         Ok(self.db.prepare_cached("SELECT reserva FROM extras WHERE chat=? AND id=?")?.query_row([chat, id], |r| r.get(0)).optional()?.flatten())
     }
@@ -604,7 +637,7 @@ impl Historial {
     fn pon_extras(&self, v: &mut [Mensaje]) -> Res<()> {
         let mut votos = self.db.prepare_cached("SELECT quien,opciones FROM votos WHERE chat=? AND id=? ORDER BY hora")?;
         for m in v {
-            if !matches!(m.tipo, Tipo::Contacto | Tipo::Ubicacion | Tipo::Encuesta | Tipo::Interactivo | Tipo::UnaVez) {
+            if !matches!(m.tipo, Tipo::Texto | Tipo::Contacto | Tipo::Ubicacion | Tipo::Encuesta | Tipo::Interactivo | Tipo::UnaVez) {
                 continue;
             }
             m.extra = self.extra(&m.chat, &m.id)?;
@@ -614,6 +647,11 @@ impl Historial {
                     e.votos = votos.query_map([&m.chat, &m.id], |r| Ok((r.get(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default())))?.collect::<Res<_>>()?;
                     e.votos.retain(|x| !x.1.is_empty());
                     e.mios = e.votos.iter().find(|x| x.0 == self.yo).map(|x| x.1.clone()).unwrap_or_default();
+                }
+                Extra::Botones(b) => {
+                    for h in b.hojas.iter_mut().filter(|h| !h.clave.is_empty()) {
+                        h.archivo = Some(self.foto_hoja(&h.clave)).filter(|a| a.is_file());
+                    }
                 }
                 Extra::UnaVez { estado, .. } if *estado == UnaVez::Telefono && self.por_abrir(&m.chat, &m.id).is_some() => *estado = UnaVez::Aqui,
                 _ => {}
@@ -1224,6 +1262,7 @@ fn viejo(cuerpo: &[u8], crudo: Vec<u8>, ahora: i64) -> Option<Viejo> {
 
 #[cfg(test)]
 mod pruebas {
+    use crate::especial::{Botonera, Clase, Encuesta, Hoja};
     use super::*;
 
     const ANA: &str = "573001@s.whatsapp.net";
@@ -1265,7 +1304,6 @@ mod pruebas {
 
     #[test]
     fn lo_especial_sigue_a_su_mensaje_y_se_va_con_el() {
-        use crate::especial::Encuesta;
         let h = Historial::en_memoria().unwrap();
         let mut n = msj(ANA_LID, "P", 5, "¿?");
         n.contenido.tipo = Tipo::Encuesta;
@@ -1283,6 +1321,30 @@ mod pruebas {
         h.guarda(&Nuevo { id: "Q".into(), chat: ANA.into(), ..n }).unwrap();
         h.quita(ANA, "Q").unwrap();
         assert_eq!(quedan(), 0);
+    }
+
+    #[test]
+    fn los_recibos_y_las_tarjetas_de_antes_y_de_ahora() {
+        let h = Historial::en_memoria().unwrap();
+        let guarda = |id: &str, reserva: &[u8], clave: &str| {
+            let mut n = msj(ANA, id, 5, "x");
+            n.contenido.tipo = Tipo::Interactivo;
+            n.contenido.extra = Extra::Botones(Botonera { clase: Clase::Nativo, hojas: vec![Hoja { clave: clave.into(), ..Default::default() }] });
+            n.contenido.reserva = reserva.to_vec();
+            h.guarda(&n).unwrap();
+        };
+        let clave = |id: &str| match h.mensaje(ANA, id).unwrap().unwrap().extra {
+            Extra::Botones(b) => b.hojas[0].clave.clone(),
+            x => panic!("{x:?}"),
+        };
+        // Uno guardado antes de saber bajar su foto la aprende si vuelve.
+        guarda("A", &[], "");
+        h.db.execute(r#"UPDATE extras SET datos='{"Botones":{"clase":"Nativo","hojas":[{"titulo":"T","texto":"","pie":"","foto":"","botones":[]}]}}'"#, []).unwrap();
+        assert_eq!(clave("A"), "");
+        guarda("A", &[1], "aa");
+        assert_eq!(clave("A"), "aa");
+        guarda("A", &[2], "bb");
+        assert_eq!((clave("A"), h.reserva(ANA, "A").unwrap()), ("aa".into(), Some(vec![1])), "después ya no cambia");
     }
 
     #[test]

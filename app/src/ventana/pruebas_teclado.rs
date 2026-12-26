@@ -1348,3 +1348,56 @@ fn una_nota_de_voz_a_texto() {
     h.state_mut().cierra_comodo();
     assert!(h.state().comodo.dictado.is_none());
 }
+
+#[test]
+fn las_tarjetas_se_ven_nitidas_y_en_grande() {
+    let mut h = abre([1080.0, 860.0], Modo::Tinta);
+    con_chat(&mut h, RAROS);
+    elige(&mut h, |m| m.texto.contains("más pedido"));
+    let i = h.state().elegido().unwrap();
+    let foto = |v: &Ventana, n: usize| match &v.charla.filas[i].m.extra {
+        Extra::Botones(b) => b.hojas[n].archivo.clone(),
+        _ => None,
+    };
+    hasta(&mut h, "llegan la primera y la que sigue", |v| foto(v, 0).is_some() && foto(v, 1).is_some());
+    assert!(foto(h.state(), 2).is_none(), "la que no se ha visto no se baja");
+    let a = foto(h.state(), 0).unwrap();
+    captura(&mut h, "carrusel-nitido");
+    t(&mut h, Key::ArrowRight);
+    hasta(&mut h, "llega la tercera", |v| foto(v, 2).is_some());
+    t(&mut h, Key::Enter);
+    escribe(&mut h, "bandeja ver la foto");
+    t(&mut h, Key::Enter);
+    assert_eq!(h.state().visor.as_ref().map(|v| v.ruta.clone()), Some(a));
+}
+
+#[test]
+fn recibos_invitaciones_y_vistas_de_enlaces() {
+    for (modo, n) in [(Modo::Tinta, "tinta"), (Modo::Papel, "papel")] {
+        let mut h = abre([1080.0, 860.0], modo);
+        con_chat(&mut h, RAROS);
+        for (k, que) in ["Solicitud de pago", "Comprobante", "Producto", "Invitación a un grupo", "menú nuevo", "bot de la tienda"].into_iter().enumerate() {
+            elige(&mut h, |m| m.texto.contains(que));
+            captura(&mut h, &format!("recibo-{n}-{k}"));
+        }
+        if n == "papel" {
+            continue;
+        }
+        // En un texto, lo primero sigue siendo responder.
+        t(&mut h, Key::Enter);
+        let titulos = |h: &Banco| h.state().entradas(h.state().comandos.as_ref().unwrap()).into_iter().map(|e| e.titulo).collect::<Vec<_>>();
+        let v = titulos(&h);
+        assert!(v[0] == "Responder" && v.iter().any(|t| t == "Abrir (promo.ejemplo.com)"), "{v:?}");
+        t(&mut h, Key::Escape);
+        // A un grupo se entra después de preguntar.
+        elige(&mut h, |m| m.texto.contains("Invitación a un grupo"));
+        t(&mut h, Key::Enter);
+        assert_eq!(titulos(&h)[0], "Entrar al grupo");
+        t(&mut h, Key::Enter);
+        assert!(h.state().pregunta.is_some());
+        captura(&mut h, "entrar-tinta");
+        tecla(&mut h, Modifiers::SHIFT, Key::Tab);
+        t(&mut h, Key::Enter);
+        hasta(&mut h, "se abre el grupo", |v| v.charla.jid == "1200000000000014@g.us");
+    }
+}

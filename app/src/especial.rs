@@ -1,13 +1,13 @@
 //! El dibujo de lo que no es solo texto: botones, listas, carruseles,
-//! encuestas, lugares, personas, páginas y lo de una sola vista.
+//! cobros, encuestas, lugares, personas, páginas y lo de una sola vista.
 //!
 //! Como el resto del globo, se mide una vez y luego solo se pinta.
 
-use crate::burbuja::{Accion, Contexto, pinta_foto};
+use crate::burbuja::{Accion, Contexto, dia_y_hora, pinta_foto};
 use crate::imagenes::Fuente;
 use crate::tema;
 use eframe::egui::{self, Align2, Color32, Galley, Painter, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, text::LayoutJob, vec2};
-use idkchat_motor::especial::{Boton, Botonera, Encuesta, Extra, Hace, Hoja, UnaVez};
+use idkchat_motor::especial::{Boton, Botonera, Dato, Encuesta, Extra, Hace, Hoja, UnaVez};
 use idkchat_motor::{Mensaje, Tipo};
 use std::sync::Arc;
 
@@ -20,8 +20,12 @@ enum Que {
     Boton(Arc<Galley>, Option<Arc<Galley>>, Option<Accion>),
     /// Una opción de encuesta: texto, cuántos la eligieron, qué parte y si es mía.
     Opcion { texto: Arc<Galley>, cuenta: Arc<Galley>, parte: f32, mia: bool, varias: bool, accion: Option<Accion>, quienes: String },
-    /// La miniatura de esa hoja.
-    Foto(usize),
+    /// La foto de esa hoja, y qué tan ancha va.
+    Foto(usize, f32),
+    /// Un renglón de un recibo: lo que es y lo que vale.
+    Dato(Arc<Galley>, Arc<Galley>),
+    /// La vista de un enlace: título y demás, junto a la miniatura.
+    Vista { textos: Vec<(Arc<Galley>, bool)>, foto: bool, accion: Option<Accion> },
     Mapa,
     /// En qué hoja va un carrusel, y cuántas hay.
     Pasa(usize, usize),
@@ -88,9 +92,19 @@ fn que_es(t: Tipo) -> &'static str {
     }
 }
 
+/// Si el mensaje es de texto y la hoja solo lo acompaña.
+fn adjunta(x: &Extra) -> Option<&Hoja> {
+    match x {
+        Extra::Botones(b) => b.hojas.first().filter(|h| h.adjunta),
+        _ => None,
+    }
+}
+
 /// El texto del globo, si no es el del mensaje tal cual.
 pub fn cuerpo(m: &Mensaje) -> Option<String> {
     Some(match &m.extra {
+        // Lo demás va repartido en el recibo.
+        Extra::Botones(b) if b.hojas.len() == 1 && !b.hojas[0].rotulo.is_empty() && !b.hojas[0].adjunta => b.hojas[0].texto.clone(),
         Extra::Encuesta(e) => e.pregunta.clone(),
         Extra::Lugar(l) => {
             let t = [if l.vivo { "Compartía su ubicación en tiempo real. Este es el primer punto." } else { "" }, &l.nombre, &l.direccion].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
@@ -114,8 +128,12 @@ fn accion_boton(b: &Boton, m: &Mensaje, hoja: usize, boton: usize) -> Option<Acc
         Hace::Lista(_) => (!m.mio).then_some(Accion::Lista(hoja, boton)),
         Hace::Enlace(u) => Some(Accion::Enlace(u.clone())),
         Hace::Copia(t) => Some(Accion::Copiar(t.clone())),
+        Hace::Entrar { vence, .. } => (!m.mio && !paso(*vence)).then_some(Accion::Entrar(boton)),
         Hace::Telefono => None,
     }
+}
+fn paso(hora: i64) -> bool {
+    hora > 0 && hora <= chrono::Utc::now().timestamp()
 }
 fn nota_boton(b: &Boton) -> String {
     match &b.hace {
@@ -123,6 +141,8 @@ fn nota_boton(b: &Boton) -> String {
         Hace::Lista(s) => format!("{} opciones", s.iter().map(|s| s.filas.len()).sum::<usize>()),
         Hace::Enlace(u) => format!("Abre {}", sitio(u)),
         Hace::Copia(t) => format!("Copia {t}"),
+        Hace::Entrar { vence, .. } if paso(*vence) => "La invitación venció".into(),
+        Hace::Entrar { .. } => "Te pregunta antes".into(),
         Hace::Telefono => "Solo se puede en tu teléfono".into(),
     }
 }
@@ -135,7 +155,7 @@ pub fn mide(ui: &Ui, m: &Mensaje, util: f32, texto: f32, hoja: usize, k: f32, no
     match &m.extra {
         Extra::Nada => {}
         Extra::Botones(b) if b.hojas.len() > 1 => {
-            let mut v: Vec<Columna> = b.hojas.iter().enumerate().map(|(i, h)| tarjeta(ui, m, h, i, b.hojas.len(), w, k)).collect();
+            let mut v: Vec<Columna> = b.hojas.iter().enumerate().map(|(i, h)| tarjeta(ui, m, h, i, b.hojas.len(), w, k, nombre)).collect();
             // Todas miden lo mismo: pasar de una a otra no mueve el chat.
             let alto = v.iter().map(|c| c.tam.y).fold(0.0, f32::max);
             let mut c = v.swap_remove(hoja.min(b.hojas.len() - 1));
@@ -144,13 +164,15 @@ pub fn mide(ui: &Ui, m: &Mensaje, util: f32, texto: f32, hoja: usize, k: f32, no
         }
         Extra::Botones(b) => {
             let Some(h) = b.hojas.first() else { return p };
-            let mut a = Columna::con(w, k);
-            if !h.foto.is_empty() {
-                a.pon(w * 0.5, Que::Foto(0));
+            if h.adjunta {
+                p.abajo = Some(vista(ui, m, h, w, k)).filter(|c| !c.trozos.is_empty());
+                return p;
             }
-            a.texto(ui, &h.titulo, tema::fuerte(14.5 * k), false);
+            let mut a = Columna::con(w, k);
+            cabeza(ui, &mut a, h, 0);
             p.arriba = Some(a).filter(|a| !a.trozos.is_empty());
             let mut c = Columna::con(w, k);
+            pon_datos(ui, &mut c, h, nombre);
             c.texto(ui, &h.pie, tema::normal(12.0 * k), true);
             pon_botones(ui, &mut c, m, h, 0);
             p.abajo = Some(c).filter(|c| !c.trozos.is_empty());
@@ -160,6 +182,7 @@ pub fn mide(ui: &Ui, m: &Mensaje, util: f32, texto: f32, hoja: usize, k: f32, no
             let cerrada = e.cierra > 0 && e.cierra <= chrono::Utc::now().timestamp();
             let como = match e.hasta {
                 _ if cerrada => "Encuesta cerrada".to_owned(),
+                1 if e.correcta.is_some() => "Pregunta: una sola es la correcta".into(),
                 1 => "Encuesta: elige una".into(),
                 0 => "Encuesta: elige una o varias".into(),
                 n => format!("Encuesta: elige hasta {n}"),
@@ -174,6 +197,10 @@ pub fn mide(ui: &Ui, m: &Mensaje, util: f32, texto: f32, hoja: usize, k: f32, no
                 let quienes = e.votos.iter().filter(|v| v.1.contains(&i)).map(|v| nombre(&v.0)).collect::<Vec<_>>().join("\n");
                 let parte = n as f32 / e.votos.len().max(1) as f32;
                 c.pon(texto.size().y + 18.0, Que::Opcion { texto, cuenta, parte, mia: e.mios.contains(&i), varias: e.hasta != 1, accion: puede_votar(e, cerrada).then_some(Accion::Votar(i)), quienes });
+            }
+            // La respuesta se dice cuando ya no hay trampa.
+            if let Some(o) = e.correcta.filter(|_| cerrada || m.mio || !e.mios.is_empty()).and_then(|i| e.opciones.get(i)) {
+                c.texto(ui, &format!("La correcta: {}", o.trim()), tema::fuerte(12.5 * k), false);
             }
             if !e.votable {
                 c.texto(ui, "Para votar en esta, usa tu teléfono.", tema::normal(12.0 * k), true);
@@ -230,23 +257,108 @@ fn pon_botones(ui: &Ui, c: &mut Columna, m: &Mensaje, h: &Hoja, i: usize) {
     }
 }
 
-fn tarjeta(ui: &Ui, m: &Mensaje, h: &Hoja, i: usize, n: usize, w: f32, k: f32) -> Columna {
+/// Foto, qué es, cuánto y cómo se llama.
+fn cabeza(ui: &Ui, c: &mut Columna, h: &Hoja, i: usize) {
+    let k = c.k;
+    if !h.foto.is_empty() || !h.clave.is_empty() {
+        let (a, b) = if h.ancho > 0 && h.alto > 0 { (h.ancho, h.alto) } else { medidas(&h.foto) };
+        // Sin cómo bajar la completa, estirar la miniatura solo la ensucia.
+        let ancho = if h.clave.is_empty() { c.tam.x.min(a as f32 * 1.6).max(90.0) } else { c.tam.x };
+        c.pon((ancho * b as f32 / a as f32).clamp(ancho * 0.4, ancho * 1.1), Que::Foto(i, ancho));
+    }
+    if !h.rotulo.is_empty() {
+        c.texto(ui, &[h.rotulo.as_str(), &h.estado].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · "), tema::normal(12.0 * k), true);
+    }
+    c.texto(ui, &h.monto, tema::fuerte(21.0 * k), false);
+    c.texto(ui, &h.titulo, tema::fuerte(14.5 * k), false);
+}
+
+/// Lo que mide una miniatura guardada antes de que se anotara.
+fn medidas(d: &[u8]) -> (u32, u32) {
+    let r = image::ImageReader::new(std::io::Cursor::new(d)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
+    r.filter(|r| r.0 > 0 && r.1 > 0).unwrap_or((100, 100))
+}
+
+fn pon_datos(ui: &Ui, c: &mut Columna, h: &Hoja, nombre: &dyn Fn(&str) -> String) {
+    for d in &h.datos {
+        let (que, vale) = renglon(d, nombre);
+        let v = letras(ui, &vale, tema::fuerte(12.5 * c.k), c.tam.x * 0.62, 3);
+        let q = letras(ui, &que, tema::normal(12.5 * c.k), (c.tam.x - v.size().x - 12.0).max(60.0), 3);
+        c.pon(q.size().y.max(v.size().y), Que::Dato(q, v));
+    }
+}
+fn renglon(d: &Dato, nombre: &dyn Fn(&str) -> String) -> (String, String) {
+    match d {
+        _ if d.hora > 0 => (if d.que == "Vence" && paso(d.hora) { "Venció".into() } else { d.que.clone() }, dia_y_hora(d.hora)),
+        _ if d.jid.is_empty() => (d.que.clone(), d.vale.clone()),
+        // Sin decir qué es, la persona va a la izquierda.
+        _ if d.que.is_empty() => (nombre(&d.jid), d.vale.clone()),
+        _ => (d.que.clone(), nombre(&d.jid)),
+    }
+}
+
+/// Un enlace o un anuncio, como una tarjeta baja. Siempre dice a qué sitio
+/// lleva de verdad: el título lo escribe quien lo manda.
+fn vista(ui: &Ui, m: &Mensaje, h: &Hoja, w: f32, k: f32) -> Columna {
+    let mut c = Columna::con(w, k);
+    let mut botones = h.botones.iter().enumerate();
+    if !(h.titulo.is_empty() && h.texto.is_empty() && h.foto.is_empty()) {
+        let b = botones.next();
+        let foto = !h.foto.is_empty();
+        let util = w - 20.0 - if foto { 66.0 } else { 0.0 };
+        let sitio = match b.map(|b| &b.1.hace) {
+            Some(Hace::Enlace(u)) => sitio(u),
+            _ => String::new(),
+        };
+        let abajo = [h.rotulo.as_str(), &sitio].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
+        let textos: Vec<_> = [(&h.titulo, tema::fuerte(13.0 * k), 2, false), (&h.texto, tema::normal(12.0 * k), 2, false), (&abajo, tema::normal(11.5 * k), 1, true)]
+            .into_iter()
+            .filter(|t| !t.0.is_empty())
+            .map(|(t, f, n, tenue)| (letras(ui, t, f, util, n), tenue))
+            .collect();
+        let alto = textos.iter().map(|t| t.0.size().y).sum::<f32>() + 14.0;
+        c.pon(alto.max(if foto { 72.0 } else { 0.0 }), Que::Vista { textos, foto, accion: b.and_then(|(i, b)| accion_boton(b, m, 0, i)) });
+    }
+    for (i, b) in botones {
+        c.boton(ui, &b.texto, &nota_boton(b), accion_boton(b, m, 0, i));
+    }
+    c
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tarjeta(ui: &Ui, m: &Mensaje, h: &Hoja, i: usize, n: usize, w: f32, k: f32, nombre: &dyn Fn(&str) -> String) -> Columna {
     let mut c = Columna::con(w, k);
     c.pon(26.0, Que::Pasa(i, n));
-    if !h.foto.is_empty() {
-        c.pon(w * 0.5, Que::Foto(i));
-    }
-    c.texto(ui, &h.titulo, tema::fuerte(14.0 * k), false);
+    cabeza(ui, &mut c, h, i);
     c.texto(ui, &h.texto, tema::normal(13.5 * k), false);
+    pon_datos(ui, &mut c, h, nombre);
     c.texto(ui, &h.pie, tema::normal(12.0 * k), true);
     pon_botones(ui, &mut c, m, h, i);
     c
+}
+
+/// Lo de la tarjeta que acompaña a un texto. Va al final del menú, porque lo
+/// primero ahí es responder; y sin repetir los enlaces que ya están escritos.
+pub fn opciones_adjuntas(m: &Mensaje) -> Vec<(String, Accion)> {
+    let Some(h) = adjunta(&m.extra) else { return vec![] };
+    let escritos: Vec<String> = crate::formato::enlaces(&m.texto).into_iter().map(|e| e.1).collect();
+    let mut v: Vec<(String, Accion)> = vec![];
+    for b in &h.botones {
+        if let Hace::Enlace(u) = &b.hace
+            && !escritos.contains(u)
+            && !v.iter().any(|x| x.1 == Accion::Enlace(u.clone()))
+        {
+            v.push((format!("{} ({})", b.texto, sitio(u)), Accion::Enlace(u.clone())));
+        }
+    }
+    v
 }
 
 /// Lo mismo, para el menú y la paleta: todo se puede hacer con el teclado.
 pub fn opciones(m: &Mensaje) -> Vec<(String, Accion)> {
     let mut v = vec![];
     match &m.extra {
+        Extra::Botones(_) if adjunta(&m.extra).is_some() => {}
         Extra::Botones(Botonera { hojas, .. }) => {
             for (i, h) in hojas.iter().enumerate() {
                 let de = if hojas.len() > 1 { format!("{}: ", if h.titulo.is_empty() { format!("Tarjeta {}", i + 1) } else { h.titulo.replace('\n', " ") }) } else { String::new() };
@@ -254,6 +366,9 @@ pub fn opciones(m: &Mensaje) -> Vec<(String, Accion)> {
                     if let Some(a) = accion_boton(b, m, i, k) {
                         v.push((format!("{de}{}", b.texto), a));
                     }
+                }
+                if h.archivo.is_some() {
+                    v.push((format!("{de}{}", if de.is_empty() { "Ver la foto" } else { "ver la foto" }), Accion::VerHoja(i)));
                 }
             }
         }
@@ -343,12 +458,45 @@ impl Columna {
                         x.on_hover_text(quienes);
                     }
                 }
-                Que::Foto(h) => {
+                Que::Foto(n, ancho) => {
                     let Extra::Botones(b) = &m.extra else { continue };
-                    let Some(h) = b.hojas.get(*h).map(|x| (h, &x.foto)) else { continue };
+                    let Some(h) = b.hojas.get(*n) else { continue };
+                    let r = Rect::from_center_size(r.center(), vec2(*ancho, r.height()));
                     p.rect_filled(r, 3, Color32::from_gray(38));
-                    if let Some(i) = cx.imagenes.pide(Fuente::Dentro(format!("{}|{}|{}", m.chat, m.id, h.0)), 320.0, || Some(h.1.clone())) {
-                        pinta_foto(p, r, i.cuadro(ui.ctx()), i.tam, 3, false);
+                    // Del tamaño que ocupa en esta pantalla. Mientras se abre
+                    // o se baja, la miniatura guarda el puesto.
+                    let lado = r.width().max(r.height()) * ui.ctx().pixels_per_point();
+                    let entera = h.archivo.as_ref().and_then(|a| cx.imagenes.archivo(a, lado)).map(|i| (i.cuadro(ui.ctx()), i.tam));
+                    if let Some((t, tam)) = entera.or_else(|| mini(ui, cx, m, *n, h)) {
+                        pinta_foto(p, r, t, tam, 3, false);
+                    }
+                    if h.archivo.is_some() && toca(r, 0, true).clicked() {
+                        acc = Some(Accion::VerHoja(*n));
+                    }
+                }
+                Que::Dato(q, v) => {
+                    p.galley(r.min, q.clone(), suave);
+                    p.galley(pos2(r.right() - v.size().x, r.top()), v.clone(), tinta);
+                }
+                Que::Vista { textos, foto, accion } => {
+                    let x = toca(r, 0, accion.is_some());
+                    p.rect(r, 4, tinta.gamma_multiply(if x.hovered() && accion.is_some() { 0.14 } else { 0.06 }), Stroke::new(1.0, suave), StrokeKind::Inside);
+                    let mut y = r.center().y - textos.iter().map(|t| t.0.size().y).sum::<f32>() / 2.0;
+                    let mut izq = r.left() + 10.0;
+                    if *foto && let Some(h) = adjunta(&m.extra) {
+                        let f = Rect::from_center_size(pos2(r.left() + 36.0, r.center().y), vec2(56.0, 56.0));
+                        p.rect_filled(f, 3, Color32::from_gray(38));
+                        if let Some((t, tam)) = mini(ui, cx, m, 0, h) {
+                            pinta_foto(p, f, t, tam, 3, false);
+                        }
+                        izq += 66.0;
+                    }
+                    for (g, tenue) in textos {
+                        p.galley(pos2(izq, y), g.clone(), if *tenue { suave } else { tinta });
+                        y += g.size().y;
+                    }
+                    if x.clicked() {
+                        acc = accion.clone();
                     }
                 }
                 Que::Mapa => {
@@ -382,6 +530,13 @@ impl Columna {
     }
 }
 
+fn mini(ui: &Ui, cx: &mut Contexto, m: &Mensaje, n: usize, h: &Hoja) -> Option<(egui::TextureId, Vec2)> {
+    if h.foto.is_empty() {
+        return None;
+    }
+    cx.imagenes.pide(Fuente::Dentro(format!("{}|{}|{n}", m.chat, m.id)), 160.0, || Some(h.foto.clone())).map(|i| (i.cuadro(ui.ctx()), i.tam))
+}
+
 /// Un mapa de mentira para cuando no llega miniatura: pedir el de verdad
 /// diría a un tercero qué sitio se está mirando.
 fn calles(p: &Painter, r: Rect, tinta: Color32, suave: Color32) {
@@ -412,6 +567,17 @@ fn alfiler(p: &Painter, punta: egui::Pos2) {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn un_recibo_dice_quien_cuando_y_cuanto() {
+        let n = |j: &str| format!("<{j}>");
+        let d = |que: &str, vale: &str, jid: &str, hora| Dato { que: que.into(), vale: vale.into(), jid: jid.into(), hora };
+        assert_eq!(renglon(&d("Envío", "2 COP", "", 0), &n), ("Envío".into(), "2 COP".into()));
+        assert_eq!(renglon(&d("Paga", "", "a@x", 0), &n), ("Paga".into(), "<a@x>".into()));
+        assert_eq!(renglon(&d("", "pagó", "a@x", 0), &n), ("<a@x>".into(), "pagó".into()));
+        assert_eq!(renglon(&d("Vence", "", "", 1_500_000_000), &n).0, "Venció");
+        assert_eq!(renglon(&d("Vence", "", "", 32_000_000_000), &n).0, "Vence");
+    }
 
     #[test]
     fn se_ve_a_donde_lleva_un_enlace() {

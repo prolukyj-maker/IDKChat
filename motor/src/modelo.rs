@@ -18,7 +18,7 @@ pub enum Tipo {
     Contacto,
     Ubicacion,
     Encuesta,
-    /// Botones, listas, carruseles y HTML Rich.
+    /// Botones, listas, carruseles, cobros, pedidos, invitaciones y HTML Rich.
     Interactivo,
     UnaVez,
     Eliminado,
@@ -466,6 +466,10 @@ pub enum Orden {
     ChatDe { jid: String },
     /// Tocar un botón de un mensaje. En una lista, además, (sección, renglón).
     Pulsar { chat: String, id: String, hoja: usize, boton: usize, fila: Option<(usize, usize)> },
+    /// La foto completa de una hoja; responde con el mensaje, ya con ella.
+    FotoHoja { chat: String, id: String, hoja: usize },
+    /// Aceptar la invitación a un grupo; responde `ChatListo`.
+    Entrar { chat: String, id: String, boton: usize },
     /// Mi voto completo: reemplaza al anterior, y vacío lo quita.
     Votar { chat: String, id: String, opciones: Vec<usize> },
     /// La página de un mensaje Rich; responde `Evento::Html`.

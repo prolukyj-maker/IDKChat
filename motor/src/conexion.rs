@@ -4,7 +4,7 @@
 //! el resultado de las tareas largas. Como todo pasa por él, la base nunca se
 //! escribe desde dos sitios a la vez y los mensajes conservan su orden.
 
-use crate::decodifica::{Decodificado, contesta, contesta_lista, decodifica, recorta};
+use crate::decodifica::{Decodificado, contesta, contesta_lista, decodifica, foto_de, recorta};
 use crate::especial::{Extra, Hace, UnaVez};
 use crate::fotos::Cola;
 use crate::historial::{FUERA, Historial, Marca, NO_LEIDO, Nuevo, Origen};
@@ -39,6 +39,8 @@ enum Interno {
     Lote(Box<Lote>),
     Enviado { chat: String, id: String, res: Result<Option<Vec<u8>>, String> },
     Descargado { chat: String, id: String, res: Result<PathBuf, String> },
+    /// La foto completa de una tarjeta, por su clave.
+    Hoja { clave: String, res: Result<PathBuf, String> },
     Foto { jid: String, grande: bool, res: Result<Option<PathBuf>, SinFoto> },
     Grupo(Box<GrupoCrudo>),
     /// Ya se hizo algo en un grupo: hay que volver a mirarlo.
@@ -222,6 +224,8 @@ async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiv
         bajadas: Arc::new(Semaphore::new(3)),
         fotos: Arc::new(Semaphore::new(3)),
         en_curso: HashSet::new(),
+        hojas: Default::default(),
+        hojas_sucias: true,
         por_leer: VecDeque::new(),
         sin_nombre: Default::default(),
         preguntados: Default::default(),
@@ -805,6 +809,10 @@ struct Nucleo {
     bajadas: Arc<Semaphore>,
     fotos: Arc<Semaphore>,
     en_curso: HashSet<String>,
+    /// Las fotos de tarjetas que se están bajando, y qué mensajes las esperan.
+    hojas: HashMap<String, Vec<(String, String)>>,
+    /// Se borró algo: quizá sobra alguna de esas fotos.
+    hojas_sucias: bool,
     por_leer: VecDeque<String>,
     /// Identidades que están a la vista y de las que no se sabe nada, con el
     /// chat donde salieron.
@@ -836,6 +844,8 @@ impl Nucleo {
         let e = |e: rusqlite::Error| format!("No se pudo abrir el historial: {e}");
         let mut h = Historial::abrir(&ruta).map_err(e)?;
         h.yo = self.yo.clone();
+        // Cada cuenta las suyas: al limpiar no se tocan las de otra.
+        h.hojas = self.carpeta.join("medios").join(format!("tarjetas-{}", huella(&self.yo)));
         h.pendientes_a_fallo().map_err(e)?;
         if let Some(lid) = self.cli.lid() {
             h.une(&lid.to_non_ad_string(), &self.yo).map_err(e)?;
@@ -910,6 +920,7 @@ impl Nucleo {
                     return Ok(());
                 }
                 borra_medio(&self.carpeta, h.elimina(ESTADOS, &id)?);
+                self.hojas_sucias = true;
             }
             _ => return Ok(()),
         }
@@ -1126,6 +1137,8 @@ impl Nucleo {
             Orden::Programados => self.programados(true)?,
             Orden::Fondo { chat, fondo } => self.chats_sucios |= h.pon_fondo(&chat, fondo.as_deref())?,
             Orden::Interes { chat, interes } => self.chats_sucios |= h.pon_interes(&chat, interes)?,
+            Orden::FotoHoja { chat, id, hoja } => self.baja_hoja(chat, id, hoja)?,
+            Orden::Entrar { chat, id, boton } => self.entra(chat, id, boton)?,
             Orden::Pulsar { chat, id, hoja, boton, fila } => self.pulsa(chat, id, hoja, boton, fila)?,
             Orden::Votar { chat, id, opciones } => self.vota(chat, id, opciones)?,
             Orden::Html { chat, id } => {
@@ -1419,6 +1432,64 @@ impl Nucleo {
             let _t = turno.acquire().await;
             let res = tokio::time::timeout(Duration::from_secs(300), descarga(cli, crudo, destino)).await.unwrap_or_else(|_| Err("La descarga tardó demasiado".into()));
             let _ = itx.send(Interno::Descargado { chat, id, res });
+        });
+        Ok(())
+    }
+
+    /// La foto completa de una tarjeta. Si no se puede, queda la miniatura.
+    fn baja_hoja(&mut self, chat: String, id: String, hoja: usize) -> Db {
+        let h = self.h.as_ref().expect("solo se llama con historial");
+        let Some(m) = h.mensaje(&chat, &id)? else { return Ok(()) };
+        let Extra::Botones(b) = &m.extra else { return Ok(()) };
+        let Some(j) = b.hojas.get(hoja).filter(|j| !j.clave.is_empty()) else { return Ok(()) };
+        if j.archivo.is_some() {
+            self.tx.manda(Evento::Mensaje(Box::new(m)));
+            return Ok(());
+        }
+        let Some(crudo) = h.reserva(&chat, &id)?.and_then(|r| foto_de(&r, hoja)) else { return Ok(()) };
+        if !*self.conectado.borrow() {
+            return Ok(());
+        }
+        let (clave, destino) = (j.clave.clone(), h.foto_hoja(&j.clave));
+        let esperan = self.hojas.entry(clave.clone()).or_default();
+        esperan.push((chat, id));
+        if esperan.len() > 1 {
+            return Ok(());
+        }
+        let (cli, itx, turno) = (self.cli.clone(), self.itx.clone(), self.bajadas.clone());
+        tokio::spawn(async move {
+            let _t = turno.acquire().await;
+            let res = tokio::time::timeout(Duration::from_secs(120), descarga(cli, crudo, destino)).await.unwrap_or_else(|_| Err("tardó demasiado".into()));
+            let _ = itx.send(Interno::Hoja { clave, res });
+        });
+        Ok(())
+    }
+
+    /// Entra a un grupo con la invitación que trae ese mensaje.
+    fn entra(&mut self, chat: String, id: String, boton: usize) -> Db {
+        let h = self.h.as_ref().expect("solo se llama con historial");
+        let Some(m) = h.mensaje(&chat, &id)?.filter(|m| !m.mio) else { return Ok(()) };
+        let Extra::Botones(b) = &m.extra else { return Ok(()) };
+        let Some((j, x)) = b.hojas.first().and_then(|j| Some((j, j.botones.get(boton)?))) else { return Ok(()) };
+        let Hace::Entrar { grupo, codigo, vence } = x.hace.clone() else { return Ok(()) };
+        let (Ok(g), Ok(de)) = (grupo.parse::<Jid>(), m.autor.parse::<Jid>()) else { return Ok(()) };
+        if vence > 0 && vence <= ahora() {
+            self.tx.manda(Evento::Aviso("Esa invitación ya venció".into()));
+            return Ok(());
+        }
+        if !*self.conectado.borrow() {
+            self.tx.manda(Evento::Aviso("Sin conexión con WhatsApp: no se entró al grupo".into()));
+            return Ok(());
+        }
+        let nombre = j.titulo.clone();
+        let (cli, itx) = (self.cli.clone(), self.itx.clone());
+        tokio::spawn(async move {
+            use whatsapp_rust::JoinGroupResult as R;
+            let _ = itx.send(match cli.groups().join_with_invite_v4(g, &codigo, vence, de).await {
+                Ok(R::Joined(j)) => Interno::GrupoCreado { chat: j.to_non_ad_string(), nombre, faltan: 0 },
+                Ok(R::PendingApproval(_)) => Interno::Aviso("Pediste entrar. Falta que alguien que administra el grupo te acepte.".into()),
+                Err(e) => Interno::Aviso(format!("No se pudo entrar al grupo: {e}")),
+            });
         });
         Ok(())
     }
@@ -1809,6 +1880,10 @@ impl Nucleo {
             let quienes = [Some(&m.autor), cita.map(|c| &c.autor)].into_iter().flatten().filter(|j| !j.is_empty());
             let quienes = quienes.chain(m.nombra.iter().chain(cita.iter().flat_map(|c| &c.nombra)).map(|n| &n.jid));
             q.extend(quienes.map(|j| (j.clone(), m.chat.clone())));
+            // Y a quien se menciona en un recibo.
+            if let Extra::Botones(b) = &m.extra {
+                q.extend(b.hojas.iter().flat_map(|h| &h.datos).filter(|d| !d.jid.is_empty()).map(|d| (d.jid.clone(), m.chat.clone())));
+            }
         }
         self.dice_nombres(q)
     }
@@ -1968,7 +2043,15 @@ impl Nucleo {
         }
         let Some(h) = &self.h else { return Ok(()) };
         self.chats_sucios |= h.silencios_cumplidos()?;
-        for (chat, id, archivo) in h.vencidos(ahora())? {
+        let vencidos = h.vencidos(ahora())?;
+        // Con una a medio bajar se espera a la próxima vuelta.
+        if (self.hojas_sucias || !vencidos.is_empty()) && self.hojas.is_empty() {
+            self.hojas_sucias = false;
+            h.suelta_hojas()?;
+        } else {
+            self.hojas_sucias |= !vencidos.is_empty();
+        }
+        for (chat, id, archivo) in vencidos {
             borra_medio(&self.carpeta, archivo.map(PathBuf::from));
             if chat == ESTADOS {
                 self.estados_sucios = true;
@@ -2146,6 +2229,7 @@ impl Nucleo {
             borra_medio(&self.carpeta, Some(a));
         }
         self.chats_sucios = true;
+        self.hojas_sucias = true;
         if let Cambio::Vaciar { hasta } | Cambio::Eliminar { hasta } = c {
             self.tx.manda(Evento::Vaciado { chat, hasta, eliminado: matches!(c, Cambio::Eliminar { .. }) });
         }
@@ -2246,6 +2330,7 @@ impl Nucleo {
                 if !ajeno {
                     let a = h.elimina(&chat, &id)?;
                     borra_medio(&self.carpeta, a);
+                    self.hojas_sucias = true;
                     self.manda_mensaje(&chat, &id)?;
                 }
             }
@@ -2274,6 +2359,34 @@ impl Nucleo {
                         }
                     }
                     Err(e) => log::warn!("voto que no se pudo leer: {e}"),
+                }
+            }
+            Decodificado::Cobro { id, estado, solo_autor } => {
+                let Some(x) = h.mensaje(&chat, &id)? else { return Ok(()) };
+                let Extra::Botones(mut b) = x.extra else { return Ok(()) };
+                let Some(j) = b.hojas.first_mut().filter(|j| j.rotulo == "Solicitud de pago") else { return Ok(()) };
+                // La cancela quien la hizo; la rechaza a quien se le pide.
+                let mut puede = h.canonico(&x.autor)? == quien;
+                if !solo_autor {
+                    puede |= !s.is_group;
+                    for d in j.datos.iter().filter(|d| !d.jid.is_empty()) {
+                        puede |= h.canonico(&d.jid)? == quien;
+                    }
+                }
+                if puede {
+                    j.estado = estado.into();
+                    j.botones.retain(|b| b.hace != Hace::Telefono);
+                    h.cambia_extra(&chat, &id, &Extra::Botones(b))?;
+                    self.manda_mensaje(&chat, &id)?;
+                }
+            }
+            Decodificado::Opcion { id, texto } => {
+                let Some(Extra::Encuesta(mut e)) = h.mensaje(&chat, &id)?.map(|m| m.extra) else { return Ok(()) };
+                let abierta = e.abierta && (e.cierra == 0 || e.cierra > hora);
+                if abierta && e.opciones.len() < 64 && !e.opciones.contains(&texto) {
+                    e.opciones.push(recorta(&texto, 300));
+                    h.cambia_extra(&chat, &id, &Extra::Encuesta(e))?;
+                    self.manda_mensaje(&chat, &id)?;
                 }
             }
             Decodificado::Temporal { segundos } => h.pon_temporal(&chat, segundos)?,
@@ -2382,6 +2495,23 @@ impl Nucleo {
                     Err(motivo) => self.tx.manda(Evento::DescargaFallida { chat, id, motivo }),
                 }
             }
+            Interno::Hoja { clave, res } => {
+                let esperan = self.hojas.remove(&clave).unwrap_or_default();
+                let Some(h) = &self.h else { return Ok(()) };
+                if let Err(e) = res {
+                    log::warn!("foto de una tarjeta: {e}");
+                    return Ok(());
+                }
+                let mut hay = false;
+                for (chat, id) in esperan {
+                    if let Some(m) = h.mensaje(&chat, &id)?.filter(|m| m.extra != Extra::Nada) {
+                        hay = true;
+                        self.tx.manda(Evento::Mensaje(Box::new(m)));
+                    }
+                }
+                // Lo eliminaron mientras bajaba.
+                self.hojas_sucias |= !hay;
+            }
             Interno::Votado { chat, id, opciones } => {
                 if let Some(h) = &self.h {
                     h.pon_voto(&chat, &id, &self.yo, &opciones, ahora() * 1000)?;
@@ -2470,6 +2600,7 @@ impl Nucleo {
             Interno::GrupoCreado { chat, nombre, faltan } => {
                 let Some(h) = &self.h else { return Ok(()) };
                 h.nombra(&chat, &nombre, Origen::Guardado)?;
+                h.pon_marca(&chat, FUERA, false)?;
                 h.toca(&chat, ahora())?;
                 self.chats_sucios = true;
                 if faltan > 0 {
@@ -2508,6 +2639,7 @@ impl Nucleo {
                 let Some(h) = &self.h else { return Ok(()) };
                 let a = h.elimina(&chat, &id)?;
                 borra_medio(&self.carpeta, a);
+                self.hojas_sucias = true;
                 self.manda_mensaje(&chat, &id)?;
             }
             Interno::Editado { chat, id, texto, menciones } => {
@@ -2823,6 +2955,8 @@ mod pruebas {
             bajadas: Arc::new(Semaphore::new(1)),
             fotos: Arc::new(Semaphore::new(1)),
             en_curso: HashSet::new(),
+            hojas: Default::default(),
+            hojas_sucias: false,
             por_leer: VecDeque::new(),
             sin_nombre: Default::default(),
             preguntados: Default::default(),
@@ -3469,5 +3603,133 @@ mod pruebas {
         assert_eq!(extension("application/x", "Tarea.DOCX"), "docx");
         assert_eq!(extension("audio/ogg; codecs=opus", ""), "ogg");
         assert_eq!(extension("", "../../x.a/b"), "bin");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn una_solicitud_de_pago_se_cancela_o_se_rechaza() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _irx, _erx) = nucleo(d.path()).await;
+        let pide = |a: &str| {
+            let mut x = wa::message::RequestPaymentMessage::default();
+            let mut p = wa::Money::default();
+            (p.value, p.offset, p.currency_code) = (Some(800), Some(1), Some("IDK".into()));
+            x.amount = MessageField::some(p);
+            x.request_from = Some(a.into());
+            let mut m = wa::Message::default();
+            m.request_payment_message = MessageField::some(x);
+            m
+        };
+        let llave = |id: &str| {
+            let mut k = wa::MessageKey::default();
+            k.id = Some(id.into());
+            MessageField::some(k)
+        };
+        let cancela = |id: &str| {
+            let mut x = wa::message::CancelPaymentRequestMessage::default();
+            x.key = llave(id);
+            let mut m = wa::Message::default();
+            m.cancel_payment_request_message = MessageField::some(x);
+            m
+        };
+        let rechaza = |id: &str| {
+            let mut x = wa::message::DeclinePaymentRequestMessage::default();
+            x.key = llave(id);
+            let mut m = wa::Message::default();
+            m.decline_payment_request_message = MessageField::some(x);
+            m
+        };
+        let estado = |n: &Nucleo, id: &str| match n.h.as_ref().unwrap().mensaje(GRUPO, id).unwrap().unwrap().extra {
+            Extra::Botones(b) => (b.hojas[0].estado.clone(), b.hojas[0].botones.len()),
+            _ => panic!("se perdió"),
+        };
+        const LUIS: &str = "573002@s.whatsapp.net";
+        for id in ["A", "B"] {
+            n.recibe(&llega(GRUPO, ANA, None, false, id, pide(YO))).await.unwrap();
+        }
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::Nombres(v) if v.contains(&(YO.into(), "Tú".into())))), "se dice a quién se le pide");
+        // Quien no tiene que ver no la toca.
+        n.recibe(&llega(GRUPO, LUIS, None, false, "x1", cancela("A"))).await.unwrap();
+        n.recibe(&llega(GRUPO, LUIS, None, false, "x2", rechaza("A"))).await.unwrap();
+        assert_eq!(estado(&n, "A"), (String::new(), 1));
+        n.recibe(&llega(GRUPO, ANA, None, false, "x3", cancela("A"))).await.unwrap();
+        assert_eq!(estado(&n, "A"), ("Cancelada".into(), 0));
+        n.recibe(&llega(GRUPO, YO, None, true, "x4", rechaza("B"))).await.unwrap();
+        assert_eq!(estado(&n, "B"), ("Rechazada".into(), 0));
+
+        // Una encuesta que deja agregar opciones, y con respuesta correcta.
+        use wa::message::{PollAddOptionMessage, PollCreationMessage, poll_creation_message::Option as Opcion};
+        let op = |t: &str| {
+            let mut o = Opcion::default();
+            o.option_name = Some(t.into());
+            o
+        };
+        let agrega = |id: &str, t: &str| {
+            let mut x = PollAddOptionMessage::default();
+            x.poll_creation_message_key = llave(id);
+            x.add_option = MessageField::some(op(t));
+            let mut m = wa::Message::default();
+            m.poll_add_option_message = MessageField::some(x);
+            m
+        };
+        for (id, abierta) in [("P", true), ("Q", false)] {
+            let mut p = PollCreationMessage::default();
+            p.name = Some("¿?".into());
+            p.options = vec![op("a"), op("b")];
+            p.correct_answer = MessageField::some(op("b"));
+            p.allow_add_option = Some(abierta);
+            let mut m = wa::Message::default();
+            m.poll_creation_message = MessageField::some(p);
+            n.recibe(&llega(GRUPO, ANA, None, false, id, m)).await.unwrap();
+            for (k, t) in ["c", "c", "a"].into_iter().enumerate() {
+                n.recibe(&llega(GRUPO, LUIS, None, false, &format!("{id}{k}"), agrega(id, t))).await.unwrap();
+            }
+            let Extra::Encuesta(e) = n.h.as_ref().unwrap().mensaje(GRUPO, id).unwrap().unwrap().extra else { panic!("se perdió") };
+            assert_eq!((e.opciones.len(), e.correcta), (if abierta { 3 } else { 2 }, Some(1)));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn la_foto_de_una_tarjeta_se_baja_una_vez_y_se_va_con_el_mensaje() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _irx, _erx) = nucleo(d.path()).await;
+        n.h.as_mut().unwrap().hojas = d.path().join("medios/tarjetas");
+        let mut i = wa::message::ImageMessage::default();
+        (i.file_sha256, i.media_key, i.direct_path) = (Some(vec![9; 32]), Some(vec![7; 32]), Some("/v/x".into()));
+        let mut p = wa::message::product_message::ProductSnapshot::default();
+        (p.title, p.product_image) = (Some("Camiseta".into()), MessageField::some(i));
+        let mut x = wa::message::ProductMessage::default();
+        x.product = MessageField::some(p);
+        let mut m = wa::Message::default();
+        m.product_message = MessageField::some(x);
+        for id in ["A", "B"] {
+            n.recibe(&llega(ANA, ANA, None, false, id, m.clone())).await.unwrap();
+            n.orden(Orden::FotoHoja { chat: ANA.into(), id: id.into(), hoja: 0 }).unwrap();
+        }
+        let clave = "09".repeat(32);
+        assert_eq!((n.hojas.len(), n.hojas[&clave].len()), (1, 2), "la misma imagen, una sola descarga");
+        let a = n.h.as_ref().unwrap().foto_hoja(&clave);
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        std::fs::write(&a, b"foto").unwrap();
+        while rx.try_recv().is_ok() {}
+        n.interno(Interno::Hoja { clave: clave.clone(), res: Ok(a.clone()) }).unwrap();
+        let con = rx.try_iter().filter(|e| matches!(e, Evento::Mensaje(m) if matches!(&m.extra, Extra::Botones(b) if b.hojas[0].archivo.as_ref() == Some(&a)))).count();
+        assert_eq!(con, 2, "los dos mensajes la reciben");
+        // Mientras alguno la use, se queda.
+        n.interno(Interno::Borrado { chat: ANA.into(), id: "A".into() }).unwrap();
+        n.limpia().unwrap();
+        assert!(a.is_file());
+        n.interno(Interno::Borrado { chat: ANA.into(), id: "B".into() }).unwrap();
+        n.limpia().unwrap();
+        assert!(!a.exists());
+        // Una invitación vencida ni se intenta, y un botón que no es, tampoco.
+        while rx.try_recv().is_ok() {}
+        let mut x = wa::message::GroupInviteMessage::default();
+        (x.group_jid, x.invite_code, x.invite_expiration) = (Some(GRUPO.into()), Some("K".into()), Some(1_600_000_000));
+        let mut m = wa::Message::default();
+        m.group_invite_message = MessageField::some(x);
+        n.recibe(&llega(ANA, ANA, None, false, "G", m)).await.unwrap();
+        n.orden(Orden::Entrar { chat: ANA.into(), id: "G".into(), boton: 0 }).unwrap();
+        n.orden(Orden::Entrar { chat: ANA.into(), id: "G".into(), boton: 4 }).unwrap();
+        assert_eq!(rx.try_iter().filter(|e| matches!(e, Evento::Aviso(t) if t.contains("venció"))).count(), 1);
     }
 }

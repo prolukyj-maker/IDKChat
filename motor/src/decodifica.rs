@@ -1,8 +1,10 @@
 //! De protobuf de WhatsApp a nuestro modelo. No usa la red ni la base.
 
 mod especial;
+mod ficha;
 
 pub use especial::{contesta, contesta_lista};
+pub use ficha::foto_de;
 
 use crate::especial::{Extra, UnaVez};
 use crate::modelo::{Cita, Medio, Tipo};
@@ -20,6 +22,10 @@ pub enum Decodificado {
     Reacciona { id: String, emoji: String },
     /// Un voto cifrado en una encuesta; `hora` en milisegundos.
     Vota { id: String, carga: Vec<u8>, iv: Vec<u8>, hora: i64 },
+    /// Una solicitud de pago cambió: cómo queda y si solo vale de su autor.
+    Cobro { id: String, estado: &'static str, solo_autor: bool },
+    /// Una opción más en una encuesta que lo permite.
+    Opcion { id: String, texto: String },
     /// Alguien cambió cuánto duran los mensajes del chat (0 = para siempre).
     Temporal { segundos: u32 },
     /// Señal interna, sin nada que mostrar.
@@ -88,7 +94,23 @@ pub fn decodifica(m: &wa::Message) -> Decodificado {
         };
     }
 
-    let mut c = especial::contenido(b, m).unwrap_or_else(|| contenido(b));
+    let llave = |k: &MessageField<wa::MessageKey>| k.as_option().and_then(|k| k.id.clone());
+    if let Some(p) = b.cancel_payment_request_message.as_option() {
+        return llave(&p.key).map(|id| Decodificado::Cobro { id, estado: "Cancelada", solo_autor: true }).unwrap_or(Decodificado::Nada);
+    }
+    if let Some(p) = b.decline_payment_request_message.as_option() {
+        return llave(&p.key).map(|id| Decodificado::Cobro { id, estado: "Rechazada", solo_autor: false }).unwrap_or(Decodificado::Nada);
+    }
+    if let Some(p) = b.poll_add_option_message.as_option() {
+        let texto = p.add_option.as_option().and_then(|o| o.option_name.clone()).filter(|t| !t.trim().is_empty());
+        return match (llave(&p.poll_creation_message_key), texto) {
+            (Some(id), Some(texto)) => Decodificado::Opcion { id, texto },
+            _ => Decodificado::Nada,
+        };
+    }
+
+    let mut c = especial::contenido(b, m).or_else(|| ficha::contenido(b)).unwrap_or_else(|| contenido(b));
+    ficha::adjunta(&mut c, b);
     if c.tipo == Tipo::Desconocido && !hay_algo(b) {
         return Decodificado::Nada;
     }
@@ -108,7 +130,7 @@ pub fn decodifica(m: &wa::Message) -> Decodificado {
         c = Contenido { tipo: Tipo::UnaVez, expira: c.expira, extra, reserva, ..Default::default() };
     }
     let x = m.context_info();
-    c.cita = x.and_then(cita);
+    c.cita = x.and_then(cita).or(c.cita);
     c.nombra = Some(x.map(|x| x.mentioned_jid.clone()).unwrap_or_default());
     c.a_todos = x.is_some_and(|x| x.non_jid_mentions.unwrap_or(0) > 0);
     Decodificado::Contenido(Box::new(c))
@@ -150,16 +172,7 @@ pub fn nombrados(t: &str) -> impl Iterator<Item = &str> {
 /// internos llegan como mensajes sin nada reconocible.
 fn hay_algo(b: &wa::Message) -> bool {
     b.rich_response_message.is_set()
-        || b.event_message.is_set()
-        || b.group_invite_message.is_set()
-        || b.request_payment_message.is_set()
-        || b.send_payment_message.is_set()
-        || b.order_message.is_set()
-        || b.product_message.is_set()
-        || b.album_message.is_set()
-        || b.sticker_pack_message.is_set()
         || b.placeholder_message.is_set()
-        || b.call_log_messsage.is_set()
 }
 
 /// Copia solo el campo del archivo, sin citas ni miniatura.

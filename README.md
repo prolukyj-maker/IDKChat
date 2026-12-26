@@ -91,10 +91,15 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 - **Notas de voz a texto:** T con una nota elegida. Usa el `whisper-cli` de
   whisper.cpp y un modelo que ya tengas; se eligen en la paleta («Notas de voz a
   texto»). No descarga nada y el audio no sale del equipo.
-- **Mensajes especiales:** botones, listas y carruseles se pueden usar; en las
+- **Mensajes especiales:** botones, listas y carruseles se pueden usar, con sus
+  fotos completas; en las
   encuestas se vota y se ve quién eligió qué; las ubicaciones se abren en el mapa
   y a los contactos se les escribe. Las páginas HTML se abren en el navegador,
   aisladas: sin archivos, sin cuenta y sin Internet.
+- **Mensajes de bots:** solicitudes y comprobantes de pago, pedidos, productos,
+  eventos, llamadas, cuentas divididas e invitaciones se leen como un recibo, y
+  de un anuncio o un enlace se ve a qué sitio lleva de verdad. A un grupo se entra
+  desde su invitación. Pagar se hace en el teléfono.
 - **Una sola vista:** si WhatsApp lo entrega aquí, se abre una vez, le avisa a
   quien lo mandó y no se guarda. Si no, dice que lo veas en el teléfono.
 - **Segundo plano:** al cerrar la ventana sigue recibiendo, con su icono en la

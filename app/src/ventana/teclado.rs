@@ -308,7 +308,7 @@ impl Ventana {
                 Tipo::Voz | Tipo::Audio if m.archivo.is_some() => Some(Accion::Oir),
                 t if t.tiene_archivo() => Some(burbuja::al_tocar(m)),
                 // Si hay una sola cosa obvia, esa; si no, se enseñan todas.
-                _ if m.extra != Extra::Nada => match &m.extra {
+                t if t != Tipo::Texto && m.extra != Extra::Nada => match &m.extra {
                     Extra::Lugar(l) => si(Accion::Enlace(l.enlace())),
                     Extra::Html => si(Accion::Html),
                     Extra::UnaVez { .. } => si(Accion::AbrirUnaVez),
@@ -574,7 +574,7 @@ impl Ventana {
                 Accion::Ver => "Ver en grande",
                 Accion::Oir => "Oír o pausar",
                 Accion::Descargar => "Descargar",
-                Accion::Enlace(_) if m.extra != Extra::Nada => "Ver en el mapa",
+                Accion::Enlace(_) if matches!(m.extra, Extra::Lugar(_)) => "Ver en el mapa",
                 Accion::Enlace(_) => "Abrir el enlace",
                 Accion::Html => "Abrir la página, aislada",
                 Accion::AbrirUnaVez => "Abrir, solo una vez",

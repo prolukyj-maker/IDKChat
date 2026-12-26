@@ -24,6 +24,7 @@ fn persona(i: u32) -> String {
 const GRUPO: &str = "1200000000000001@g.us";
 const PANAS: &str = "1200000000000002@g.us";
 const COMUNIDAD: &str = "1200000000000010@g.us";
+const CLIENTES: &str = "1200000000000014@g.us";
 const AVISOS: &str = "1200000000000011@g.us";
 const MASCOTAS: &str = "1200000000000012@g.us";
 const PARQUEO: &str = "1200000000000013@g.us";
@@ -92,6 +93,13 @@ impl Demo {
         v
     }
 
+    /// Un paisaje, chiquito, como las miniaturas de WhatsApp.
+    fn mini(a: u32, b: u32) -> Vec<u8> {
+        let i = image::load_from_memory(&Self::paisaje(a, b)).map(|i| i.thumbnail(72, 72)).unwrap_or_default();
+        let mut v = vec![];
+        let _ = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut v, 60).encode_image(&i);
+        v
+    }
     /// Un paisaje en tinta, para no usar fotos de nadie.
     fn paisaje(a: u32, b: u32) -> Vec<u8> {
         let i = image::RgbImage::from_fn(a, b, |x, y| {
@@ -229,15 +237,36 @@ impl Demo {
         let r = |id: &str, t: &str, n: &str| Renglon { id: id.into(), titulo: t.into(), nota: n.into() };
         let b = |t: &str, hace: Hace| Boton { texto: t.into(), hace };
         let resp = |t: &str| b(t, Hace::Responde(t.to_lowercase()));
-        let mut t = ya - 9000;
+        let mut t = ya - 9600;
         let mut pon = |d: &mut Self, mio: bool, tipo: Tipo, texto: &str, extra: Extra, reserva: &[u8], mini: Vec<u8>| {
             t += 60;
             d.pon(&j, (!mio).then_some(j.as_str()), t, Contenido { tipo, texto: texto.into(), extra, reserva: reserva.to_vec(), mini, ..Default::default() })
         };
         let bot = |clase, hojas| Extra::Botones(Botonera { clase, hojas });
+        let d = |que: &str, vale: &str| Dato { que: que.into(), vale: vale.into(), ..Default::default() };
+        let cuando = |que: &str, hora: i64| Dato { hora, ..d(que, "") };
+        let quien = |que: &str, vale: &str, jid: &str| Dato { jid: jid.into(), ..d(que, vale) };
+        // Lo que mandan los bots: cobros, pedidos, invitaciones…
+        let fichas = [
+            ("Va la mitad del regalo de Nubia", Hoja { rotulo: "Solicitud de pago".into(), monto: "25.000,50 COP".into(), datos: vec![quien("Se le pide a", "", YO), cuando("Vence", ya + 86400 * 3)], botones: vec![b("Pagar", Hace::Telefono)], ..Default::default() }),
+            ("Gracias por tu compra", Hoja { rotulo: "Pedido".into(), estado: "En preparación".into(), monto: "61.000 COP".into(), datos: vec![d("2 × Bandeja paisa", "56.000 COP"), d("Limonada de coco", "9.000 COP"), d("Descuento", "4.000 COP"), d("Referencia", "LA14-1042")], botones: vec![b("Copiar la clave Pix", Hace::Copia("00020126-demo".into())), b("Abrir el enlace de pago", Hace::Enlace("https://pagos.ejemplo.com/1042".into()))], ..Default::default() }),
+            ("", Hoja { rotulo: "Comprobante de pago".into(), estado: "Completado".into(), monto: "61.000 COP".into(), datos: vec![d("De", "Leonor P."), d("Para", "Domicilios La 14"), cuando("Fecha", ya - 86400), d("Número", "T-88213")], pie: "Lo dice el mensaje: compruébalo en tu banco".into(), botones: vec![b("Copiar el número", Hace::Copia("T-88213".into()))], ..Default::default() }),
+            ("Lo que falta para la finca", Hoja { rotulo: "Cuenta dividida".into(), estado: "1 de 3".into(), monto: "90.000 COP".into(), datos: vec![quien("", "30.000 COP · pagó", &persona(0)), quien("", "30.000 COP · falta", &persona(1)), quien("", "30.000 COP · falta", YO)], ..Default::default() }),
+            ("Hecha a mano, en algodón. Tallas de la S a la XL.", Hoja { rotulo: "Producto".into(), titulo: "Camiseta IDK".into(), monto: "45.000 COP".into(), datos: vec![d("Antes", "60.000 COP")], foto: Self::mini(900, 900), ancho: 900, alto: 900, clave: "demo-900x900".into(), botones: vec![b("Ver el producto", Hace::Enlace("https://ejemplo.com/camiseta".into()))], ..Default::default() }),
+            ("Traigan saco, que en la terraza hace frío.", Hoja { rotulo: "Evento".into(), titulo: "Noche de películas".into(), datos: vec![cuando("Empieza", ya + 86400 * 2), cuando("Termina", ya + 86400 * 2 + 10800), d("Dónde", "Terraza de la torre B")], pie: "Di si vas desde tu teléfono".into(), botones: vec![b("Unirse", Hace::Enlace("https://call.whatsapp.com/video/demo".into()))], ..Default::default() }),
+            ("Te guardamos un cupo", Hoja { rotulo: "Invitación a un grupo".into(), titulo: "Clientes de La 14".into(), datos: vec![cuando("Vence", ya + 86400 * 3)], botones: vec![b("Entrar al grupo", Hace::Entrar { grupo: CLIENTES.into(), codigo: "demo".into(), vence: ya + 86400 * 3 })], ..Default::default() }),
+        ];
+        for (texto, mut h) in fichas {
+            let todo = [&if h.monto.is_empty() { h.rotulo.clone() } else { format!("{}: {}", h.rotulo, h.monto) }, &h.titulo, &texto.to_owned()].into_iter().filter(|t| !t.is_empty()).cloned().collect::<Vec<_>>().join("\n");
+            h.texto = texto.into();
+            pon(self, false, Tipo::Interactivo, &todo, bot(Clase::Nativo, vec![h]), &[], vec![]);
+        }
+        let vista = |rotulo: &str, titulo: &str, texto: &str, u: &str| Hoja { adjunta: true, rotulo: rotulo.into(), titulo: titulo.into(), texto: texto.into(), foto: Self::mini(400, 300), ancho: 100, alto: 75, botones: vec![b("Abrir", Hace::Enlace(u.into()))], ..Default::default() };
+        pon(self, false, Tipo::Texto, "Mira el menú nuevo: https://ejemplo.com/menu", bot(Clase::Nativo, vec![vista("", "Menú de Domicilios La 14", "Almuerzos, asados y postres hasta las 10 p. m.", "https://ejemplo.com/menu")]), &[], vec![]);
+        pon(self, false, Tipo::Texto, "Hola, soy el bot de la tienda. Escribe *menú* para empezar.", bot(Clase::Nativo, vec![vista("Anuncio", "Dos por uno los martes", "Solo en la sede de la 14", "https://promo.ejemplo.com/dos")]), &[], vec![]);
         pon(self, false, Tipo::Interactivo, "Tu pedido *#1042* ya casi sale. ¿Lo confirmas?", bot(Clase::Botones, vec![Hoja { titulo: "Domicilios La 14".into(), pie: "Responde antes de las 8 p. m.".into(), botones: vec![resp("Confirmar"), resp("Cambiar la dirección"), b("Ver el pedido", Hace::Enlace("https://ejemplo.com/pedido/1042".into())), b("Copiar el código", Hace::Copia("LA14-1042".into())), b("Pagar", Hace::Telefono)], ..Default::default() }]), &[], vec![]);
         pon(self, false, Tipo::Interactivo, "¿A qué hora te lo llevamos?", bot(Clase::Lista, vec![Hoja { botones: vec![b("Ver horas", Hace::Lista(vec![Seccion { titulo: "Hoy".into(), filas: vec![r("h6", "6 a 7 p. m.", "Quedan dos cupos"), r("h7", "7 a 8 p. m.", "")] }, Seccion { titulo: "Mañana".into(), filas: vec![r("m9", "9 a 10 a. m.", "Sin costo de envío")] }]))], ..Default::default() }]), &[], vec![]);
-        let hoja = |n: u32, titulo: &str, texto: &str| Hoja { titulo: titulo.into(), texto: texto.into(), pie: String::new(), foto: Self::paisaje(300, 160 + n * 7), botones: vec![b("Lo quiero", Hace::Responde(format!("p{n}"))), b("Ver más", Hace::Enlace(format!("https://ejemplo.com/{n}")))] };
+        let hoja = |n: u32, titulo: &str, texto: &str| Hoja { titulo: titulo.into(), texto: texto.into(), foto: Self::mini(1080, 760 + n * 7), ancho: 1080, alto: 760 + n * 7, clave: format!("demo-1080x{}", 760 + n * 7), botones: vec![b("Lo quiero", Hace::Responde(format!("p{n}"))), b("Ver más", Hace::Enlace(format!("https://ejemplo.com/{n}")))], ..Default::default() };
         pon(self, false, Tipo::Interactivo, "Lo más pedido esta semana", bot(Clase::Nativo, vec![hoja(1, "Bandeja paisa", "Con chicharrón y aguacate. $28.000"), hoja(2, "Ajiaco", "Para dos personas, con alcaparras y crema aparte. $34.000"), hoja(3, "Lechona", "Solo domingos. $22.000")]), &[], vec![]);
         let e = pon(self, false, Tipo::Encuesta, "¿Qué día hacemos la entrega?\n○ Sábado\n○ Domingo\n○ El lunes festivo", Extra::Encuesta(Encuesta { pregunta: "¿Qué día hacemos la entrega?".into(), opciones: vec!["Sábado".into(), "Domingo".into(), "El lunes festivo".into()], hasta: 1, ..Default::default() }), &[1; 32], vec![]);
         for (i, o) in [(1, 0), (3, 0), (4, 2)] {
@@ -317,6 +346,7 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
         return;
     }
     let mut d = Demo { h: Historial::en_memoria().expect("base en memoria"), tx: tx.clone(), dir: dir.clone(), n: 0, grupos: Default::default() };
+    d.h.hojas = dir.join("tarjetas");
     let gente = [(3, true), (1, false), (4, false), (7, false)].map(|(i, admin)| Persona { jid: persona(i), nombre: NOMBRES[i as usize].into(), admin, creador: i == 3, yo: false });
     let tu = |admin| Persona { jid: YO.into(), nombre: "Tú".into(), admin, creador: false, yo: true };
     // Los de la comunidad: ahí no mando yo.
@@ -651,6 +681,22 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 }
                 d.grupo(&chat);
                 d.chats();
+            }
+            Orden::FotoHoja { chat, id, hoja } => {
+                let Some(m) = d.h.mensaje(&chat, &id).ok().flatten() else { continue };
+                let Extra::Botones(b) = &m.extra else { continue };
+                let Some(j) = b.hojas.get(hoja).filter(|j| !j.clave.is_empty()) else { continue };
+                let _ = crate::crear_privada(&d.h.hojas);
+                let _ = std::fs::write(d.h.foto_hoja(&j.clave), Demo::paisaje(j.ancho, j.alto));
+                if let Ok(Some(m)) = d.h.mensaje(&chat, &id) {
+                    tx.manda(Evento::Mensaje(Box::new(m)));
+                }
+            }
+            Orden::Entrar { .. } => {
+                let _ = d.h.nombra(CLIENTES, "Clientes de La 14", Origen::Guardado);
+                let _ = d.h.toca(CLIENTES, ahora());
+                d.chats();
+                tx.manda(Evento::ChatListo { jid: CLIENTES.into() });
             }
             Orden::Pulsar { chat, id, hoja, boton, fila } => {
                 let Some(m) = d.h.mensaje(&chat, &id).ok().flatten() else { continue };
