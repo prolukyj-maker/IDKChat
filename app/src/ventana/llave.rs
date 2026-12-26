@@ -34,11 +34,12 @@ impl Ventana {
     }
     /// Lo escrito, los adjuntos y la cita se quedan donde estaban: solo se
     /// deja de dibujar.
-    fn al_cerrar(&mut self, ctx: &egui::Context) {
+    pub(super) fn al_cerrar(&mut self, ctx: &egui::Context) {
         if let Some(a) = &mut self.audio {
             a.pausa();
         }
         self.visor = None;
+        self.cierra_estado();
         if let Some(g) = self.grabacion.take() {
             g.descarta();
         }
@@ -155,6 +156,8 @@ impl Ventana {
         self.escribiendo.clear();
         self.miembros.clear();
         self.grupos.clear();
+        self.estados.clear();
+        self.estado_elegido = None;
         self.hallados.clear();
         self.comodo.programados.clear();
         self.buscar.clear();

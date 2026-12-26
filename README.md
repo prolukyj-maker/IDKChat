@@ -67,7 +67,17 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 - **Chats:** en ese mismo menú se fijan, archivan, marcan como no leídos, vacían
   y eliminan. Lo que borra pregunta antes, y vale también en el teléfono.
 - **Grupos:** toca su nombre o pulsa Ctrl+I para ver quién está, agregar o sacar
-  gente, nombrar administradores, cambiar nombre y foto, copiar el enlace o salir.
+  gente, nombrar administradores, cambiar nombre, foto y descripción, copiar el
+  enlace o salir. También se elige quién escribe, quién cambia los datos, quién
+  agrega gente y si hay que aprobar a quien entra, y se acepta o rechaza a quienes
+  esperan. Ctrl+Mayús+N crea uno.
+- **Lista ordenada:** solo salen personas con las que hubo conversación; a las
+  demás se llega buscando. En el filtro «Grupos» los de una misma comunidad van
+  juntos, y su grupo de avisos dice de cuál es.
+- **Estados** (Ctrl+5): por persona, con los que no has visto primero. ← y → pasan
+  de uno a otro, Espacio pausa el video, R responde en el chat y Esc sale. Se
+  descargan al abrirlos y se borran a las 24 horas. Al verlos se le avisa a su
+  autor, salvo que tengas quitadas las confirmaciones de lectura en WhatsApp.
 - **Menciones:** con el nombre del contacto, el de su perfil o su teléfono; de
   quien no se sabe nada dice «Participante» hasta averiguarlo. Tócalas para ver
   la foto o escribirle. Si te nombran a ti, el mensaje lleva una banda al lado.
@@ -110,7 +120,7 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 
 ## Qué falta
 
-Estados, canales, comunidades y estudio de stickers. Tampoco se pueden
+Publicar estados, canales, administrar comunidades y estudio de stickers. Tampoco se pueden
 seleccionar trozos de un mensaje: se copia entero.
 
 ## Teclas

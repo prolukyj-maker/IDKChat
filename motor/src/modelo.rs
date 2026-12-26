@@ -134,6 +134,11 @@ pub struct Medio {
 /// teléfono y no lo es.
 pub const ANONIMO: &str = "Participante";
 
+/// El «chat» donde viven los estados. No sale en la lista.
+pub const ESTADOS: &str = "status@broadcast";
+/// Lo que dura un estado, en segundos.
+pub const DURA_ESTADO: i64 = 86400;
+
 /// Alguien nombrado con @ en un texto.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Nombrado {
@@ -467,6 +472,10 @@ pub enum Orden {
     Html { chat: String, id: String },
     /// Abre algo de una sola vista y le avisa a quien lo mandó.
     AbrirUnaVez { chat: String, id: String },
+    /// Responde `Evento::Estados`.
+    Estados,
+    /// Se vio: aquí y, según la privacidad de la cuenta, para quien lo puso.
+    EstadoVisto { id: String },
     /// La ventana ganó o perdió el foco.
     Foco(bool),
     Desvincular,
@@ -496,6 +505,8 @@ pub enum Evento {
     Resultados { texto: String, chat: Option<String>, mensajes: Vec<Mensaje> },
     /// Del más nuevo al más viejo.
     Destacados(Vec<Mensaje>),
+    /// Los estados vigentes, del más viejo al más nuevo. Visto: `Leido`.
+    Estados(Vec<Mensaje>),
     /// Todos los que faltan por salir, por orden de hora.
     Programados(Vec<Programado>),
     /// A ese se le acaba de pasar la hora.

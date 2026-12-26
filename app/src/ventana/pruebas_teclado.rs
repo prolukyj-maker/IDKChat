@@ -650,6 +650,86 @@ fn crear_un_grupo() {
     hasta(&mut h, "están los dos y yo", |v| v.grupos.get(&j).is_some_and(|g| g.gente.len() == 3 && g.soy_admin));
 }
 
+#[test]
+fn ver_estados_con_el_teclado() {
+    let mut h = abre([1080.0, 720.0], Modo::Papel);
+    hasta(&mut h, "llegan los estados", |v| !v.estados.is_empty());
+    captura(&mut h, "estados-boton");
+    tecla(&mut h, CTRL, Key::Num5);
+    let gente = |v: &Ventana| v.gente_estados().iter().map(|d| (v.nombre_de(&d.jid), d.nuevos)).collect::<Vec<_>>();
+    let g = gente(h.state());
+    assert_eq!(g[..3], [("Mora".into(), 3), ("Kenji".into(), 1), ("Profe de cálculo".into(), 0)]);
+    assert!(h.state().gente_estados()[3].mio);
+    captura(&mut h, "estados-papel");
+    // Los de Mora: foto, texto y video.
+    t(&mut h, Key::Enter);
+    assert!(h.state().mirando.is_some());
+    captura(&mut h, "estado-foto");
+    t(&mut h, Key::ArrowRight);
+    captura(&mut h, "estado-texto");
+    t(&mut h, Key::ArrowLeft);
+    t(&mut h, Key::ArrowRight);
+    t(&mut h, Key::ArrowRight);
+    if crate::sonido::hay("ffmpeg") {
+        hasta(&mut h, "anda el video", |v| v.mirando.as_ref().is_some_and(|x| x.sonando()));
+        captura(&mut h, "estado-video");
+        t(&mut h, Key::Space);
+        assert!(!h.state().mirando.as_ref().unwrap().sonando());
+    }
+    // Se acabaron los suyos: sigue Kenji, que no se puede bajar.
+    t(&mut h, Key::ArrowRight);
+    hasta(&mut h, "dice que falló", |v| v.fallos.keys().any(|k| k.0 == idkchat_motor::ESTADOS));
+    captura(&mut h, "estado-fallo");
+    // Los atajos de siempre esperan mientras se mira.
+    tecla(&mut h, CTRL, Key::K);
+    assert!(h.state().comandos.is_none());
+    t(&mut h, Key::Escape);
+    assert!(h.state().mirando.is_none() && h.state().filtro == Filtro::Estados);
+    hasta(&mut h, "quedan vistos", |v| v.gente_estados().iter().all(|d| d.nuevos == 0));
+    captura(&mut h, "estados-vistos");
+    // Escribirle abre su chat.
+    t(&mut h, Key::Home);
+    t(&mut h, Key::Enter);
+    letra(&mut h, Key::R, "r");
+    hasta(&mut h, "se abre su chat", |v| v.charla.jid == MORA && !v.charla.filas.is_empty());
+    assert!(h.state().texto.is_empty() && h.state().filtro == Filtro::Todos);
+}
+
+#[test]
+fn estados_despues_del_ultimo_y_al_bloquear() {
+    let mut h = abre([700.0, 560.0], Modo::Tinta);
+    hasta(&mut h, "llegan los estados", |v| !v.estados.is_empty());
+    tecla(&mut h, CTRL, Key::Num5);
+    captura(&mut h, "estados-angosta");
+    // El mío, solo: después no sigue nadie.
+    t(&mut h, Key::End);
+    t(&mut h, Key::Enter);
+    captura(&mut h, "estado-mio");
+    letra(&mut h, Key::R, "r");
+    assert!(h.state().mirando.is_some(), "a mí no me escribo");
+    t(&mut h, Key::ArrowRight);
+    assert!(h.state().mirando.is_none());
+    // Al bloquear se cierra lo que se veía.
+    t(&mut h, Key::Home);
+    t(&mut h, Key::Enter);
+    assert!(h.state().mirando.is_some());
+    let ctx = h.ctx.clone();
+    h.state_mut().al_cerrar(&ctx);
+    assert!(h.state().mirando.is_none());
+    // Esc sale de los estados.
+    t(&mut h, Key::Escape);
+    assert!(h.state().filtro == Filtro::Todos);
+    // Uno que su autor borra mientras se mira lo dice y deja seguir.
+    tecla(&mut h, CTRL, Key::Num5);
+    t(&mut h, Key::Home);
+    t(&mut h, Key::Enter);
+    h.state_mut().estados.clear();
+    h.run_steps(3);
+    captura(&mut h, "estado-borrado");
+    t(&mut h, Key::Escape);
+    assert!(h.state().mirando.is_none());
+}
+
 const RAROS: &str = "573000000008@s.whatsapp.net";
 
 fn extra(v: &Ventana, f: impl Fn(&Extra) -> bool) -> Option<&Mensaje> {

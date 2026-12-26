@@ -160,6 +160,7 @@ impl Demo {
             let _ = self.h.reacciona(&m, &id, &m, "🎬");
         }
         self.especiales(ya);
+        self.con_estados(ya);
         let _ = self.h.usa_sticker(&self.dir.join("s.webp"), 1);
         let _ = self.h.marca(&m, Marca::Fijado, true);
         let _ = self.h.pon_sin_leer(&persona(2), 1);
@@ -268,6 +269,31 @@ impl Demo {
             self.tx.manda(Evento::Nombres(j.collect()));
             self.tx.manda(Evento::Chats(c));
         }
+    }
+    fn estados(&self) {
+        self.tx.manda(Evento::Estados(self.h.estados(ahora()).unwrap_or_default()));
+    }
+    /// Estados de tres personas y uno mío.
+    fn con_estados(&mut self, ya: i64) {
+        let dura = |c: Contenido| Contenido { expira: DURA_ESTADO as u32, ..c };
+        let (mora, kenji, profe) = (persona(0), persona(3), persona(5));
+        let texto = |t: &str| dura(Contenido { texto: t.into(), ..Default::default() });
+        let con = |d: &mut Self, de: &str, hora: i64, tipo: Tipo, nombre: &str, datos: Vec<u8>, medio: Medio, t: &str| {
+            let id = d.pon(ESTADOS, Some(de), hora, dura(Contenido { tipo, texto: t.into(), medio: Some(medio), ..Default::default() }));
+            let ruta = d.dir.join(nombre);
+            if !datos.is_empty() && std::fs::write(&ruta, datos).is_ok() {
+                let _ = d.h.pon_archivo(ESTADOS, &id, &ruta);
+            }
+        };
+        self.pon(ESTADOS, Some(&profe), ya - 40000, texto("Mañana no hay clase. Repasen integrales por partes, que el parcial no se corre."));
+        let _ = self.h.ve_estado(&format!("DEMO{:06}", self.n));
+        self.pon(ESTADOS, None, ya - 30000, texto("Exportando video, no molestar"));
+        let foto = |a, b| Medio { mime: "image/jpeg".into(), ancho: a, alto: b, ..Default::default() };
+        con(self, &mora, ya - 9000, Tipo::Imagen, "estado1.jpg", Self::paisaje(900, 1500), foto(900, 1500), "Llegamos al mirador 🌕");
+        self.pon(ESTADOS, Some(&mora), ya - 8000, texto("Nadie me dijo que hacía tanto frío"));
+        let video = std::fs::read(self.dir.join("c.mp4")).unwrap_or_default();
+        con(self, &mora, ya - 7000, Tipo::Video, "estado2.mp4", video, Medio { mime: "video/mp4".into(), ancho: 1280, alto: 720, segundos: 12, ..Default::default() }, "");
+        con(self, &kenji, ya - 20000, Tipo::Imagen, "estado3.jpg", vec![], foto(1000, 700), "La que no baja");
     }
     fn mensaje(&self, chat: &str, id: &str) {
         if let Ok(Some(m)) = self.h.mensaje(chat, id) {
@@ -485,6 +511,11 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 }
             }
             Orden::Chats => d.chats(),
+            Orden::Estados => d.estados(),
+            Orden::EstadoVisto { id } => {
+                let _ = d.h.ve_estado(&id);
+                d.estados();
+            }
             Orden::Chat { chat, cambio } => {
                 let _ = d.h.aplica(&chat, &cambio);
                 if let Cambio::Vaciar { hasta } | Cambio::Eliminar { hasta } = cambio {

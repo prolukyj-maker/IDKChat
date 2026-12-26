@@ -30,6 +30,7 @@ mod pruebas_clave;
 mod pruebas_teclado;
 mod chats;
 mod comodo;
+mod estados;
 mod gusto;
 mod llave;
 mod teclado;
@@ -68,6 +69,8 @@ enum Filtro {
     SinLeer,
     Grupos,
     Archivados,
+    /// No son chats: en su lugar va quién puso estados.
+    Estados,
 }
 
 #[derive(Default)]
@@ -166,6 +169,9 @@ pub struct Ventana {
     /// Al terminar de bajar, abrirlo: la persona lo tocó.
     abrir_luego: HashSet<(String, String)>,
     visor: Option<Visor>,
+    estados: Vec<Mensaje>,
+    estado_elegido: Option<String>,
+    mirando: Option<estados::Mirando>,
     avisos: Vec<(String, Instant)>,
     foco: bool,
     confirma_desvincular: bool,
@@ -325,6 +331,9 @@ impl Ventana {
             bajando: HashSet::new(),
             fallos: HashMap::new(),
             abrir_luego: HashSet::new(),
+            estados: vec![],
+            estado_elegido: None,
+            mirando: None,
             visor: None,
             avisos: vec![],
             foco: true,
@@ -353,6 +362,7 @@ impl Ventana {
         };
         v.foco = !v.cerrada();
         v.motor.manda(Orden::Foco(v.foco));
+        v.motor.manda(Orden::Estados);
         v.motor.manda(Orden::Programados);
         if !abierto.is_empty() {
             v.recibe(ctx, Recado::Chat(abierto));
@@ -411,6 +421,7 @@ impl Ventana {
                 Evento::Nuevo { chat, .. } if self.foco && self.charla.jid == chat => {}
                 e @ Evento::Nuevo { .. } => self.avisador.llega(&self.aj, e, &self.nombres, &self.fotos),
                 Evento::Contactos(v) => self.contactos = v,
+                Evento::Estados(v) => self.estados = v,
                 Evento::Stickers(v) => self.selector.stickers = v,
                 Evento::Miembros { chat, quienes } => {
                     // Sirven también para las menciones. A quien el grupo no
@@ -486,6 +497,12 @@ impl Ventana {
                     let k = (chat, id);
                     self.bajando.remove(&k);
                     self.fallos.remove(&k);
+                    if k.0 == idkchat_motor::ESTADOS {
+                        if let Some(m) = self.estados.iter_mut().find(|m| m.id == k.1) {
+                            m.archivo = Some(archivo);
+                        }
+                        continue;
+                    }
                     let luego = self.abrir_luego.remove(&k);
                     let tipo = self.charla.filas.iter().find(|f| f.m.id == k.1).map(|f| f.m.tipo);
                     if luego && !matches!(tipo, Some(Tipo::Voz | Tipo::Audio)) {
@@ -589,6 +606,7 @@ impl Ventana {
                     }
                     Recado::Chat(j) | Recado::Responde(Recibido { chat: j, .. }) => {
                         self.visor = None;
+                        self.cierra_estado();
                         self.abre_chat(&j);
                     }
                     _ => {}
@@ -754,6 +772,7 @@ impl Ventana {
         if rb.hovered() {
             ui.painter().rect_filled(b, 4, pal.linea);
         }
+        self.boton_estados(ui, b.center() - vec2(38.0, 0.0));
         for k in -1..=1 {
             ui.painter().hline(b.center().x - 8.0..=b.center().x + 8.0, b.center().y + k as f32 * 5.5, Stroke::new(1.8, pal.texto));
         }
@@ -805,7 +824,7 @@ impl Ventana {
                 self.pide(ui.ctx(), crate::atajos::Cosa::Bloquear);
                 ui.close();
             }
-            for (t, c) in [("Crear un grupo…", crate::atajos::Cosa::NuevoGrupo), ("Mensajes destacados…", crate::atajos::Cosa::Destacados), ("Mensajes programados…", crate::atajos::Cosa::Programados), ("Respuestas rápidas…", crate::atajos::Cosa::Respuestas)] {
+            for (t, c) in [("Estados…", crate::atajos::Cosa::VerEstados), ("Crear un grupo…", crate::atajos::Cosa::NuevoGrupo), ("Mensajes destacados…", crate::atajos::Cosa::Destacados), ("Mensajes programados…", crate::atajos::Cosa::Programados), ("Respuestas rápidas…", crate::atajos::Cosa::Respuestas)] {
                 if ui.add(b(t)).clicked() {
                     self.pide(ui.ctx(), c);
                     ui.close();
@@ -911,6 +930,10 @@ impl Ventana {
                 ui.ctx().request_repaint();
             }
         }
+        if filtro == Filtro::Estados {
+            self.lista_estados(ui, activa);
+            return;
+        }
         if ver.is_empty() {
             let t = if self.sincronizando.is_some() {
                 "Tus chats aparecerán aquí"
@@ -919,7 +942,7 @@ impl Ventana {
                     Filtro::SinLeer => "Todo leído",
                     Filtro::Grupos => "No hay grupos",
                     Filtro::Archivados => "No hay archivados",
-                    Filtro::Todos => "Todavía no hay chats",
+                    Filtro::Todos | Filtro::Estados => "Todavía no hay chats",
                 }
             };
             ui.add_space(36.0);
@@ -995,6 +1018,7 @@ impl Ventana {
                     Filtro::SinLeer => (c.sin_leer > 0 || c.marcado) && !c.archivado,
                     Filtro::Grupos => c.grupo && !c.archivado,
                     Filtro::Archivados => c.archivado,
+                    Filtro::Estados => false,
                 }
             })
             .collect();
@@ -1248,7 +1272,7 @@ impl Ventana {
         let mut caras: Vec<(egui::Pos2, String, usize)> = vec![];
         let mut cara = None;
         let mut bajar_solas = vec![];
-        let foco = self.foco && self.visor.is_none();
+        let foco = self.foco && self.visor.is_none() && self.mirando.is_none();
         let sal = area.show_viewport(&mut u, |ui, vista| {
             ui.set_height(total + hueco);
             ui.set_width(ancho);
@@ -1934,7 +1958,7 @@ impl eframe::App for Ventana {
         let abierto = self.charla.jid.clone();
         self.deja_borrador();
         // El archivo que sonaba o se veía termina con la ventana.
-        (self.audio, self.visor) = (None, None);
+        (self.audio, self.visor, self.mirando) = (None, None, None);
         self.gifs.clear();
         let mut m = Memoria {
             motor: self.motor.clone(),
@@ -1996,7 +2020,7 @@ impl eframe::App for Ventana {
             return;
         }
         let usa = |e: &egui::Event| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. });
-        if ctx.input(|i| i.events.iter().any(usa)) || self.audio.as_ref().is_some_and(|a| a.sonando()) || self.visor.as_ref().is_some_and(|v| v.sonando()) || self.grabacion.is_some() {
+        if ctx.input(|i| i.events.iter().any(usa)) || self.audio.as_ref().is_some_and(|a| a.sonando()) || self.visor.as_ref().is_some_and(|v| v.sonando()) || self.mirando.as_ref().is_some_and(|v| v.sonando()) || self.grabacion.is_some() {
             self.cerrojo.usa(Momento::ya());
         }
         if sin_cuenta || (self.yo.is_none() && self.chats.is_empty()) {
@@ -2009,7 +2033,8 @@ impl eframe::App for Ventana {
         self.angosta = r.width() < ANGOSTA;
         self.teclas(&ctx);
         let abierto = !self.charla.jid.is_empty();
-        let con_visor = self.visor.is_some();
+        let con_estado = self.mirando.is_some();
+        let con_visor = self.visor.is_some() || con_estado;
         ui.add_enabled_ui(true, |ui| {
             if self.angosta {
                 if abierto { self.conversacion(ui, r, true) } else { self.lista(ui, r) }
@@ -2023,7 +2048,7 @@ impl eframe::App for Ventana {
         if con_visor {
             egui::Area::new(egui::Id::unique("capa visor")).order(egui::Order::Foreground).fixed_pos(r.min).show(&ctx, |ui| {
                 ui.allocate_rect(r, Sense::click());
-                self.visor(ui, r);
+                if con_estado { self.pinta_estado(ui, r) } else { self.visor(ui, r) }
             });
         }
         if self.encima || ctx.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -2050,6 +2075,8 @@ impl eframe::App for Ventana {
             if !self.buscar.is_empty() {
                 self.buscar.clear();
                 self.a_zona(&ctx, Zona::Lista);
+            } else if self.filtro == Filtro::Estados && self.zona == Zona::Lista {
+                self.filtro = Filtro::Todos;
             } else if abierto && (otro || self.zona != Zona::Escribir) {
                 // Primero se vuelve a escribir; cerrar el chat es otro Esc.
                 self.a_zona(&ctx, Zona::Escribir);

@@ -94,6 +94,7 @@ cosas! {
     VerArchivados "ver_archivados" "Ver los archivados" Chats ["Ctrl+4"];
     BuscarAqui "buscar_aqui" "Buscar en este chat" Chats ["Ctrl+F"];
     NuevoGrupo "nuevo_grupo" "Crear un grupo" Chats ["Ctrl+Shift+N"];
+    VerEstados "ver_estados" "Ver los estados" Chats ["Ctrl+5"];
     AlFinal "al_final" "Ir al último mensaje" Chats ["Ctrl+End"];
     FotoChat "foto_chat" "Ver la foto del chat" Chats [];
     PedirViejos "pedir_viejos" "Pedir mensajes anteriores al teléfono" Chats [];
@@ -129,6 +130,7 @@ cosas! {
     VisorAlejar "v_alejar" "Alejar" Visor ["Minus"];
     VisorGuardar "v_guardar" "Guardar en Descargas" Visor ["G"];
     VisorFuera "v_fuera" "Abrir con otra app" Visor ["O"];
+    VisorEscribir "v_escribir" "Escribirle a quien puso el estado" Visor ["R"];
 }
 
 /// Las que no se cambian: moverse es igual en todas partes.

@@ -187,7 +187,7 @@ impl Comandos {
 impl Ventana {
     /// Hay algo encima que se queda con las teclas.
     pub(super) fn tapado(&self) -> bool {
-        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.llave.formulario.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.panel.is_some() || self.grabacion.is_some() || self.comodo.abierto() || self.atrasado().is_some()
+        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.llave.formulario.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.mirando.is_some() || self.panel.is_some() || self.grabacion.is_some() || self.comodo.abierto() || self.atrasado().is_some()
     }
 
     pub(super) fn a_zona(&mut self, ctx: &egui::Context, z: Zona) {
@@ -230,6 +230,12 @@ impl Ventana {
             self.zona = Zona::Escribir;
         }
         if self.teclado.as_ref().is_some_and(|t| t.espera.is_some()) {
+            return;
+        }
+        if self.mirando.is_some() {
+            if let Some(c) = self.aj.atajos.pulsado(ctx, &[Grupo::Visor]) {
+                self.pide_estado(c);
+            }
             return;
         }
         if self.visor.is_some() {
@@ -461,11 +467,12 @@ impl Ventana {
                     None => self.avisa("No hay más chats sin leer"),
                 }
             }
-            Cosa::VerTodos | Cosa::VerSinLeer | Cosa::VerGrupos | Cosa::VerArchivados => {
+            Cosa::VerTodos | Cosa::VerSinLeer | Cosa::VerGrupos | Cosa::VerArchivados | Cosa::VerEstados => {
                 self.filtro = match c {
                     Cosa::VerSinLeer => Filtro::SinLeer,
                     Cosa::VerGrupos => Filtro::Grupos,
                     Cosa::VerArchivados => Filtro::Archivados,
+                    Cosa::VerEstados => Filtro::Estados,
                     _ => Filtro::Todos,
                 };
                 self.buscar.clear();
@@ -995,7 +1002,7 @@ impl Ventana {
         self.foco_antes = foco;
         let Some(id) = foco.filter(|f| *f != egui::Id::unique("redactor") && Some(*f) != self.id_buscar) else { return };
         let Some(r) = ctx.read_response(id) else { return };
-        let c = if self.visor.is_some() { Color32::WHITE } else { self.pal().texto };
+        let c = if self.visor.is_some() || self.mirando.is_some() { Color32::WHITE } else { self.pal().texto };
         marco(&ctx.layer_painter(r.layer_id).with_clip_rect(ctx.content_rect()), r.rect.expand(3.0), c);
     }
 }

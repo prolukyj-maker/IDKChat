@@ -938,7 +938,7 @@ fn es_num_en(jid: &str, digitos: &str) -> bool {
     jid.ends_with("@s.whatsapp.net") && jid.contains(digitos)
 }
 
-fn controles(ui: &Ui, r: Rect, v: &mut Video) {
+pub(super) fn controles(ui: &Ui, r: Rect, v: &mut Video) {
     let blanco = Color32::WHITE;
     let c = r.left_center() + vec2(18.0, 0.0);
     let rb = ui.interact(Rect::from_center_size(c, vec2(38.0, 38.0)), ui.scope_id().with("tocar"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);

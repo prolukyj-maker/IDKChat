@@ -543,7 +543,9 @@ impl Historial {
         {
             self.anota_menciones(&n.chat, &n.id, &c.texto, d, c.a_todos)?;
         }
-        self.toca(&n.chat, n.hora)?;
+        if n.chat != ESTADOS {
+            self.toca(&n.chat, n.hora)?;
+        }
         Ok(!habia)
     }
     fn pon_extra(&self, n: &Nuevo, c: &Contenido) -> Res<()> {
@@ -715,7 +717,7 @@ impl Historial {
         let mut v: Vec<Mensaje> = self
             .db
             .prepare_cached(&format!(
-                "SELECT {CAMPOS} FROM mensajes WHERE (?2 IS NULL OR chat=?2) AND tipo<>'eliminado' AND texto<>''
+                "SELECT {CAMPOS} FROM mensajes WHERE (chat=?2 OR (?2 IS NULL AND chat<>'status@broadcast')) AND tipo<>'eliminado' AND texto<>''
                  AND (instr(sin_tildes(texto),?1)>0 OR (?3<>'[]' AND instr(texto,'@')>0 AND EXISTS(SELECT 1 FROM json_each(?3) WHERE instr(texto,value)>0))) ORDER BY hora DESC LIMIT 80"
             ))?
             .query_map(params![t, chat, nums], fila)?
@@ -872,11 +874,31 @@ impl Historial {
         if !v.is_empty() {
             self.olvida()?;
             let chats: std::collections::BTreeSet<&str> = v.iter().map(|x| x.0.as_str()).collect();
-            for c in chats {
+            for c in chats.into_iter().filter(|c| *c != ESTADOS) {
                 self.pon_marca(c, HUBO, true)?;
             }
         }
         Ok(v)
+    }
+
+    // ── Estados ──────────────────────────────────────────────────────────
+    /// Los vigentes, del más viejo al más nuevo, cada uno con la identidad
+    /// con que se conoce a su autor.
+    pub fn estados(&self, ahora: i64) -> Res<Vec<Mensaje>> {
+        let mut v: Vec<Mensaje> =
+            self.db.prepare_cached(&format!("SELECT {CAMPOS} FROM mensajes WHERE chat=? AND caduca>? AND tipo<>'eliminado' ORDER BY hora,id"))?.query_map(params![ESTADOS, ahora], fila)?.collect::<Res<_>>()?;
+        self.pon_menciones(&mut v)?;
+        for m in &mut v {
+            m.autor = self.canonico(&m.autor)?;
+        }
+        Ok(v)
+    }
+    /// Lo da por visto. Devuelve de quién es, como llegó, si no se había visto.
+    pub fn ve_estado(&self, id: &str) -> Res<Option<String>> {
+        self.db
+            .prepare_cached("UPDATE mensajes SET entrega=4 WHERE chat=? AND id=? AND NOT mio AND entrega<4 RETURNING autor")?
+            .query_row([ESTADOS, id], |r| r.get(0))
+            .optional()
     }
 
     // ── Comunidades ──────────────────────────────────────────────────────
@@ -1487,6 +1509,31 @@ mod pruebas {
         h.aplica(ANA, &Cambio::Eliminar { hasta: 100 }).unwrap();
         h.toca(ANA, 110).unwrap();
         assert_eq!(ver(&h), [G], "eliminado no vuelve porque WhatsApp lo mencione");
+    }
+    #[test]
+    fn los_estados_viven_aparte() {
+        const LID: &str = "77000011122233@lid";
+        let h = Historial::en_memoria().unwrap();
+        let pon = |id: &str, hora: i64| {
+            let mut m = msj(ESTADOS, id, hora, "playa");
+            m.autor = LID.into();
+            m.contenido.expira = DURA_ESTADO as u32;
+            h.guarda(&m).unwrap()
+        };
+        assert!(pon("b", 200) && pon("a", 100));
+        h.une(LID, ANA).unwrap();
+        let v = h.estados(300).unwrap();
+        assert_eq!(v.iter().map(|m| (m.id.as_str(), m.autor.as_str())).collect::<Vec<_>>(), [("a", ANA), ("b", ANA)]);
+        // Ni en la lista de chats ni en las búsquedas.
+        assert!(h.chats().unwrap().is_empty() && h.busca("playa", None).unwrap().is_empty());
+        // Visto una vez; que vuelva a llegar no lo hace nuevo.
+        assert_eq!(h.ve_estado("a").unwrap().as_deref(), Some(LID), "se confirma con la identidad con que llegó");
+        assert!(h.ve_estado("a").unwrap().is_none() && !pon("a", 100));
+        assert_eq!(h.estados(300).unwrap()[0].entrega, Entrega::Leido);
+        // Un día después ya no está.
+        assert_eq!(h.estados(100 + DURA_ESTADO).unwrap().len(), 1);
+        assert_eq!(h.vencidos(200 + DURA_ESTADO).unwrap().len(), 2);
+        assert!(!h.marcado(ESTADOS, HUBO).unwrap());
     }
     #[test]
     fn las_comunidades_ordenan_sus_grupos() {

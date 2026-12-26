@@ -217,6 +217,7 @@ async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiv
         foco: true,
         codigo_hasta: None,
         chats_sucios: false,
+        estados_sucios: false,
         contactos_sucios: false,
         bajadas: Arc::new(Semaphore::new(3)),
         fotos: Arc::new(Semaphore::new(3)),
@@ -255,7 +256,12 @@ async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiv
                 Err(e) => Err(e),
             },
             Some(i) = irx.recv() => n.interno(i),
-            _ = tic.tick(), if n.chats_sucios => { n.manda_chats(); Ok(()) }
+            _ = tic.tick(), if n.chats_sucios || n.estados_sucios => {
+                if n.chats_sucios {
+                    n.manda_chats();
+                }
+                if n.estados_sucios { n.manda_estados() } else { Ok(()) }
+            }
             _ = limpieza.tick() => n.limpia(),
             // Duerme hasta el siguiente programado, sin mirar el reloj antes.
             _ = tokio::time::sleep(Duration::from_secs(n.proximo.map_or(0, |p| (p - ahora()).max(0)) as u64)), if n.proximo.is_some() => n.programados(false),
@@ -705,6 +711,9 @@ fn lee_historial(x: &LazyHistorySync, yo: &str, itx: &mpsc::UnboundedSender<Inte
     }
     match s.remainder() {
         Ok(r) => {
+            for w in &r.status_v3_messages {
+                un_viejo(&mut l, ESTADOS, w, yo);
+            }
             for p in &r.pushnames {
                 if let (Some(j), Some(n)) = (&p.id, &p.pushname)
                     && n != "-"
@@ -741,6 +750,13 @@ fn un_viejo(l: &mut Lote, chat: &str, w: &wa::WebMessageInfo, yo: &str) {
         return;
     }
     c.expira = c.expira.max(w.ephemeral_duration.unwrap_or(0));
+    if chat == ESTADOS {
+        // Sin saber de quién es no se puede enseñar.
+        if hora + DURA_ESTADO <= ahora() || autor == ESTADOS {
+            return;
+        }
+        c.expira = DURA_ESTADO as u32;
+    }
     match &c.extra {
         // Lo del historial ya se pudo abrir en el teléfono: aquí no se abre.
         Extra::UnaVez { .. } => c.reserva.clear(),
@@ -784,6 +800,7 @@ struct Nucleo {
     /// Mientras un código siga vigente, que se acaben los QR no reinicia.
     codigo_hasta: Option<tokio::time::Instant>,
     chats_sucios: bool,
+    estados_sucios: bool,
     contactos_sucios: bool,
     bajadas: Arc<Semaphore>,
     fotos: Arc<Semaphore>,
@@ -853,6 +870,70 @@ impl Nucleo {
         }
     }
 
+    fn manda_estados(&mut self) -> Db {
+        self.estados_sucios = false;
+        let Some(h) = &self.h else { return Ok(()) };
+        let v = h.estados(ahora())?;
+        self.manda_nombres(&v)?;
+        self.tx.manda(Evento::Estados(v));
+        Ok(())
+    }
+
+    /// Un estado que llega, o que su autor borra.
+    fn recibe_estado(&mut self, m: &InboundMessage) -> Db {
+        let Some(h) = &self.h else { return Ok(()) };
+        let s = &m.info.source;
+        let autor = if s.is_from_me { self.yo.clone() } else { s.sender.to_non_ad_string() };
+        if !s.is_from_me {
+            if let Some(a) = &s.sender_alt {
+                let a = a.to_non_ad_string();
+                self.chats_sucios |= h.une(&autor, &a)? | h.une(&a, &autor)?;
+            }
+            h.nombra(&autor, &m.info.push_name, Origen::Perfil)?;
+        }
+        match decodifica(&m.message) {
+            Decodificado::Contenido(mut c) => {
+                let hora = m.info.timestamp.as_secs();
+                if hora + DURA_ESTADO <= ahora() {
+                    return Ok(());
+                }
+                c.expira = DURA_ESTADO as u32;
+                h.guarda(&Nuevo { chat: ESTADOS.into(), id: m.info.id.to_string(), autor, mio: s.is_from_me, hora, entrega: Entrega::Enviado, contenido: *c })?;
+            }
+            Decodificado::Elimina { id } => {
+                // Cada quien borra solo los suyos.
+                let suyo = match h.mensaje(ESTADOS, &id)? {
+                    Some(x) => h.canonico(&x.autor)? == h.canonico(&autor)?,
+                    None => false,
+                };
+                if !suyo {
+                    return Ok(());
+                }
+                borra_medio(&self.carpeta, h.elimina(ESTADOS, &id)?);
+            }
+            _ => return Ok(()),
+        }
+        self.estados_sucios = true;
+        Ok(())
+    }
+
+    fn estado_visto(&mut self, id: String) -> Db {
+        let Some(h) = &self.h else { return Ok(()) };
+        let Some(autor) = h.ve_estado(&id)? else { return Ok(()) };
+        self.estados_sucios = true;
+        if !*self.conectado.borrow() {
+            return Ok(());
+        }
+        let (Ok(j), Ok(autor)) = (ESTADOS.parse::<Jid>(), autor.parse::<Jid>()) else { return Ok(()) };
+        let cli = self.cli.clone();
+        tokio::spawn(async move {
+            if let Err(e) = cli.mark_as_read(&j, Some(&autor), &[&id]).await {
+                log::warn!("estado visto: {e}");
+            }
+        });
+        Ok(())
+    }
+
     fn manda_chats(&mut self) {
         self.chats_sucios = false;
         if let Some(h) = &self.h {
@@ -894,6 +975,8 @@ impl Nucleo {
         let Some(h) = &self.h else { return Ok(()) };
         match o {
             Orden::Chats => self.chats_sucios = true,
+            Orden::Estados => self.estados_sucios = true,
+            Orden::EstadoVisto { id } => self.estado_visto(id)?,
             Orden::Abrir { chat } => {
                 let v = h.pagina(&chat, None, PAGINA)?;
                 self.manda_nombres(&v)?;
@@ -1887,6 +1970,10 @@ impl Nucleo {
         self.chats_sucios |= h.silencios_cumplidos()?;
         for (chat, id, archivo) in h.vencidos(ahora())? {
             borra_medio(&self.carpeta, archivo.map(PathBuf::from));
+            if chat == ESTADOS {
+                self.estados_sucios = true;
+                continue;
+            }
             self.chats_sucios = true;
             self.tx.manda(Evento::Quitado { chat, id });
         }
@@ -2092,6 +2179,9 @@ impl Nucleo {
         let Some(h) = &self.h else { return Ok(()) };
         let s = &m.info.source;
         let (chat, autor) = (s.chat.to_non_ad_string(), s.sender.to_non_ad_string());
+        if chat == ESTADOS {
+            return self.recibe_estado(m);
+        }
         if !chat_admitido(&chat) || m.info.is_status_stanza {
             return Ok(());
         }
@@ -2205,6 +2295,15 @@ impl Nucleo {
         use wacore::types::presence::ReceiptType as T;
         let Some(h) = &self.h else { return Ok(()) };
         let chat = h.canonico(&r.source.chat.to_non_ad_string())?;
+        if chat == ESTADOS {
+            // Visto en otro de mis dispositivos.
+            if matches!(r.r#type, T::ReadSelf | T::PlayedSelf) {
+                for id in &r.message_ids {
+                    self.estados_sucios |= h.ve_estado(id.as_ref())?.is_some();
+                }
+            }
+            return Ok(());
+        }
         match &r.r#type {
             T::ReadSelf | T::PlayedSelf => {
                 self.chats_sucios |= h.pon_sin_leer(&chat, 0)?;
@@ -2391,6 +2490,8 @@ impl Nucleo {
                     for (lid, pn) in &pares {
                         self.chats_sucios |= h.une(lid, pn)?;
                     }
+                    // Quizá era de alguien que puso un estado.
+                    self.estados_sucios |= !pares.is_empty();
                 }
                 self.chats_sucios |= self.resuelve()?;
                 self.pregunta_grupos(chats);
@@ -2467,6 +2568,7 @@ impl Nucleo {
     fn lote(&mut self, l: Lote) -> Db {
         let Some(h) = &mut self.h else { return Ok(()) };
         let (avance, a_pedido) = (l.avance, l.a_pedido);
+        let mut hay_estados = false;
         h.lote(|h| {
             for (lid, pn) in &l.alias {
                 h.une(lid, pn)?;
@@ -2491,6 +2593,7 @@ impl Nucleo {
                     }
                 }
             }
+            hay_estados = l.mensajes.iter().any(|m| m.chat == ESTADOS);
             for mut m in l.mensajes {
                 m.chat = h.canonico(&m.chat)?;
                 h.guarda(&m)?;
@@ -2504,6 +2607,7 @@ impl Nucleo {
             Ok(())
         })?;
         self.chats_sucios = true;
+        self.estados_sucios |= hay_estados;
         self.resuelve()?;
         self.manda_contactos()?;
         if a_pedido {
@@ -2714,6 +2818,7 @@ mod pruebas {
             foco: true,
             codigo_hasta: None,
             chats_sucios: false,
+            estados_sucios: false,
             contactos_sucios: false,
             bajadas: Arc::new(Semaphore::new(1)),
             fotos: Arc::new(Semaphore::new(1)),
@@ -2796,6 +2901,39 @@ mod pruebas {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn los_estados_llegan_se_ven_y_se_borran() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, _e) = nucleo(d.path()).await;
+        n.conectado.send_replace(false);
+        n.recibe(&llega(ESTADOS, ANA_LID, Some(ANA), false, "A", wa::Message::text("en la playa"))).await.unwrap();
+        n.recibe(&llega(ESTADOS, YO, None, true, "B", wa::Message::text("el mío"))).await.unwrap();
+        assert!(n.estados_sucios && !n.chats_sucios);
+        n.manda_estados().unwrap();
+        let ultimos = |rx: &std::sync::mpsc::Receiver<Evento>| rx.try_iter().filter_map(|e| if let Evento::Estados(v) = e { Some(v) } else { None }).last().unwrap();
+        let v = ultimos(&rx);
+        assert_eq!(v.iter().map(|m| (m.autor.as_str(), m.mio)).collect::<Vec<_>>(), [(ANA, false), (YO, true)]);
+        assert_eq!(v[0].caduca - v[0].hora, DURA_ESTADO);
+        n.orden(Orden::EstadoVisto { id: "A".into() }).unwrap();
+        n.manda_estados().unwrap();
+        assert_eq!(ultimos(&rx)[0].entrega, Entrega::Leido);
+        // Solo quien lo puso lo borra.
+        let borra = |id: &str| {
+            let mut k = wa::MessageKey::default();
+            k.id = Some(id.into());
+            let mut p = wa::message::ProtocolMessage::default();
+            p.key = MessageField::some(k);
+            p.r#type = Some(wa::message::protocol_message::Type::REVOKE);
+            let mut m = wa::Message::default();
+            m.protocol_message = MessageField::some(p);
+            m
+        };
+        n.recibe(&llega(ESTADOS, "573002@s.whatsapp.net", None, false, "X", borra("A"))).await.unwrap();
+        assert_eq!(n.h.as_ref().unwrap().estados(ahora()).unwrap().len(), 2);
+        n.recibe(&llega(ESTADOS, ANA, None, false, "Y", borra("A"))).await.unwrap();
+        assert_eq!(n.h.as_ref().unwrap().estados(ahora()).unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn sincroniza_el_historial_del_telefono() {
         let d = tempfile::tempdir().unwrap();
         let (mut n, rx, mut irx, _e) = nucleo(d.path()).await;
@@ -2828,6 +2966,18 @@ mod pruebas {
         conv(ANA_LID, Some(ANA), Some("Ana García"), 2, 1000);
         conv(GRUPO, None, Some("Los de siempre"), 0, 30);
         conv("status@broadcast", None, None, 0, 3);
+        // Los estados vienen aparte: uno vigente, uno vencido y uno sin autor.
+        for (id, hace, de) in [("E1", 60, Some(ANA_LID)), ("E2", DURA_ESTADO + 60, Some(ANA_LID)), ("E3", 60, None)] {
+            let mut k = wa::MessageKey::default();
+            k.id = Some(id.into());
+            k.remote_jid = Some(ESTADOS.into());
+            k.participant = de.map(Into::into);
+            let mut w = wa::WebMessageInfo::default();
+            w.key = MessageField::some(k);
+            w.message = MessageField::some(wa::Message::text("estado"));
+            w.message_timestamp = Some((ahora() - hace) as u64);
+            hs.status_v3_messages.push(w);
+        }
         hs.progress = Some(40);
         let crudo = hs.encode_to_vec();
         let mut z = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::fast());
@@ -2846,6 +2996,7 @@ mod pruebas {
         let ana = c.iter().find(|c| c.jid == ANA).unwrap();
         assert_eq!((ana.nombre.as_str(), ana.sin_leer), ("Ana García", 2));
         assert_eq!(h.pagina(ANA, None, 5000).unwrap().len(), 1000);
+        assert_eq!(h.estados(ahora()).unwrap().iter().map(|m| (m.id.as_str(), m.autor.as_str())).collect::<Vec<_>>(), [("E1", ANA)]);
         assert_eq!(h.mensaje(ANA, &format!("{ANA_LID}0")).unwrap().unwrap().entrega, Entrega::Leido);
         let g = c.iter().find(|c| c.grupo).unwrap();
         assert_eq!((g.de.as_str(), g.resumen.as_str()), ("Ana", "m29"));
