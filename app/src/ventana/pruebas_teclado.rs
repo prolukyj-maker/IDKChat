@@ -78,6 +78,57 @@ fn elige(h: &mut Banco, f: impl Fn(&Mensaje) -> bool) {
 }
 
 #[test]
+fn los_avisos_se_ajustan_con_teclas() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, GRUPO);
+    h.state_mut().aj.avisar = true;
+    let busca = |h: &mut Banco, q: &str| {
+        escribe(h, q);
+        t(h, Key::Enter);
+    };
+    let elegido = |h: &Banco| h.state().chats.iter().find(|c| c.jid == GRUPO).unwrap().interes;
+    // De qué avisa un chat.
+    tecla(&mut h, CTRL, Key::K);
+    busca(&mut h, "de que avisa");
+    captura(&mut h, "avisos-chat");
+    busca(&mut h, "solo");
+    hasta(&mut h, "se guarda", |v| v.chats.iter().any(|c| c.jid == GRUPO && c.interes == idkchat_motor::Interes::Menciones));
+    assert!(h.state().comandos.is_none() && elegido(&h) == idkchat_motor::Interes::Menciones);
+    // La página de las notificaciones.
+    tecla(&mut h, CTRL, Key::K);
+    busca(&mut h, "pausa, horario");
+    captura(&mut h, "avisos-pagina");
+    busca(&mut h, "pausa");
+    busca(&mut h, "15");
+    assert_eq!(h.state().aj.pausa, 900);
+    busca(&mut h, "horario");
+    escribe(&mut h, "22 y 7");
+    captura(&mut h, "avisos-horario-mal");
+    tecla(&mut h, CTRL, Key::A);
+    escribe(&mut h, "22:30 a 7");
+    captura(&mut h, "avisos-horario");
+    t(&mut h, Key::Enter);
+    assert_eq!(h.state().aj.horario, Some((1350, 420)));
+    busca(&mut h, "callar");
+    assert!(h.state().aj.callado().is_some() && h.state().comandos.is_some(), "se cambia sin salir de ahí");
+    t(&mut h, Key::Escape);
+    captura(&mut h, "avisos-callado");
+    tecla(&mut h, CTRL | Modifiers::SHIFT, Key::D);
+    assert!(h.state().aj.callado().is_none());
+    // Con la ventana delante, solo avisan los otros chats.
+    h.state_mut().aj.horario = None;
+    let nuevo = |chat: &str| Evento::Nuevo { chat: chat.into(), titulo: "T".into(), autor: String::new(), quien: "x".into(), texto: "hola".into(), nombra: vec![], por: Default::default(), interes: Default::default() };
+    let v = h.state_mut();
+    v.foco = true;
+    v.avisador.llega(&v.aj, nuevo(MORA), &v.nombres, &v.fotos);
+    assert_eq!(v.avisador.notifica.anotado.lock().unwrap().len(), 1);
+    // Abrirlo aquí lo quita.
+    assert!(v.avisador.notifica.puesto(MORA));
+    con_chat(&mut h, MORA);
+    hasta(&mut h, "se quita al leerlo", |v| !v.avisador.notifica.puesto(MORA));
+}
+
+#[test]
 fn las_menciones_se_leen() {
     const PANAS: &str = "1200000000000002@g.us";
     for modo in [Modo::Tinta, Modo::Papel] {

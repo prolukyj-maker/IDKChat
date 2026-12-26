@@ -280,6 +280,13 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
         for (k, t) in ["¿Estás?", "Es que <b>necesito</b> contarte algo"].into_iter().enumerate() {
             luego.push_back((en(ms + 300 * k as u64), Orden::Texto { chat: persona(3), texto: t.into(), cita: None, menciones: vec![] }));
         }
+        // Y un grupo que no para de hablar, con una mención en medio.
+        for k in 0..8u64 {
+            let (texto, menciones) = if k == 4 { (format!("¿y tú qué dices, @{}?", YO.split('@').next().unwrap_or_default()), vec![YO.to_owned()]) } else { (format!("mensaje {k} de muchos"), vec![]) };
+            luego.push_back((en(ms + 1000 + 200 * k), Orden::Texto { chat: PANAS.into(), texto, cita: None, menciones }));
+        }
+        // Lo del primero se lee en el teléfono.
+        luego.push_back((en(ms + 9000), Orden::Chat { chat: persona(3), cambio: Cambio::NoLeido(false) }));
     }
     loop {
         let o = match luego.front() {
@@ -293,6 +300,10 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                             d.mensaje(chat, &m.id);
                         }
                     }
+                    Orden::Chat { chat, cambio } => {
+                        let _ = d.h.aplica(chat, cambio);
+                        d.chats();
+                    }
                     Orden::Miembros { chat } => {
                         let _ = d.h.nombra(&lid(TARDE), "Tatiana (tarde)", Origen::Perfil);
                         d.nombra(&d.h.pagina(chat, None, 60).unwrap_or_default());
@@ -302,12 +313,25 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                         let nombre = d.h.nombre(chat).unwrap_or_default();
                         d.tx.manda(Evento::Escribiendo { chat: chat.clone(), autor: nombre, si: *si });
                     }
-                    Orden::Texto { chat, texto, .. } => {
-                        let quien = if chat == GRUPO { persona(3) } else { chat.clone() };
-                        let id = d.texto(chat, Some(&quien), ahora(), texto);
+                    Orden::Texto { chat, texto, menciones, .. } => {
+                        let grupo = chat.ends_with("@g.us");
+                        let quien = if grupo { persona(3) } else { chat.clone() };
+                        let id = d.pon(chat, Some(&quien), ahora(), Contenido { texto: texto.clone(), nombra: Some(menciones.clone()), ..Default::default() });
                         let _ = d.h.suma_sin_leer(chat);
                         d.mensaje(chat, &id);
-                        tx.manda(Evento::Nuevo { chat: chat.clone(), titulo: d.h.nombre(chat).unwrap_or_default(), autor: if chat == GRUPO { d.h.nombre(&quien).unwrap_or_default() } else { String::new() }, texto: texto.clone(), nombra: d.h.mensaje(chat, &id).ok().flatten().map(|m| m.nombra).unwrap_or_default() });
+                        let Ok(Some(m)) = d.h.mensaje(chat, &id) else { continue };
+                        if !d.h.silenciado(chat).unwrap_or(false) {
+                            tx.manda(Evento::Nuevo {
+                                chat: chat.clone(),
+                                titulo: d.h.nombre(chat).unwrap_or_default(),
+                                autor: if grupo { d.h.nombre(&quien).unwrap_or_default() } else { String::new() },
+                                quien,
+                                texto: texto.clone(),
+                                por: d.h.por(&m).unwrap_or_default(),
+                                interes: d.h.interes(chat).unwrap_or_default(),
+                                nombra: m.nombra,
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -390,6 +414,10 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 if let Cambio::Vaciar { hasta } | Cambio::Eliminar { hasta } = cambio {
                     tx.manda(Evento::Vaciado { chat, hasta, eliminado: matches!(cambio, Cambio::Eliminar { .. }) });
                 }
+                d.chats();
+            }
+            Orden::Interes { chat, interes } => {
+                let _ = d.h.pon_interes(&chat, interes);
                 d.chats();
             }
             Orden::Voz { chat, ruta, segundos, onda, .. } => {

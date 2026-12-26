@@ -27,6 +27,12 @@ pub(super) enum Pagina {
     Persona(String, String),
     Agregar(String),
     Renombrar(String),
+    /// De qué avisa ese chat.
+    Interes(String),
+    /// Cómo son las notificaciones, y dos de sus ajustes.
+    Avisos,
+    Pausa,
+    Horario,
     /// Los renglones de una lista de ese mensaje.
     Lista { id: String, hoja: usize, boton: usize },
 }
@@ -45,6 +51,9 @@ pub(super) enum Haz {
     ChatDe(String),
     Pagina(Pagina),
     Pregunta(Pregunta),
+    /// Segundos que calla un grupo después de avisar.
+    Pausa(u32),
+    Horario(Option<(u16, u16)>),
     Orden(Orden),
     Nada,
     /// Sobre el mensaje con ese identificador.
@@ -424,6 +433,14 @@ impl Ventana {
                 self.guarda_ajustes();
                 self.avisa(format!("Las notificaciones enseñan {}", self.aj.muestra.dicho()));
             }
+            Cosa::Avisos => self.abre_pagina(Pagina::Avisos),
+            Cosa::Callar => {
+                if !self.aj.avisar {
+                    return self.avisa("Las notificaciones ya están apagadas");
+                }
+                self.aj.calla();
+                self.avisa(self.aj.callado().map_or("Las notificaciones vuelven a avisar".into(), |h| format!("Callado hasta las {h}. Al terminar verás un solo resumen")));
+            }
             Cosa::OpcionesChat => match self.chat_en_mano() {
                 Some(j) => self.comandos = Some(Comandos::en(Pagina::Chat(j))),
                 None => self.avisa("Elige un chat primero"),
@@ -548,7 +565,7 @@ impl Ventana {
     pub(super) fn entradas(&self, p: &Comandos) -> Vec<Entrada> {
         let q = sin_tildes(p.buscar.trim());
         if let Some(mut v) = self.entradas_pagina(p) {
-            if !matches!(p.pagina, Pagina::Renombrar(_)) {
+            if !matches!(p.pagina, Pagina::Renombrar(_) | Pagina::Horario) {
                 v.retain(|e| coincide(&e.titulo, &q));
             }
             return v;
@@ -564,6 +581,7 @@ impl Ventana {
                     let si = match c {
                         Cosa::Avisar => sino(self.aj.avisar),
                         Cosa::Muestra => Some(self.aj.muestra.dicho()),
+                        Cosa::Callar => sino(self.aj.callado().is_some()),
                         Cosa::SegundoPlano => sino(self.aj.segundo_plano),
                         Cosa::InicioSolo => match crate::instancia::inicia_solo() {
                             None => continue,
@@ -625,7 +643,11 @@ impl Ventana {
             ui.spacing_mut().item_spacing.y = 0.0;
             if v.is_empty() {
                 ui.add_space(20.0);
-                let t = if let Pagina::Renombrar(_) = p.pagina { "Escribe el nombre nuevo" } else { "Nada con ese nombre" };
+                let t = match p.pagina {
+                    Pagina::Renombrar(_) => "Escribe el nombre nuevo",
+                    Pagina::Horario => "No se entiende. Prueba con «22:30 a 7»",
+                    _ => "Nada con ese nombre",
+                };
                 ui.vertical_centered(|ui| ui.label(egui::RichText::new(t).color(pal.tenue)));
                 ui.add_space(20.0);
             }
@@ -652,7 +674,12 @@ impl Ventana {
                 Haz::Nada => self.comandos = Some(p),
                 h => {
                     suelta_foco(ctx);
+                    // Los ajustes de los avisos se cambian sin salir de ahí.
+                    let sigue = p.pagina == Pagina::Avisos && matches!(h, Haz::Cosa(_));
                     self.haz_entrada(ctx, h);
+                    if sigue {
+                        self.comandos = Some(p);
+                    }
                 }
             }
         } else if cierra && !r.backdrop_response.clicked() && !p.atras.is_empty() {
@@ -699,6 +726,16 @@ impl Ventana {
             Haz::ChatDe(jid) => self.motor.manda(Orden::ChatDe { jid }),
             Haz::Pagina(p) => self.abre_pagina(p),
             Haz::Pregunta(p) => self.pregunta = Some(p),
+            Haz::Pausa(s) => {
+                self.aj.pausa = s;
+                self.guarda_ajustes();
+                self.abre_pagina(Pagina::Avisos);
+            }
+            Haz::Horario(h) => {
+                self.aj.horario = h;
+                self.guarda_ajustes();
+                self.abre_pagina(Pagina::Avisos);
+            }
             Haz::Orden(o) => {
                 self.enfocar = self.zona == Zona::Escribir;
                 self.motor.manda(o);

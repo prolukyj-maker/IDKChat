@@ -15,6 +15,8 @@ pub type Res<T> = rusqlite::Result<T>;
 /// Señales de `marcas`.
 pub const NO_LEIDO: &str = "no_leido";
 pub const FUERA: &str = "fuera";
+const SOLO_MENCIONES: &str = "solo_menciones";
+const SIN_AVISOS: &str = "sin_avisos";
 
 const ESQUEMA: &str = "
 CREATE TABLE IF NOT EXISTS mensajes(
@@ -56,6 +58,15 @@ CREATE TRIGGER IF NOT EXISTS menciones_elimina AFTER UPDATE OF tipo ON mensajes 
 CREATE TRIGGER IF NOT EXISTS menciones_muda AFTER UPDATE OF chat ON mensajes BEGIN UPDATE OR REPLACE menciones SET chat=new.chat WHERE chat=old.chat AND id=old.id; END;
 CREATE TABLE IF NOT EXISTS ajustes(clave TEXT PRIMARY KEY, valor TEXT NOT NULL) WITHOUT ROWID;
 ";
+
+/// Con las dos señales (al unir dos chats), gana la que menos calla.
+fn interes_de(menciones: bool, nada: bool) -> Interes {
+    match (menciones, nada) {
+        (true, _) => Interes::Menciones,
+        (_, true) => Interes::Nada,
+        _ => Interes::Todo,
+    }
+}
 
 /// De dónde salió un nombre: uno mejor reemplaza a uno peor.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -406,6 +417,29 @@ impl Historial {
     pub fn marcado(&self, chat: &str, que: &str) -> Res<bool> {
         self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM marcas WHERE chat=? AND que=?)")?.query_row([chat, que], |r| r.get(0))
     }
+    pub fn pon_interes(&self, chat: &str, i: Interes) -> Res<bool> {
+        Ok(self.pon_marca(chat, SOLO_MENCIONES, i == Interes::Menciones)? | self.pon_marca(chat, SIN_AVISOS, i == Interes::Nada)?)
+    }
+    pub fn interes(&self, chat: &str) -> Res<Interes> {
+        Ok(interes_de(self.marcado(chat, SOLO_MENCIONES)?, self.marcado(chat, SIN_AVISOS)?))
+    }
+    /// Por qué ese mensaje es para mí, si lo es.
+    pub fn por(&self, m: &Mensaje) -> Res<Por> {
+        if m.nombra.iter().any(|n| n.yo) {
+            return Ok(Por::Mencion);
+        }
+        if let Some(c) = &m.cita {
+            // El citado puede no estar aquí, o venir con mi otra identidad.
+            let mio = match self.mensaje(&m.chat, &c.id)? {
+                Some(x) => x.mio,
+                None => !self.yo.is_empty() && self.canonico(&c.autor)? == self.yo,
+            };
+            if mio {
+                return Ok(Por::Respuesta);
+            }
+        }
+        Ok(if m.a_todos { Por::Todos } else { Por::Nada })
+    }
     fn vacia(&self, chat: &str, hasta: i64, eliminar: bool) -> Res<Vec<PathBuf>> {
         let v = self
             .db
@@ -743,7 +777,8 @@ impl Historial {
     pub fn chats(&self) -> Res<Vec<Chat>> {
         let mut q = self.db.prepare_cached(
             "SELECT c.jid,c.hora,c.sin_leer,c.fijado,c.silenciado=1 OR c.silenciado>unixepoch(),c.archivado,n.nombre,m.texto,m.tipo,m.mio,m.entrega,m.autor,
-               EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='no_leido'), EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='fuera'), m.id
+               EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='no_leido'), EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='fuera'), m.id,
+               EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='solo_menciones'), EXISTS(SELECT 1 FROM marcas WHERE chat=c.jid AND que='sin_avisos')
              FROM chats c LEFT JOIN nombres n ON n.jid=c.jid
              LEFT JOIN mensajes m ON m.chat=c.jid AND m.id=(SELECT id FROM mensajes WHERE chat=c.jid ORDER BY hora DESC,id DESC LIMIT 1)
              WHERE c.hora>0 ORDER BY c.fijado DESC,c.hora DESC,c.jid",
@@ -771,6 +806,7 @@ impl Historial {
                         archivado: r.get(5)?,
                         marcado: r.get(12)?,
                         fuera: r.get(13)?,
+                        interes: interes_de(r.get(15)?, r.get(16)?),
                         resumen,
                         de: String::new(),
                         nombra: vec![],
@@ -1251,6 +1287,31 @@ mod pruebas {
         assert!(h.chats().unwrap().is_empty());
         h.guarda(&msj(ANA, "d", 40, "volví")).unwrap();
         assert_eq!(h.chats().unwrap().len(), 1);
+    }
+    #[test]
+    fn de_que_avisa_y_por_que() {
+        const G: &str = "1@g.us";
+        let h = Historial { yo: "573002@s.whatsapp.net".into(), ..Historial::en_memoria().unwrap() };
+        h.une("99000011122233@lid", "573002@s.whatsapp.net").unwrap();
+        h.guarda(&msj(G, "a", 10, "a")).unwrap();
+        for i in [Interes::Menciones, Interes::Nada, Interes::Todo] {
+            h.pon_interes(G, i).unwrap();
+            assert_eq!((h.interes(G).unwrap(), h.chats().unwrap()[0].interes), (i, i));
+            assert!(!h.pon_interes(G, i).unwrap(), "sin cambios no se redibuja nada");
+        }
+        h.guarda(&Nuevo { mio: true, ..msj(G, "mio", 11, "yo digo") }).unwrap();
+        let por = |id: &str, c: Contenido| {
+            h.guarda(&Nuevo { contenido: c, ..msj(G, id, 12, "") }).unwrap();
+            h.por(&h.mensaje(G, id).unwrap().unwrap()).unwrap()
+        };
+        let cita = |id: &str, autor: &str| Contenido { texto: "x".into(), cita: Some(Cita { id: id.into(), autor: autor.into(), ..Default::default() }), ..Default::default() };
+        assert_eq!(por("b", Contenido { texto: "nada".into(), ..Default::default() }), Por::Nada);
+        assert_eq!(por("c", Contenido { texto: "oye @99000011122233".into(), nombra: Some(vec!["99000011122233@lid".into()]), ..Default::default() }), Por::Mencion);
+        assert_eq!(por("d", Contenido { texto: "@todos".into(), nombra: Some(vec![]), a_todos: true, ..Default::default() }), Por::Todos);
+        assert_eq!(por("e", cita("mio", "raro@lid")), Por::Respuesta);
+        assert_eq!(por("f", cita("a", "573002@s.whatsapp.net")), Por::Nada, "manda el mensaje guardado, no lo que diga la cita");
+        assert_eq!(por("g", cita("viejo", "99000011122233@lid")), Por::Respuesta);
+        assert_eq!(por("h", cita("viejo", "98@lid")), Por::Nada);
     }
     #[test]
     fn senales_de_un_chat() {

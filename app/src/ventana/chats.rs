@@ -4,10 +4,35 @@
 use super::teclado::{Entrada, Haz, Pagina};
 use super::*;
 use idkchat_motor::especial::{Hace, Seccion};
-use idkchat_motor::{Cambio, CambioGrupo, Silencio};
+use crate::ajustes::{dice_horario, lee_horario};
+use crate::atajos::Cosa;
+use idkchat_motor::{Cambio, CambioGrupo, Interes, Silencio};
 
 /// WhatsApp no deja fijar más.
 const FIJADOS: usize = 3;
+
+/// Pausas que se ofrecen, en minutos.
+const PAUSAS: [u32; 7] = [0, 1, 2, 5, 15, 30, 60];
+
+fn dice_pausa(s: u32) -> String {
+    match s {
+        0 => "sin pausa".into(),
+        60 => "1 minuto".into(),
+        3600 => "1 hora".into(),
+        s if s % 60 != 0 => format!("{s} segundos"),
+        s => format!("{} minutos", s / 60),
+    }
+}
+fn ahora_si(si: bool) -> String {
+    if si { "ahora".into() } else { String::new() }
+}
+fn dice_interes(i: Interes) -> &'static str {
+    match i {
+        Interes::Todo => "Todo",
+        Interes::Menciones => "Solo menciones y respuestas",
+        Interes::Nada => "Nada",
+    }
+}
 
 fn e(titulo: impl Into<String>, haz: Haz) -> Entrada {
     Entrada { titulo: titulo.into(), al_lado: String::new(), haz }
@@ -43,6 +68,10 @@ impl Ventana {
             v.push(cambio("Silenciar 8 horas", Cambio::Silencio(Silencio::Hasta(t + 8 * 3600))));
             v.push(cambio("Silenciar una semana", Cambio::Silencio(Silencio::Hasta(t + 7 * 86400))));
             v.push(cambio("Silenciar siempre", Cambio::Silencio(Silencio::Siempre)));
+        }
+        // Callado del todo ya no hay de qué elegir.
+        if !c.silenciado {
+            v.push(Entrada { al_lado: dice_interes(c.interes).into(), ..e("De qué avisa…", Haz::Pagina(Pagina::Interes(jid.to_owned()))) });
         }
         v.push(if c.archivado { cambio("Sacar del archivo", Cambio::Archivado(false)) } else { cambio("Archivar", Cambio::Archivado(true)) });
         let chat = jid.to_owned();
@@ -131,6 +160,10 @@ impl Ventana {
             Pagina::Persona(g, q) => format!("Qué hacer con {}", self.persona(g, q).map(|p| p.nombre.clone()).unwrap_or_default()),
             Pagina::Agregar(_) => "A quién agregar".into(),
             Pagina::Renombrar(_) => "Nombre del grupo".into(),
+            Pagina::Interes(j) => format!("De qué avisa {}", self.nombre_de(j)),
+            Pagina::Avisos => "Notificaciones".into(),
+            Pagina::Pausa => "Cuánto calla un grupo después de avisar".into(),
+            Pagina::Horario => "Escribe el horario, por ejemplo «22:30 a 7»".into(),
             Pagina::Lista { id, hoja, boton } => self.lista_de(id, *hoja, *boton).map(|x| format!("{}: elige una", x.0)).unwrap_or_default(),
         }
     }
@@ -176,6 +209,37 @@ impl Ventana {
             Pagina::Todo | Pagina::Mensaje => return None,
             Pagina::Chat(j) => self.entradas_chat(j),
             Pagina::Grupo(chat) => self.entradas_grupo(chat),
+            Pagina::Interes(chat) => {
+                let ya = self.chats.iter().find(|c| c.jid == *chat).map(|c| c.interes);
+                [Interes::Todo, Interes::Menciones, Interes::Nada]
+                    .map(|i| Entrada { titulo: dice_interes(i).into(), al_lado: ahora_si(ya == Some(i)), haz: Haz::Orden(Orden::Interes { chat: chat.clone(), interes: i }) })
+                    .into()
+            }
+            Pagina::Avisos => {
+                let x = |titulo: &str, al_lado: String, haz: Haz| Entrada { titulo: titulo.into(), al_lado, haz };
+                let mut v = vec![x("Notificaciones", if self.aj.avisar { "sí" } else { "no" }.into(), Haz::Cosa(Cosa::Avisar))];
+                if self.aj.avisar {
+                    v.extend([
+                        x("Callar una hora", self.aj.callado().map_or("no".into(), |h| format!("hasta las {h}")), Haz::Cosa(Cosa::Callar)),
+                        x("Lo que enseñan", self.aj.muestra.dicho().into(), Haz::Cosa(Cosa::Muestra)),
+                        x("Pausa entre avisos de un grupo", dice_pausa(self.aj.pausa), Haz::Pagina(Pagina::Pausa)),
+                        x("No molestar por horario", self.aj.horario.map_or("no".into(), dice_horario), Haz::Pagina(Pagina::Horario)),
+                    ]);
+                }
+                v
+            }
+            Pagina::Pausa => PAUSAS.map(|m| Entrada { titulo: if m == 0 { "Sin pausa: avisa de cada mensaje".into() } else { dice_pausa(m * 60) }, al_lado: ahora_si(self.aj.pausa == m * 60), haz: Haz::Pausa(m * 60) }).into(),
+            Pagina::Horario => {
+                let q = c.buscar.trim();
+                let h = |h: (u16, u16)| Entrada { titulo: format!("No molestar {}", dice_horario(h)), al_lado: ahora_si(self.aj.horario == Some(h)), haz: Haz::Horario(Some(h)) };
+                if !q.is_empty() {
+                    return Some(lee_horario(q).map(h).into_iter().collect());
+                }
+                let mut v = vec![Entrada { titulo: "Sin horario".into(), al_lado: ahora_si(self.aj.horario.is_none()), haz: Haz::Horario(None) }];
+                let listos = [(22 * 60, 7 * 60), (23 * 60, 8 * 60), (0, 8 * 60)];
+                v.extend(self.aj.horario.filter(|x| !listos.contains(x)).into_iter().chain(listos).map(h));
+                v
+            }
             Pagina::Persona(chat, q) => self.entradas_persona(chat, q),
             Pagina::Agregar(chat) => {
                 let Some(g) = self.grupos.get(chat) else { return Some(vec![]) };

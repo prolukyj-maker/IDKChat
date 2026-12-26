@@ -21,6 +21,7 @@ mod instancia;
 mod notifica;
 mod paneles;
 mod portapapeles;
+mod reglas;
 mod responde;
 mod rich;
 mod sonido;
@@ -89,6 +90,9 @@ fn main() -> eframe::Result {
     let mut aj = ajustes::Ajustes::abre((!demo).then(|| datos.join("ventana.json")));
     // La demostración también deja probar una letra o una foto, sin guardarlas.
     aj.carpeta = Some(if demo { motor.carpeta_envios() } else { datos.clone() });
+    if demo && let Some(s) = std::env::var("IDKCHAT_PAUSA").ok().and_then(|v| v.parse().ok()) {
+        aj.pausa = s;
+    }
     let mut m = Memoria::nueva(motor, aj);
     m.bandeja = bandeja::Bandeja::nueva(m.buzon.clone());
     unica.atiende(m.buzon.clone());

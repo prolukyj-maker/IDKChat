@@ -5,7 +5,7 @@ use crate::bandeja::Bandeja;
 use crate::burbuja::{self, Accion, Contexto, Fila, Nombres, Oyendo, Sitio};
 use crate::fondo::{Memoria, Recado};
 use crate::imagenes::Imagenes;
-use crate::notifica::Notifica;
+use crate::notifica::Avisador;
 use crate::paneles::{Selector, aspa};
 use crate::responde::Recibido;
 use crate::portapapeles::{Pegado, Portapapeles};
@@ -143,7 +143,7 @@ pub struct Ventana {
     audio: Option<Audio>,
     gifs: HashMap<String, Video>,
     grabacion: Option<Grabacion>,
-    notifica: Notifica,
+    avisador: Avisador,
     sin_leer: u32,
     contactos: Vec<(String, String)>,
     /// Mensajes encontrados desde la lista de chats.
@@ -268,7 +268,7 @@ impl Ventana {
             audio: None,
             gifs: HashMap::new(),
             grabacion: None,
-            notifica: m.notifica,
+            avisador: m.avisador,
             sin_leer: 0,
             contactos: m.contactos,
             hallados: vec![],
@@ -384,14 +384,12 @@ impl Ventana {
                 }
                 Evento::Chats(c) => {
                     self.chats = c;
+                    self.avisador.leidos(&self.chats);
                     self.cuenta_sin_leer(ctx);
                 }
-                Evento::Nuevo { chat, titulo, autor, texto, nombra } => {
-                    if self.aj.avisar && !(self.foco && self.charla.jid == chat) {
-                        let foto = self.fotos.get(&chat).cloned();
-                        self.notifica.manda(&self.aj, Recibido { chat, titulo, texto: Nombres(&self.nombres).aviso(&autor, &texto, &nombra) }, foto);
-                    }
-                }
+                // Lo que se está viendo no necesita aviso.
+                Evento::Nuevo { chat, .. } if self.foco && self.charla.jid == chat => {}
+                e @ Evento::Nuevo { .. } => self.avisador.llega(&self.aj, e, &self.nombres, &self.fotos),
                 Evento::Contactos(v) => self.contactos = v,
                 Evento::Stickers(v) => self.selector.stickers = v,
                 Evento::Miembros { chat, quienes } => {
@@ -526,6 +524,7 @@ impl Ventana {
                     self.aj.avisar = !self.aj.avisar;
                     self.guarda_ajustes();
                 }
+                Recado::Calla => self.aj.calla(),
                 Recado::Salir => self.sal(ctx),
                 Recado::Leido(chat) => self.motor.manda(Orden::Leido { chat }),
                 // Con la ventana abierta, el mejor sitio para responder es el chat.
@@ -539,7 +538,10 @@ impl Ventana {
                 }
             }
         }
-        self.bandeja.pon(&self.chats, self.aj.avisar);
+        if let Some(d) = self.avisador.al_dia(&self.aj, &self.fotos) {
+            ctx.request_repaint_after(d);
+        }
+        self.bandeja.pon(&self.chats, &self.aj);
     }
 
     /// Cierra el programa del todo.
@@ -612,6 +614,7 @@ impl Ventana {
     }
 
     fn abre_chat(&mut self, jid: &str) {
+        self.avisador.visto(jid);
         if self.charla.jid == jid {
             self.enfocar = true;
             return;
@@ -720,8 +723,14 @@ impl Ventana {
                 self.guarda_ajustes();
                 ui.close();
             }
-            if ui.add(b(&format!("Los avisos enseñan: {}", self.aj.muestra.dicho()))).clicked() {
-                self.pide(ui.ctx(), crate::atajos::Cosa::Muestra);
+            let callar = self.aj.callado().map_or("Callar una hora".into(), |h| format!("Callado hasta las {h}"));
+            if self.aj.avisar && ui.add(b(&callar)).clicked() {
+                self.pide(ui.ctx(), crate::atajos::Cosa::Callar);
+                ui.close();
+            }
+            if ui.add(b("Pausa, horario y contenido…")).clicked() {
+                self.pide(ui.ctx(), crate::atajos::Cosa::Avisos);
+                ui.close();
             }
             if ui.add(b(if self.aj.segundo_plano { "Seguir al cerrar: sí" } else { "Seguir al cerrar: no" })).clicked() {
                 self.pide(ui.ctx(), crate::atajos::Cosa::SegundoPlano);
@@ -1769,7 +1778,7 @@ impl eframe::App for Ventana {
             aj: std::mem::take(&mut self.aj),
             buzon: self.buzon.clone(),
             recados: std::mem::replace(&mut self.recados, std::sync::mpsc::channel().1),
-            notifica: self.notifica.clone(),
+            avisador: std::mem::replace(&mut self.avisador, Avisador::nuevo(self.buzon.clone())),
             bandeja: std::mem::replace(&mut self.bandeja, Bandeja::ninguna()),
             conexion: self.conexion.clone(),
             yo: self.yo.take().map(|y| y.nombre),
@@ -1788,9 +1797,21 @@ impl eframe::App for Ventana {
         if m.sigue() && !m.aj.explicado {
             m.aj.explicado = true;
             m.aj.guarda();
-            m.notifica.dice("IDKChat sigue abierto", "Te avisará de lo que llegue. Vuelve a abrirlo desde la bandeja o el menú; para cerrarlo del todo, elige Salir.");
+            m.avisador.notifica.dice("IDKChat sigue abierto", "Te avisará de lo que llegue. Vuelve a abrirlo desde la bandeja o el menú; para cerrarlo del todo, elige Salir.");
         }
         *self.casa.borrow_mut() = Some(m);
+    }
+    /// También corre con la ventana en otro escritorio o minimizada, cuando no
+    /// se dibuja: si no, nadie avisaría de lo que llega.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // Lo que se escucha depende de si se está viendo. Sin dibujar, solo
+        // esto dice la verdad sobre el foco.
+        let foco = ctx.input(|i| i.viewport().focused.unwrap_or(i.focused) && !i.viewport().occluded.unwrap_or(false) && !i.viewport().minimized.unwrap_or(false));
+        if foco != self.foco {
+            self.foco = foco;
+            self.motor.manda(Orden::Foco(foco));
+        }
+        self.escucha(ctx);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -1799,13 +1820,7 @@ impl eframe::App for Ventana {
         let antes = self.foco_antes;
         let habia_menu = self.habia_menu || self.tapado() || self.en_chat.is_some();
         self.imagenes.atiende(&ctx);
-        self.escucha(&ctx);
         self.sigue_audio(&ctx);
-        let foco = ctx.input(|i| i.focused);
-        if foco != self.foco {
-            self.foco = foco;
-            self.motor.manda(Orden::Foco(foco));
-        }
         let r = ui.max_rect();
         if matches!(self.conexion, Conexion::SinVincular { .. }) || (self.yo.is_none() && self.chats.is_empty()) {
             self.vincular(ui, r);

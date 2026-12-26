@@ -69,6 +69,8 @@ cosas! {
     Importar "aspecto_importa" "Importar un aspecto" General [];
     Avisar "avisar" "Activar o apagar las notificaciones" General [];
     Muestra "aviso_muestra" "Lo que enseñan las notificaciones" General [];
+    Avisos "avisos" "Notificaciones: pausa, horario y contenido" General [];
+    Callar "callar" "Callar las notificaciones una hora" General ["Ctrl+Shift+D"];
     Desvincular "desvincular" "Desvincular este equipo" General [];
     SegundoPlano "segundo_plano" "Seguir recibiendo al cerrar la ventana" General [];
     InicioSolo "inicio_solo" "Iniciar con el sistema" General [];

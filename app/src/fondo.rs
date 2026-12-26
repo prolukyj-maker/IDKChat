@@ -6,15 +6,15 @@
 
 use crate::ajustes::Ajustes;
 use crate::bandeja::Bandeja;
-use crate::burbuja::Nombres;
-use crate::notifica::Notifica;
+use crate::notifica::Avisador;
 use crate::responde::Recibido;
 use idkchat_motor::{Chat, Conexion, Entrega, Evento, Motor, Orden};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Lo que llega de fuera de la ventana: la bandeja, un aviso u otra copia del
 /// programa que se intentó abrir.
@@ -26,6 +26,8 @@ pub enum Recado {
     Responde(Recibido),
     Leido(String),
     CambiaAvisos,
+    /// Callar una hora, o dejar de callar.
+    Calla,
     Salir,
     /// Solo para despertar: el motor tiene algo.
     Motor,
@@ -62,7 +64,7 @@ pub struct Memoria {
     pub aj: Ajustes,
     pub buzon: Buzon,
     pub recados: Receiver<Recado>,
-    pub notifica: Notifica,
+    pub avisador: Avisador,
     pub bandeja: Bandeja,
     pub conexion: Conexion,
     /// Nombre de la cuenta, si ya se sabe.
@@ -88,7 +90,7 @@ impl Memoria {
             motor: Rc::new(motor),
             aj,
             recados,
-            notifica: Notifica::nuevo(buzon.clone()),
+            avisador: Avisador::nuevo(buzon.clone()),
             bandeja: Bandeja::ninguna(),
             buzon,
             conexion: Conexion::Iniciando,
@@ -125,21 +127,29 @@ impl Memoria {
             let _ = tx.send(Recado::Motor);
         }));
         self.motor.manda(Orden::Foco(false));
-        // Lo que llegó mientras se cerraba la ventana.
-        self.escucha();
         loop {
-            self.bandeja.pon(&self.chats, self.aj.avisar);
-            match self.recados.recv() {
-                Ok(Recado::Motor) => self.escucha(),
-                Ok(Recado::Abrir) => return Sigue::Ventana,
-                Ok(Recado::Chat(j)) => {
+            let duerme = self.escucha();
+            self.bandeja.pon(&self.chats, &self.aj);
+            // Solo hay hora de despertar si se juntó algo para un resumen.
+            let r = match duerme {
+                Some(d) => match self.recados.recv_timeout(d) {
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    r => r.ok(),
+                },
+                None => self.recados.recv().ok(),
+            };
+            match r {
+                Some(Recado::Motor) => {}
+                Some(Recado::Abrir) => return Sigue::Ventana,
+                Some(Recado::Chat(j)) => {
                     self.abierto = j;
                     return Sigue::Ventana;
                 }
-                Ok(Recado::Responde(r)) => return Sigue::Responde(r),
-                Ok(Recado::Leido(chat)) => self.motor.manda(Orden::Leido { chat }),
-                Ok(Recado::CambiaAvisos) => self.cambia_avisos(),
-                Ok(Recado::Salir) | Err(_) => return Sigue::Salir,
+                Some(Recado::Responde(r)) => return Sigue::Responde(r),
+                Some(Recado::Leido(chat)) => self.motor.manda(Orden::Leido { chat }),
+                Some(Recado::CambiaAvisos) => self.cambia_avisos(),
+                Some(Recado::Calla) => self.aj.calla(),
+                Some(Recado::Salir) | None => return Sigue::Salir,
             }
         }
     }
@@ -149,10 +159,13 @@ impl Memoria {
         self.aj.guarda();
     }
 
-    pub fn escucha(&mut self) {
+    /// Atiende lo que haya y dice cuánto se puede dormir, si hay algo
+    /// pendiente de enseñar.
+    pub fn escucha(&mut self) -> Option<Duration> {
         while let Some(e) = self.motor.siguiente() {
             self.atiende(e);
         }
+        self.avisador.al_dia(&self.aj, &self.fotos)
     }
 
     fn atiende(&mut self, e: Evento) {
@@ -160,7 +173,7 @@ impl Memoria {
             Evento::Conexion(c) => {
                 if matches!(c, Conexion::SinVincular { .. }) && !matches!(self.conexion, Conexion::SinVincular { .. }) {
                     if self.yo.take().is_some() {
-                        self.notifica.dice("IDKChat se desvinculó", "Ábrelo para volver a vincularlo.");
+                        self.avisador.notifica.dice("IDKChat se desvinculó", "Ábrelo para volver a vincularlo.");
                     }
                     self.chats.clear();
                     self.abierto.clear();
@@ -174,13 +187,13 @@ impl Memoria {
                 self.yo = Some(nombre);
                 self.motor.manda(Orden::Stickers);
             }
-            Evento::Chats(c) => self.chats = c,
-            Evento::Nuevo { chat, titulo, autor, texto, nombra } if self.aj.avisar => {
-                let foto = self.fotos.get(&chat).cloned();
-                self.notifica.manda(&self.aj, Recibido { chat, titulo, texto: Nombres(&self.nombres).aviso(&autor, &texto, &nombra) }, foto);
+            Evento::Chats(c) => {
+                self.chats = c;
+                self.avisador.leidos(&self.chats);
             }
+            e @ Evento::Nuevo { .. } => self.avisador.llega(&self.aj, e, &self.nombres, &self.fotos),
             // Se respondió desde un aviso y no hay ventana donde verlo.
-            Evento::Mensaje(m) if m.mio && m.entrega == Entrega::Fallo => self.notifica.dice("Tu mensaje no se envió", "Abre IDKChat para volver a intentarlo."),
+            Evento::Mensaje(m) if m.mio && m.entrega == Entrega::Fallo => self.avisador.notifica.dice("Tu mensaje no se envió", "Abre IDKChat para volver a intentarlo."),
             // Se cerró la ventana antes de que llegara: nadie la va a ver.
             Evento::UnaVez { archivo, .. } => {
                 let _ = std::fs::remove_file(archivo);
@@ -200,7 +213,6 @@ impl Memoria {
 #[cfg(test)]
 mod pruebas {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn sin_ventana_sigue_recibiendo_y_despierta() {
@@ -227,7 +239,7 @@ mod pruebas {
         assert!(m.aj.avisar && m.sigue());
         // Responder y marcar leído desde un aviso.
         let con = m.chats.iter().find(|c| c.sin_leer > 0).expect("la demostración trae sin leer").jid.clone();
-        let r = Recibido { chat: con.clone(), titulo: "Ana".into(), texto: "hola".into() };
+        let r = Recibido { chat: con.clone(), titulo: "Ana".into(), texto: "hola".into(), ..Default::default() };
         m.buzon.manda(Recado::Leido(con.clone()));
         m.buzon.manda(Recado::Responde(r.clone()));
         assert_eq!(m.espera(), Sigue::Responde(r));
@@ -241,6 +253,57 @@ mod pruebas {
         assert!(m.chats.iter().any(|c| c.jid == con && c.sin_leer == 0));
         m.buzon.manda(Recado::Salir);
         assert_eq!(m.espera(), Sigue::Salir);
+    }
+
+    #[test]
+    fn los_avisos_se_juntan_y_se_quitan_al_leer() {
+        use idkchat_motor::{Interes, Por};
+        const G: &str = "1200000000000002@g.us";
+        let mut m = Memoria::nueva(Motor::demo(), Ajustes::default());
+        m.aj.pausa = 1;
+        let nuevo = |t: &str, por| Evento::Nuevo { chat: G.into(), titulo: "Los Panas".into(), autor: "Beto".into(), quien: "beto".into(), texto: t.into(), nombra: vec![], por, interes: Interes::Todo };
+        let vistos = |m: &Memoria| std::mem::take(&mut *m.avisador.notifica.anotado.lock().unwrap());
+        m.atiende(nuevo("uno", Por::Nada));
+        for i in 0..20 {
+            m.atiende(nuevo(&format!("n{i}"), Por::Nada));
+        }
+        m.atiende(nuevo("oye tú", Por::Mencion));
+        assert_eq!(vistos(&m), [("Los Panas".to_owned(), "Beto: uno".to_owned()), ("Los Panas".into(), "Beto: oye tú".into())]);
+        // Dormido y sin ventana, despierta solo para el resumen.
+        let despierta = |m: &Memoria, ms| {
+            let b = m.buzon.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(ms));
+                b.manda(Recado::Abrir);
+            })
+        };
+        let h = despierta(&m, 1900);
+        assert_eq!(m.espera(), Sigue::Ventana);
+        h.join().unwrap();
+        assert_eq!(vistos(&m), [("20 mensajes en Los Panas".to_owned(), "Beto: n19".to_owned())]);
+        // Leerlo, aquí o en el teléfono, lo quita y reinicia la pausa.
+        let leido = Chat { jid: G.into(), ..Default::default() };
+        m.atiende(nuevo("otro", Por::Nada));
+        m.atiende(Evento::Chats(vec![Chat { sin_leer: 3, ..leido.clone() }]));
+        assert!(m.avisador.notifica.puesto(G), "sin leer se queda");
+        m.atiende(Evento::Chats(vec![leido]));
+        assert!(!m.avisador.notifica.puesto(G));
+        m.atiende(nuevo("y otro", Por::Nada));
+        assert!(m.avisador.notifica.puesto(G));
+        // Callado no sale nada; al quitarlo, un solo resumen.
+        vistos(&m);
+        m.aj.calla();
+        for c in ["a", "b"] {
+            m.atiende(Evento::Nuevo { chat: c.into(), titulo: c.into(), autor: String::new(), quien: c.into(), texto: "hola".into(), nombra: vec![], por: Por::Nada, interes: Interes::Todo });
+        }
+        assert!(m.escucha().is_some_and(|d| d > Duration::from_secs(3500)) && vistos(&m).is_empty());
+        m.aj.calla();
+        m.escucha();
+        assert_eq!(vistos(&m), [("2 mensajes en 2 chats".to_owned(), "a (1)\nb (1)".to_owned())]);
+        // Apagados, ni se juntan.
+        m.aj.avisar = false;
+        m.atiende(nuevo("nada", Por::Mencion));
+        assert!(m.escucha().is_none() && vistos(&m).is_empty());
     }
 
     #[test]

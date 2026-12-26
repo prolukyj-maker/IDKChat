@@ -30,6 +30,8 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 raw-window-handle = "0.6"
 rustix = { version = "1", features = ["event", "std"] }
 notify-rust = "4"
+# La misma que ya usa notify-rust, para quitar un aviso que se leyó.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
 
 [dev-dependencies]

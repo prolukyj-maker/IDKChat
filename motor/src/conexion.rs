@@ -951,6 +951,7 @@ impl Nucleo {
             Orden::FotoGrande { jid } => self.pide_foto(jid, true)?,
             Orden::Leido { chat } => self.leido(chat)?,
             Orden::Chat { chat, cambio } => self.cambia(chat, cambio)?,
+            Orden::Interes { chat, interes } => self.chats_sucios |= h.pon_interes(&chat, interes)?,
             Orden::Pulsar { chat, id, hoja, boton, fila } => self.pulsa(chat, id, hoja, boton, fila)?,
             Orden::Votar { chat, id, opciones } => self.vota(chat, id, opciones)?,
             Orden::Html { chat, id } => {
@@ -1979,7 +1980,7 @@ impl Nucleo {
         let Some(m) = h.mensaje(chat, id)? else { return Ok(()) };
         let texto = if m.texto.is_empty() { m.tipo.resumen().to_owned() } else { recorta(&m.texto, 220) };
         let autor = if chat.ends_with("@g.us") { h.visible(&m.autor)?.unwrap_or_else(|| ANONIMO.into()) } else { String::new() };
-        self.tx.manda(Evento::Nuevo { chat: chat.to_owned(), titulo: h.nombre(chat)?, autor, texto, nombra: m.nombra });
+        self.tx.manda(Evento::Nuevo { chat: chat.to_owned(), titulo: h.nombre(chat)?, autor, quien: h.canonico(&m.autor)?, texto, por: h.por(&m)?, interes: h.interes(chat)?, nombra: m.nombra });
         Ok(())
     }
 

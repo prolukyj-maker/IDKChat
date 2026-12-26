@@ -2227,6 +2227,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "webp-animation",
+ "zbus 5.19.0",
 ]
 
 [[package]]

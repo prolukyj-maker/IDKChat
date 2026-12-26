@@ -15,11 +15,14 @@ use std::sync::Arc;
 pub const TAM: [f32; 2] = [440.0, 250.0];
 
 /// A quién y qué se le responde.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Recibido {
     pub chat: String,
     pub titulo: String,
     pub texto: String,
+    /// Cuántos mensajes resume, y cuántos de ellos eran para mí.
+    pub cuantos: u32,
+    pub tuyos: u32,
 }
 
 pub struct Responde {
@@ -61,24 +64,31 @@ impl eframe::App for Responde {
             *self.casa.borrow_mut() = Some(m);
         }
     }
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    /// Corre aunque la ventanita no se esté viendo.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let Some(m) = &mut self.m else { return };
-        m.escucha();
+        if let Some(d) = m.escucha() {
+            ctx.request_repaint_after(d);
+        }
         // Si piden otra cosa mientras tanto, la atiende quien espera detrás.
         if let Ok(r) = m.recados.try_recv() {
             match r {
                 Recado::Motor => {}
                 Recado::CambiaAvisos => m.cambia_avisos(),
+                Recado::Calla => m.aj.calla(),
                 Recado::Leido(chat) => m.motor.manda(Orden::Leido { chat }),
                 r => {
                     m.buzon.manda(r);
-                    self.cierra(&ctx);
+                    self.cierra(ctx);
                     return;
                 }
             }
             ctx.request_repaint();
         }
+    }
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let Some(m) = &mut self.m else { return };
         let pal = m.aj.paleta();
         ui.painter().rect_filled(ui.max_rect(), 0, pal.panel);
         let (mut envia, mut abre) = (false, false);
@@ -151,7 +161,7 @@ mod pruebas {
         let mut h = Harness::builder().with_size(TAM).build_eframe(move |cc| {
             let mut m = Memoria::nueva(Motor::demo(), Default::default());
             (m.aj.avisar, m.aj.modo) = (false, modo);
-            Responde::nueva(cc, m, c, Recibido { chat: MORA.into(), titulo: "Mora".into(), texto: "¿Vienes al mirador? Llevo la cámara, las luces y algo de comer, pero falta quien cargue el trípode hasta arriba".into() })
+            Responde::nueva(cc, m, c, Recibido { chat: MORA.into(), titulo: "Mora".into(), texto: "¿Vienes al mirador? Llevo la cámara, las luces y algo de comer, pero falta quien cargue el trípode hasta arriba".into(), cuantos: 1, tuyos: 0 })
         });
         h.run_steps(4);
         (h, casa)

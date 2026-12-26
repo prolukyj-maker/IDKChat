@@ -2,6 +2,7 @@
 
 use crate::aspecto::{Aspecto, Letra};
 use crate::atajos::Atajos;
+use crate::reglas::{Ahora, Gustos};
 use crate::tema::{Modo, Paleta};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -29,6 +30,43 @@ impl Muestra {
     }
 }
 
+/// Dos horas distintas del día, en minutos.
+fn horario(v: &Value) -> Option<(u16, u16)> {
+    let (a, b) = (v[0].as_u64()?, v[1].as_u64()?);
+    (a < 1440 && b < 1440 && a != b).then_some((a as u16, b as u16))
+}
+
+/// Lee «22:30 a 7», «de 22 a 7:15» o «10 pm - 7 am».
+pub fn lee_horario(t: &str) -> Option<(u16, u16)> {
+    let t = t.to_lowercase().replace([' ', '.'], "");
+    let t = t.strip_prefix("de").unwrap_or(&t);
+    let hora = |t: &str| {
+        let t = t.strip_prefix("las").unwrap_or(t);
+        let (t, tarde) = match (t.strip_suffix("am"), t.strip_suffix("pm")) {
+            (Some(t), _) => (t, Some(0)),
+            (_, Some(t)) => (t, Some(12)),
+            _ => (t, None),
+        };
+        let (h, m) = t.split_once(':').unwrap_or((t, "0"));
+        let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
+        let h = match tarde {
+            Some(x) if (1..=12).contains(&h) => h % 12 + x,
+            Some(_) => return None,
+            None => h % 24 + if h > 24 { 24 } else { 0 },
+        };
+        (h < 24 && m < 60).then_some(h * 60 + m)
+    };
+    // La «a» de «a las» no es la de «am».
+    (1..t.len()).filter(|i| t.is_char_boundary(*i)).find_map(|i| {
+        let resto = t[i..].strip_prefix(['a', '-', '–'])?;
+        let (a, b) = (hora(&t[..i])?, hora(resto)?);
+        (a != b).then_some((a, b))
+    })
+}
+pub fn dice_horario((a, b): (u16, u16)) -> String {
+    format!("de {}:{:02} a {}:{:02}", a / 60, a % 60, b / 60, b % 60)
+}
+
 pub struct Ajustes {
     /// Dónde se guardan; la demostración no guarda nada.
     pub archivo: Option<PathBuf>,
@@ -38,6 +76,12 @@ pub struct Ajustes {
     pub aspecto: Aspecto,
     pub avisar: bool,
     pub muestra: Muestra,
+    /// Segundos que calla un grupo después de avisar; 0, nunca.
+    pub pausa: u32,
+    /// Cuándo no molestar: (desde, hasta) en minutos del día.
+    pub horario: Option<(u16, u16)>,
+    /// Hasta qué hora Unix se pidió silencio.
+    pub callado_hasta: i64,
     /// Velocidad de las notas de voz.
     pub vel: f32,
     /// Emojis usados hace poco.
@@ -75,6 +119,9 @@ impl Ajustes {
             aspecto: Aspecto::de(&v["aspecto"]),
             avisar: v["avisar"].as_bool().unwrap_or(true),
             muestra: Muestra::de(&v["aviso_muestra"]),
+            pausa: v["aviso_pausa"].as_u64().map_or(300, |p| p.min(86_400) as u32),
+            horario: horario(&v["aviso_horario"]),
+            callado_hasta: v["aviso_callado"].as_i64().unwrap_or(0),
             vel: v["velocidad"].as_f64().map(|v| v as f32).filter(|v| [1.0, 1.5, 2.0].contains(v)).unwrap_or(1.0),
             emojis: v["emojis"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
             atajos: Atajos::de(&v["atajos"]),
@@ -89,12 +136,29 @@ impl Ajustes {
             "aspecto": self.aspecto.guarda(),
             "avisar": self.avisar,
             "aviso_muestra": self.muestra.clave(),
+            "aviso_pausa": self.pausa,
+            "aviso_horario": self.horario,
+            "aviso_callado": self.callado_hasta,
             "velocidad": self.vel,
             "emojis": self.emojis,
             "atajos": self.atajos.guarda(),
             "segundo_plano": self.segundo_plano,
             "explicado": self.explicado,
         })
+    }
+
+    /// Lo que las reglas de los avisos necesitan saber.
+    pub fn gustos(&self) -> Gustos {
+        Gustos { pausa: self.pausa as i64, horario: self.horario, callado_hasta: self.callado_hasta }
+    }
+    /// Hasta qué hora se pidió silencio, si sigue.
+    pub fn callado(&self) -> Option<String> {
+        (self.callado_hasta > Ahora::ya().unix).then(|| crate::burbuja::hora_corta(self.callado_hasta))
+    }
+    /// Calla una hora; si ya estaba callado, vuelve a avisar.
+    pub fn calla(&mut self) {
+        self.callado_hasta = if self.callado().is_some() { 0 } else { Ahora::ya().unix + 3600 };
+        self.guarda();
     }
 
     pub fn paleta(&self) -> Paleta {
@@ -130,6 +194,20 @@ mod pruebas {
     use crate::atajos::{Combo, Cosa};
 
     #[test]
+    fn el_horario_se_escribe_como_sea() {
+        for t in ["22 a 7", "22:00-7:00", "de 22 a 7", "De las 22:00 a las 7:00", "10pm a 7am", "10 p.m. a 7 a.m."] {
+            assert_eq!(lee_horario(t), Some((1320, 420)), "{t}");
+        }
+        assert_eq!(lee_horario("23:45 a 24"), Some((1425, 0)));
+        assert_eq!(lee_horario("12am a 12pm"), Some((0, 720)));
+        for t in ["", "22", "a", "22 a 22", "25 a 7", "22:70 a 7", "13pm a 7", "ñ a é"] {
+            assert_eq!(lee_horario(t), None, "{t}");
+        }
+        assert_eq!(dice_horario((1320, 425)), "de 22:00 a 7:05");
+        assert_eq!(horario(&json!([1320, 9999])), None);
+    }
+
+    #[test]
     fn van_y_vuelven() {
         let d = tempfile::tempdir().unwrap();
         let r = d.path().join("ventana.json");
@@ -143,6 +221,10 @@ mod pruebas {
         a.aspecto.tam = 18.0;
         a.muestra = a.muestra.siguiente();
         assert_eq!(a.muestra, Muestra::Nombre);
+        assert_eq!((a.pausa, a.horario, a.callado()), (300, None, None));
+        (a.pausa, a.horario) = (0, Some((1320, 420)));
+        a.calla();
+        assert!(a.callado().is_some());
         a.atajos.pon(Cosa::Tema, Combo::lee("Ctrl+T").unwrap()).unwrap();
         a.guarda();
         let b = Ajustes::abre(Some(r.clone()));

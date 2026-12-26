@@ -2,6 +2,7 @@
 //! escritorio no tiene bandeja, el programa funciona igual y se vuelve a
 //! mostrar abriéndolo otra vez.
 
+use crate::ajustes::Ajustes;
 use idkchat_motor::Chat;
 
 /// Mensajes sin leer que cuentan: ni silenciados ni archivados.
@@ -24,6 +25,8 @@ mod linux {
         buzon: Buzon,
         sin_leer: u32,
         avisar: bool,
+        /// «15:30», si se pidió silencio hasta esa hora.
+        callado: String,
         limpio: Vec<ksni::Icon>,
         con_marca: Vec<ksni::Icon>,
     }
@@ -57,6 +60,14 @@ mod linux {
             vec![
                 op("Abrir IDKChat", Recado::Abrir),
                 CheckmarkItem { label: "Notificaciones".into(), checked: self.avisar, activate: Box::new(|t: &mut Self, _| t.buzon.manda(Recado::CambiaAvisos)), ..Default::default() }.into(),
+                CheckmarkItem {
+                    label: if self.callado.is_empty() { "Callar una hora".into() } else { format!("Callado hasta las {}", self.callado) },
+                    enabled: self.avisar,
+                    checked: !self.callado.is_empty(),
+                    activate: Box::new(|t: &mut Self, _| t.buzon.manda(Recado::Calla)),
+                    ..Default::default()
+                }
+                .into(),
                 ksni::MenuItem::Separator,
                 op("Salir", Recado::Salir),
             ]
@@ -65,7 +76,7 @@ mod linux {
 
     pub struct Bandeja {
         icono: Arc<OnceLock<Handle<Icono>>>,
-        puesto: Option<(u32, bool)>,
+        puesto: Option<(u32, bool, String)>,
     }
 
     impl Bandeja {
@@ -77,7 +88,7 @@ mod linux {
             let icono: Arc<OnceLock<_>> = Default::default();
             let i = icono.clone();
             std::thread::spawn(move || {
-                let t = Icono { buzon: buzon.clone(), sin_leer: 0, avisar: true, limpio: dibujos(false), con_marca: dibujos(true) };
+                let t = Icono { buzon: buzon.clone(), sin_leer: 0, avisar: true, callado: String::new(), limpio: dibujos(false), con_marca: dibujos(true) };
                 // Aunque la barra no haya arrancado todavía, aparece cuando arranque.
                 match t.assume_sni_available(true).spawn() {
                     Ok(h) => {
@@ -90,12 +101,12 @@ mod linux {
             });
             Bandeja { icono, puesto: None }
         }
-        pub fn pon(&mut self, chats: &[Chat], avisar: bool) {
-            let ya = (sin_leer(chats), avisar);
-            if self.puesto != Some(ya)
+        pub fn pon(&mut self, chats: &[Chat], aj: &Ajustes) {
+            let ya = (sin_leer(chats), aj.avisar, aj.callado().unwrap_or_default());
+            if self.puesto.as_ref() != Some(&ya)
                 && let Some(h) = self.icono.get()
             {
-                h.update(|t| (t.sin_leer, t.avisar) = ya);
+                h.update(|t| (t.sin_leer, t.avisar, t.callado) = ya.clone());
                 self.puesto = Some(ya);
             }
         }
@@ -148,5 +159,5 @@ impl Bandeja {
     pub fn nueva(_: crate::fondo::Buzon) -> Self {
         Bandeja
     }
-    pub fn pon(&mut self, _: &[Chat], _: bool) {}
+    pub fn pon(&mut self, _: &[Chat], _: &Ajustes) {}
 }

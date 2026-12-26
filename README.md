@@ -50,6 +50,12 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 - **Notificaciones** del escritorio; al tocar una se abre su chat. «Responder»
   abre una ventanita para contestar sin abrir todo, y «Marcar leído» hace eso.
   En el menú se elige si enseñan el mensaje, solo de quién es o nada.
+- **Avisos sin spam:** un grupo avisa una vez, calla 5 minutos y al final dice
+  cuántos llegaron. Si te nombran o te responden avisa igual, con un límite para
+  que nadie abuse. En el menú, «Pausa, horario y contenido» cambia la pausa y
+  pone un horario para no molestar; Ctrl+Mayús+D o la bandeja callan una hora.
+  Al terminar hay un solo resumen. Leer el chat, aquí o en el teléfono, quita su
+  aviso. En las opciones de cada chat, «De qué avisa»: todo, menciones o nada.
 - **Silenciar** un chat por 8 horas, una semana o siempre: clic derecho en la
   lista, los tres puntos del chat o Ctrl+M.
 - **Chats:** en ese mismo menú se fijan, archivan, marcan como no leídos, vacían

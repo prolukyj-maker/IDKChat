@@ -214,6 +214,7 @@ pub struct Chat {
     pub marcado: bool,
     /// Un grupo del que ya no soy parte.
     pub fuera: bool,
+    pub interes: Interes,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -228,6 +229,27 @@ pub enum Conexion {
     Conectado,
     /// Con el motivo, para mostrarlo tal cual.
     Desconectado(String),
+}
+
+/// De qué avisa un chat. Es de este equipo: WhatsApp no se entera.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Interes {
+    #[default]
+    Todo,
+    /// Solo lo que es para mí: que me nombren, que nombren a todos o que me
+    /// respondan.
+    Menciones,
+    Nada,
+}
+
+/// Por qué un mensaje es para mí, si lo es.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Por {
+    #[default]
+    Nada,
+    Mencion,
+    Todos,
+    Respuesta,
 }
 
 /// Hasta cuándo no avisa un chat.
@@ -351,6 +373,8 @@ pub enum Orden {
     Escribiendo { chat: String, si: bool },
     /// Se hace en WhatsApp y, si sale bien, también aquí.
     Chat { chat: String, cambio: Cambio },
+    /// De qué avisa ese chat en este equipo.
+    Interes { chat: String, interes: Interes },
     /// Pide lo que se sabe de un grupo; responde `Evento::Grupo`.
     Grupo { chat: String },
     CambiaGrupo { chat: String, cambio: CambioGrupo },
@@ -383,8 +407,8 @@ pub enum Evento {
     /// Mensaje nuevo o versión nueva de uno que ya estaba.
     Mensaje(Box<Mensaje>),
     /// Acaba de llegar algo que vale la pena avisar.
-    /// `autor`: quién escribe, solo en los grupos.
-    Nuevo { chat: String, titulo: String, autor: String, texto: String, nombra: Vec<Nombrado> },
+    /// `autor`: el nombre de quien escribe, solo en los grupos; `quien`: su JID.
+    Nuevo { chat: String, titulo: String, autor: String, quien: String, texto: String, nombra: Vec<Nombrado>, por: Por, interes: Interes },
     /// Una página más nueva que lo cargado.
     Despues { chat: String, mensajes: Vec<Mensaje>, hay_mas: bool },
     /// Respuesta a `AbrirEn`: `hay_despues` si no llega hasta el final.
