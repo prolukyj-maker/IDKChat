@@ -186,6 +186,9 @@ impl Ventana {
             self.avisa("Abre un chat para adjuntarlo");
             return;
         }
+        if let Some(m) = self.no_se_escribe() {
+            return self.avisa(m);
+        }
         if self.editando.take().is_some() {
             self.texto.clear();
         }

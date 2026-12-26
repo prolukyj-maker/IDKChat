@@ -15,7 +15,7 @@ struct Demo {
     tx: Emisor,
     dir: PathBuf,
     n: u32,
-    grupo: Grupo,
+    grupos: std::collections::HashMap<String, Grupo>,
 }
 
 fn persona(i: u32) -> String {
@@ -251,8 +251,8 @@ impl Demo {
         pon(self, false, Tipo::UnaVez, "", Extra::UnaVez { que: Tipo::Video, estado: UnaVez::Telefono }, &[], vec![]);
     }
 
-    fn grupo(&mut self) {
-        let g = &mut self.grupo;
+    fn grupo(&mut self, chat: &str) {
+        let Some(g) = self.grupos.get_mut(chat) else { return };
         g.gente.sort_by_key(|p| (!p.admin, crate::historial::sin_tildes(&p.nombre)));
         self.tx.manda(Evento::Miembros { chat: g.chat.clone(), quienes: g.gente.iter().filter(|p| !p.yo).map(|p| (p.jid.clone(), p.nombre.clone())).collect() });
         self.tx.manda(Evento::Grupo(Box::new(g.clone())));
@@ -290,17 +290,29 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
         }
         return;
     }
-    let mut d = Demo { h: Historial::en_memoria().expect("base en memoria"), tx: tx.clone(), dir: dir.clone(), n: 0, grupo: Default::default() };
+    let mut d = Demo { h: Historial::en_memoria().expect("base en memoria"), tx: tx.clone(), dir: dir.clone(), n: 0, grupos: Default::default() };
     let gente = [(3, true), (1, false), (4, false), (7, false)].map(|(i, admin)| Persona { jid: persona(i), nombre: NOMBRES[i as usize].into(), admin, creador: i == 3, yo: false });
-    d.grupo = Grupo {
+    let tu = |admin| Persona { jid: YO.into(), nombre: "Tú".into(), admin, creador: false, yo: true };
+    // Los de la comunidad: ahí no mando yo.
+    for (chat, nombre, solo_admins, n) in [(AVISOS, "Avisos de Vecinos del 14", true, 14), (MASCOTAS, "Mascotas del edificio", false, 6), (PARQUEO, "Parqueaderos", false, 9)] {
+        let admin = Persona { jid: ADMIN.into(), nombre: "Administración".into(), admin: true, creador: true, yo: false };
+        let otros = (9..9 + n).map(|i| Persona { jid: persona(i), nombre: NOMBRES[i as usize].into(), ..Default::default() });
+        d.grupos.insert(chat.into(), Grupo { chat: chat.into(), nombre: nombre.into(), solo_admins, cerrado: true, gente: [admin, tu(false)].into_iter().chain(otros).collect(), ..Default::default() });
+    }
+    let g = Grupo {
         chat: GRUPO.into(),
         nombre: "Proyecto final 🎬".into(),
         descripcion: "Entrega el viernes. Aquí va todo: guion, tomas y quejas.".into(),
         soy_admin: true,
         puedo_editar: true,
         puedo_agregar: true,
-        gente: gente.into_iter().chain([Persona { jid: YO.into(), nombre: "Tú".into(), admin: true, creador: false, yo: true }]).collect(),
+        aprobar: true,
+        todos_agregan: true,
+        esperan: vec![(persona(17), "Elena".into()), (lid(93), "Contacto sin número".into())],
+        gente: gente.into_iter().chain([tu(true)]).collect(),
+        ..Default::default()
     };
+    d.grupos.insert(GRUPO.into(), g);
     d.h.yo = YO.into();
     d.llena(modo.parse().unwrap_or(0));
     tx.manda(Evento::Yo { jid: YO.into(), nombre: "Demo".into() });
@@ -565,15 +577,38 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 let v = d.h.busca(&texto, chat.as_deref()).unwrap_or_default();
                 tx.manda(Evento::Resultados { texto, chat, mensajes: v });
             }
-            Orden::Miembros { .. } | Orden::Grupo { .. } => d.grupo(),
+            Orden::Miembros { chat } | Orden::Grupo { chat } => d.grupo(&chat),
+            Orden::CreaGrupo { nombre, gente } => {
+                d.n += 1;
+                let chat = format!("12000000009{:05}@g.us", d.n);
+                let _ = d.h.nombra(&chat, &nombre, Origen::Guardado);
+                let _ = d.h.toca(&chat, ahora());
+                let otros = gente.into_iter().map(|jid| Persona { nombre: d.h.nombre(&jid).unwrap_or_default(), jid, ..Default::default() });
+                let gente = [Persona { jid: YO.into(), nombre: "Tú".into(), admin: true, creador: true, yo: true }].into_iter().chain(otros).collect();
+                d.grupos.insert(chat.clone(), Grupo { chat: chat.clone(), nombre, soy_admin: true, puedo_editar: true, puedo_agregar: true, todos_agregan: true, gente, ..Default::default() });
+                d.chats();
+                tx.manda(Evento::ChatListo { jid: chat });
+            }
             Orden::CambiaGrupo { chat, cambio } => {
-                let g = &mut d.grupo;
+                let Some(g) = d.grupos.get_mut(&chat) else { continue };
                 match cambio {
                     CambioGrupo::Nombre(n) => {
                         let _ = d.h.nombra(&chat, &n, Origen::Guardado);
                         g.nombre = n;
                     }
-                    CambioGrupo::Foto(archivo) => tx.manda(Evento::Foto { jid: chat, archivo }),
+                    CambioGrupo::Foto(archivo) => tx.manda(Evento::Foto { jid: chat.clone(), archivo }),
+                    CambioGrupo::Descripcion(t) => g.descripcion = t,
+                    CambioGrupo::SoloAdmins(si) => g.solo_admins = si,
+                    CambioGrupo::Cerrado(si) => g.cerrado = si,
+                    CambioGrupo::TodosAgregan(si) => g.todos_agregan = si,
+                    CambioGrupo::Aprobar(si) => g.aprobar = si,
+                    CambioGrupo::Temporal(s) => g.temporal = s,
+                    CambioGrupo::Entra(q, si) => {
+                        if let Some(i) = g.esperan.iter().position(|x| x.0 == q) {
+                            let (jid, nombre) = g.esperan.remove(i);
+                            g.gente.extend(si.then(|| Persona { jid, nombre, ..Default::default() }));
+                        }
+                    }
                     CambioGrupo::Agregar(v) => g.gente.extend(v.into_iter().map(|jid| Persona { nombre: d.h.nombre(&jid).unwrap_or_default(), jid, ..Default::default() })),
                     CambioGrupo::Sacar(q) => g.gente.retain(|p| p.jid != q),
                     CambioGrupo::Admin(q, si) => g.gente.iter_mut().filter(|p| p.jid == q).for_each(|p| p.admin = si),
@@ -583,7 +618,7 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                         let _ = d.h.pon_marca(&chat, crate::historial::FUERA, true);
                     }
                 }
-                d.grupo();
+                d.grupo(&chat);
                 d.chats();
             }
             Orden::Pulsar { chat, id, hoja, boton, fila } => {

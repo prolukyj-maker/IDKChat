@@ -362,6 +362,17 @@ pub struct Grupo {
     /// Cambiar el nombre y la foto.
     pub puedo_editar: bool,
     pub puedo_agregar: bool,
+    /// Solo escribe quien administra.
+    pub solo_admins: bool,
+    /// Solo quien administra cambia el nombre, la foto y la descripción.
+    pub cerrado: bool,
+    pub todos_agregan: bool,
+    /// Quien entra con el enlace espera a que alguien lo acepte.
+    pub aprobar: bool,
+    /// Segundos que duran los mensajes nuevos; 0 = para siempre.
+    pub temporal: u32,
+    /// Quienes esperan entrar: (JID, nombre). Solo lo sabe quien administra.
+    pub esperan: Vec<(String, String)>,
     /// Primero quienes administran, y luego por nombre.
     pub gente: Vec<Persona>,
 }
@@ -376,6 +387,15 @@ pub enum CambioGrupo {
     /// `nuevo`: el que había deja de servir.
     Enlace { nuevo: bool },
     Salir,
+    /// Vacía la quita.
+    Descripcion(String),
+    SoloAdmins(bool),
+    Cerrado(bool),
+    TodosAgregan(bool),
+    Aprobar(bool),
+    Temporal(u32),
+    /// Dejar entrar a esa persona, o no.
+    Entra(String, bool),
 }
 
 /// Lo que la ventana le pide al motor.
@@ -435,6 +455,8 @@ pub enum Orden {
     /// Pide lo que se sabe de un grupo; responde `Evento::Grupo`.
     Grupo { chat: String },
     CambiaGrupo { chat: String, cambio: CambioGrupo },
+    /// Responde `ChatListo` con el grupo recién hecho.
+    CreaGrupo { nombre: String, gente: Vec<String> },
     /// El chat de una persona que puede venir como @lid; responde `ChatListo`.
     ChatDe { jid: String },
     /// Tocar un botón de un mensaje. En una lista, además, (sección, renglón).

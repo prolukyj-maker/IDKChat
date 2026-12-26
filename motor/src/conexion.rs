@@ -42,6 +42,7 @@ enum Interno {
     Foto { jid: String, grande: bool, res: Result<Option<PathBuf>, SinFoto> },
     Grupo(Box<GrupoCrudo>),
     /// Ya se hizo algo en un grupo: hay que volver a mirarlo.
+    GrupoCreado { chat: String, nombre: String, faltan: usize },
     GrupoCambiado { chat: String, foto: bool, nota: Option<String> },
     /// Salí de ese grupo.
     Fuera(String),
@@ -72,6 +73,10 @@ struct GrupoCrudo {
     /// Solo quien administra cambia el nombre y la foto.
     cerrado: bool,
     todos_agregan: bool,
+    solo_admins: bool,
+    aprobar: bool,
+    temporal: u32,
+    esperan: Vec<String>,
     /// (identidad, su otra identidad, administra, lo creó)
     gente: Vec<(String, Option<String>, bool, bool)>,
 }
@@ -922,6 +927,7 @@ impl Nucleo {
             Orden::Miembros { chat } => self.pide_grupo(chat, false)?,
             Orden::Grupo { chat } => self.pide_grupo(chat, true)?,
             Orden::CambiaGrupo { chat, cambio } => self.cambia_grupo(chat, cambio)?,
+            Orden::CreaGrupo { nombre, gente } => self.crea_grupo(nombre, gente),
             Orden::ChatDe { jid } => self.tx.manda(Evento::ChatListo { jid: h.canonico(&jid)? }),
             Orden::NuevoChat { numero } => self.chat_nuevo(&numero),
             Orden::Stickers => self.tx.manda(Evento::Stickers(h.stickers()?)),
@@ -1451,11 +1457,20 @@ impl Nucleo {
         }
         let Ok(j) = chat.parse::<Jid>() else { return Ok(()) };
         self.preguntados.borrow_mut().insert(chat.clone());
-        let (cli, itx) = (self.cli.clone(), self.itx.clone());
+        let (cli, itx, yo) = (self.cli.clone(), self.itx.clone(), self.yo.clone());
         tokio::spawn(async move {
             match cli.groups().fetch_metadata(&j).await {
                 Ok(m) => {
-                    let _ = itx.send(Interno::Grupo(Box::new(GrupoCrudo::de(chat, m))));
+                    let mut g = GrupoCrudo::de(chat, m);
+                    // Quién espera entrar solo se lo dicen a quien administra.
+                    let soy_admin = g.gente.iter().any(|p| p.2 && (p.0 == yo || p.1.as_ref() == Some(&yo)));
+                    if g.aprobar && soy_admin {
+                        match cli.groups().get_membership_requests(&j).await {
+                            Ok(v) => g.esperan = v.iter().map(|r| r.jid.to_non_ad_string()).collect(),
+                            Err(e) => log::warn!("quién espera entrar: {e}"),
+                        }
+                    }
+                    let _ = itx.send(Interno::Grupo(Box::new(g)));
                 }
                 Err(e) => {
                     log::warn!("grupo: {e}");
@@ -1466,6 +1481,30 @@ impl Nucleo {
             }
         });
         Ok(())
+    }
+
+    fn crea_grupo(&self, nombre: String, gente: Vec<String>) {
+        if !*self.conectado.borrow() {
+            self.tx.manda(Evento::Aviso("Sin conexión con WhatsApp: no se creó el grupo".into()));
+            return;
+        }
+        let (cli, itx) = (self.cli.clone(), self.itx.clone());
+        tokio::spawn(async move {
+            use whatsapp_rust::{GroupCreateOptions, GroupParticipantOptions, GroupSubject};
+            let nombre = nombre.trim().to_owned();
+            if GroupSubject::new(&nombre).is_err() {
+                let _ = itx.send(Interno::Aviso("Ese nombre es demasiado largo".into()));
+                return;
+            }
+            let quienes: Vec<Jid> = gente.iter().filter_map(|j| j.parse().ok()).collect();
+            let n = quienes.len();
+            let o = quienes.into_iter().fold(GroupCreateOptions::new(&nombre), |o, j| o.with_participant(GroupParticipantOptions::new(j)));
+            let _ = itx.send(match cli.groups().create_group(o).await {
+                // En la lista voy yo también.
+                Ok(r) => Interno::GrupoCreado { chat: r.metadata.id.to_non_ad_string(), nombre, faltan: (n + 1).saturating_sub(r.metadata.participants.len()) },
+                Err(e) => Interno::Aviso(format!("WhatsApp no creó el grupo: {e}")),
+            });
+        });
     }
 
     fn cambia_grupo(&mut self, chat: String, cambio: CambioGrupo) -> Db {
@@ -2272,7 +2311,7 @@ impl Nucleo {
             }
             Interno::Grupo(g) => {
                 let Some(h) = &self.h else { return Ok(()) };
-                let GrupoCrudo { chat, nombre, descripcion, cerrado, todos_agregan, gente } = *g;
+                let GrupoCrudo { chat, nombre, descripcion, cerrado, todos_agregan, solo_admins, aprobar, temporal, esperan, gente } = *g;
                 if let Some(n) = &nombre {
                     self.chats_sucios |= h.nombra(&chat, n, Origen::Guardado)?;
                 }
@@ -2288,6 +2327,7 @@ impl Nucleo {
                 v.sort_by_key(|p| (!p.admin, crate::historial::sin_tildes(&p.nombre)));
                 let soy = v.iter().find(|p| p.yo);
                 self.chats_sucios |= h.pon_marca(&chat, FUERA, soy.is_none() && !v.is_empty())?;
+                h.pon_temporal(&chat, temporal)?;
                 let soy_admin = soy.is_some_and(|p| p.admin);
                 let mut m: Vec<_> = v.iter().filter(|p| !p.yo).map(|p| (p.jid.clone(), p.nombre.clone())).collect();
                 m.sort_by_key(|x| crate::historial::sin_tildes(&x.1));
@@ -2307,6 +2347,12 @@ impl Nucleo {
                     soy_admin,
                     puedo_editar: soy_admin || (soy.is_some() && !cerrado),
                     puedo_agregar: soy_admin || (soy.is_some() && todos_agregan),
+                    solo_admins,
+                    cerrado,
+                    todos_agregan,
+                    aprobar,
+                    temporal,
+                    esperan: esperan.into_iter().map(|j| h.nombre(&j).map(|n| (j, n))).collect::<rusqlite::Result<_>>()?,
                     gente: v,
                 })));
             }
@@ -2321,6 +2367,17 @@ impl Nucleo {
                     self.pide_foto(chat.clone(), false)?;
                 }
                 self.pide_grupo(chat, false)?;
+            }
+            Interno::GrupoCreado { chat, nombre, faltan } => {
+                let Some(h) = &self.h else { return Ok(()) };
+                h.nombra(&chat, &nombre, Origen::Guardado)?;
+                h.toca(&chat, ahora())?;
+                self.chats_sucios = true;
+                if faltan > 0 {
+                    let quienes = if faltan == 1 { "A una persona no se la pudo".to_owned() } else { format!("A {faltan} personas no se las pudo") };
+                    self.tx.manda(Evento::Aviso(format!("{quienes} agregar. Puedes mandarle el enlace del grupo.")));
+                }
+                self.tx.manda(Evento::ChatListo { jid: chat });
             }
             Interno::Fuera(chat) => {
                 if let Some(h) = &self.h {
@@ -2476,6 +2533,10 @@ impl GrupoCrudo {
             descripcion: m.description.unwrap_or_default(),
             cerrado: m.is_locked,
             todos_agregan: m.member_add_mode == Some(whatsapp_rust::MemberAddMode::AllMemberAdd),
+            solo_admins: m.is_announcement,
+            aprobar: m.membership_approval,
+            temporal: m.ephemeral.and_then(|e| e.expiration).unwrap_or(0),
+            esperan: vec![],
             gente: m
                 .participants
                 .into_iter()
@@ -2510,6 +2571,25 @@ async fn administra(cli: &Arc<Client>, j: &Jid, chat: &str, c: CambioGrupo) -> R
         CambioGrupo::Admin(q, true) => g.promote_participants(j, &[quien(&q)?]).await.map_err(e)?,
         CambioGrupo::Admin(q, false) => g.demote_participants(j, &[quien(&q)?]).await.map_err(e)?,
         CambioGrupo::Enlace { nuevo } => return g.get_invite_link(j, nuevo).await.map(Interno::Enlace).map_err(e),
+        CambioGrupo::Descripcion(t) => {
+            let t = t.trim();
+            let d = if t.is_empty() { None } else { Some(whatsapp_rust::GroupDescription::new(t).map_err(|_| "esa descripción es demasiado larga".to_owned())?) };
+            g.set_description(j, d, whatsapp_rust::PreviousDescription::Resolve).await.map_err(e)?;
+            vec![]
+        }
+        CambioGrupo::SoloAdmins(si) => g.set_announce(j, si).await.map(|_| vec![]).map_err(e)?,
+        CambioGrupo::Cerrado(si) => g.set_locked(j, si).await.map(|_| vec![]).map_err(e)?,
+        CambioGrupo::TodosAgregan(si) => {
+            use whatsapp_rust::MemberAddMode as Q;
+            g.set_member_add_mode(j, if si { Q::AllMemberAdd } else { Q::AdminAdd }).await.map(|_| vec![]).map_err(e)?
+        }
+        CambioGrupo::Aprobar(si) => {
+            use whatsapp_rust::MembershipApprovalMode as Q;
+            g.set_membership_approval(j, if si { Q::On } else { Q::Off }).await.map(|_| vec![]).map_err(e)?
+        }
+        CambioGrupo::Temporal(s) => g.set_ephemeral(j, s).await.map(|_| vec![]).map_err(e)?,
+        CambioGrupo::Entra(q, true) => g.approve_membership_requests(j, &[quien(&q)?]).await.map_err(e)?,
+        CambioGrupo::Entra(q, false) => g.reject_membership_requests(j, &[quien(&q)?]).await.map_err(e)?,
         CambioGrupo::Salir => {
             g.leave(j).await.map_err(e)?;
             return Ok(Interno::Fuera(chat.to_owned()));

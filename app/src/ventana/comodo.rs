@@ -20,8 +20,23 @@ pub(super) struct Respuesta {
     nueva: bool,
 }
 
+/// Escribir la descripción de un grupo.
+pub(super) struct Descripcion {
+    pub(super) chat: String,
+    pub(super) texto: String,
+    pub(super) nueva: bool,
+}
+
+impl Comodo {
+    /// Hay un formulario encima.
+    pub(super) fn abierto(&self) -> bool {
+        self.respuesta.is_some() || self.descripcion.is_some()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Comodo {
+    pub(super) descripcion: Option<Descripcion>,
     pub(super) respuesta: Option<Respuesta>,
     elegida: usize,
     pub(super) destacados: Vec<Mensaje>,
@@ -49,7 +64,7 @@ impl Ventana {
     /// Al bloquear: nada de esto se queda a la vista ni en marcha.
     pub(super) fn cierra_comodo(&mut self) {
         let c = &mut self.comodo;
-        (c.respuesta, c.dictado) = (None, None);
+        (c.respuesta, c.descripcion, c.dictado) = (None, None, None);
         c.destacados.clear();
         c.dichos.clear();
     }
@@ -234,6 +249,37 @@ impl Ventana {
         false
     }
 
+    pub(super) fn pinta_descripcion(&mut self, ctx: &egui::Context) {
+        let Some(mut x) = self.comodo.descripcion.take() else { return };
+        let pal = self.pal();
+        let (mut guarda, mut no) = (ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)), false);
+        let r = egui::Modal::new(egui::Id::unique("descripcion")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(22)).show(ctx, |ui| {
+            ui.set_width(420.0f32.min(ctx.content_rect().width() - 70.0));
+            ui.label(egui::RichText::new("Descripción del grupo").font(tema::titulo(20.0)));
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                let e = ui.add(egui::TextEdit::multiline(&mut x.texto).hint_text(egui::RichText::new("De qué se trata, reglas, enlaces…").color(pal.tenue)).char_limit(2048).desired_rows(6).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 7)));
+                if std::mem::take(&mut x.nueva) {
+                    e.request_focus();
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                guarda |= ui.button("Guardar").on_hover_text("Ctrl+Enter").clicked();
+                no = ui.button("Cancelar").clicked();
+            });
+        });
+        if guarda || no || r.should_close() {
+            suelta_foco(ctx);
+            self.enfocar = self.zona == Zona::Escribir && !self.charla.jid.is_empty();
+            if guarda {
+                self.haz_entrada(ctx, Haz::Grupo(x.chat, idkchat_motor::CambioGrupo::Descripcion(x.texto.trim().to_owned())));
+            }
+        } else {
+            self.comodo.descripcion = Some(x);
+        }
+    }
+
     pub(super) fn pinta_respuesta(&mut self, ctx: &egui::Context) {
         let Some(mut x) = self.comodo.respuesta.take() else { return };
         let pal = self.pal();
@@ -309,7 +355,9 @@ impl Ventana {
         t
     }
     pub(super) fn pide_programar(&mut self) {
-        let no = if self.editando.is_some() {
+        let no = if let Some(m) = self.no_se_escribe() {
+            m
+        } else if self.editando.is_some() {
             "Termina antes de corregir ese mensaje"
         } else if !self.adjuntos.is_empty() {
             "Los archivos no se pueden programar, solo texto"
@@ -338,7 +386,7 @@ impl Ventana {
     /// El atrasado por el que falta preguntar. De a una cosa: si hay otra
     /// encima, espera, y las teclas siguen siendo de esa.
     pub(super) fn atrasado(&self) -> Option<&Programado> {
-        if self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.grabacion.is_some() || self.llave.formulario.is_some() || self.comodo.respuesta.is_some() {
+        if self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.grabacion.is_some() || self.llave.formulario.is_some() || self.comodo.abierto() {
             return None;
         }
         self.comodo.programados.iter().find(|p| p.tarde && !self.comodo.dichos.contains(&p.n))

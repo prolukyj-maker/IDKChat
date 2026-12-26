@@ -494,6 +494,7 @@ fn administrar_un_grupo_con_el_teclado() {
     captura(&mut h, "grupo-papel");
     let gente = |v: &Ventana| v.grupos[GRUPO].gente.clone();
     // Agregar a alguien.
+    escribe(&mut h, "agregar");
     t(&mut h, Key::Enter);
     escribe(&mut h, "zoe");
     captura(&mut h, "agregar-papel");
@@ -555,6 +556,98 @@ fn los_grupos_van_por_comunidad() {
     t(&mut h, Key::Enter);
     hasta(&mut h, "se abre", |v| v.charla.jid == "1200000000000012@g.us" && !v.charla.filas.is_empty());
     captura(&mut h, "comunidad-papel");
+}
+
+#[test]
+fn quien_puede_que_en_un_grupo() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, GRUPO);
+    tecla(&mut h, CTRL, Key::I);
+    hasta(&mut h, "llega el grupo", |v| v.grupos.contains_key(GRUPO));
+    captura(&mut h, "grupo-tinta");
+    let busca = |h: &mut Banco, q: &str| {
+        escribe(h, q);
+        t(h, Key::Enter);
+    };
+    // Quienes esperan: uno entra y el otro no.
+    busca(&mut h, "quieren entrar");
+    captura(&mut h, "grupo-esperan");
+    busca(&mut h, "elena");
+    busca(&mut h, "dejar que");
+    hasta(&mut h, "entra Elena", |v| v.grupos[GRUPO].gente.iter().any(|p| p.nombre == "Elena") && v.grupos[GRUPO].esperan.len() == 1);
+    t(&mut h, Key::Enter);
+    busca(&mut h, "no dejar");
+    hasta(&mut h, "no queda nadie", |v| v.grupos[GRUPO].esperan.is_empty());
+    t(&mut h, Key::Escape);
+    assert_eq!(h.state().comandos.as_ref().unwrap().pagina, super::teclado::Pagina::Grupo(GRUPO.into()), "Esc vuelve al grupo");
+    // Los ajustes se cambian sin salir de ahí.
+    busca(&mut h, "quien puede");
+    busca(&mut h, "quien escribe");
+    hasta(&mut h, "solo administradores", |v| v.grupos[GRUPO].solo_admins);
+    assert!(h.state().no_se_escribe().is_none(), "yo administro");
+    busca(&mut h, "temporales");
+    busca(&mut h, "7 dias");
+    hasta(&mut h, "duran 7 días", |v| v.grupos[GRUPO].temporal == 604_800);
+    captura(&mut h, "grupo-ajustes");
+    t(&mut h, Key::Escape);
+    // La descripción, con varios renglones.
+    busca(&mut h, "cambiar la descripcion");
+    tecla(&mut h, CTRL, Key::A);
+    escribe(&mut h, "Entrega el lunes.");
+    t(&mut h, Key::Enter);
+    escribe(&mut h, "Sin quejas.");
+    captura(&mut h, "grupo-descripcion");
+    tecla(&mut h, CTRL, Key::Enter);
+    hasta(&mut h, "se guarda", |v| v.grupos[GRUPO].descripcion == "Entrega el lunes.\nSin quejas.");
+    assert!(h.state().comandos.is_some() && !h.state().comodo.abierto());
+}
+
+#[test]
+fn donde_no_se_puede_escribir() {
+    const AVISOS: &str = "1200000000000011@g.us";
+    let mut h = abre([1080.0, 720.0], Modo::Papel);
+    con_chat(&mut h, AVISOS);
+    h.state_mut().motor.manda(Orden::Grupo { chat: AVISOS.into() });
+    hasta(&mut h, "se sabe que es de avisos", |v| v.no_se_escribe().is_some());
+    captura(&mut h, "solo-admins-papel");
+    // Nada de lo de escribir hace nada, y lo dice.
+    escribe(&mut h, "hola");
+    tecla(&mut h, CTRL, Key::R);
+    tecla(&mut h, CTRL, Key::E);
+    let v = h.state();
+    assert!(v.texto.is_empty() && v.grabacion.is_none() && v.panel.is_none());
+    assert!(v.avisos.iter().any(|a| a.0.contains("Solo quienes administran")));
+    // Los mensajes siguen a mano.
+    t(&mut h, Key::ArrowUp);
+    assert!(h.state().zona == Zona::Mensajes && h.state().charla.elegido.is_some());
+    letra(&mut h, Key::R, "r");
+    assert!(h.state().cita.is_none());
+    // Y al pasar a otro chat se vuelve a escribir.
+    con_chat(&mut h, MORA);
+    escribe(&mut h, "aquí sí");
+    assert_eq!(h.state().texto, "aquí sí");
+}
+
+#[test]
+fn crear_un_grupo() {
+    let mut h = abre([1080.0, 720.0], Modo::Papel);
+    tecla(&mut h, CTRL | Modifiers::SHIFT, Key::N);
+    for q in ["mora", "kenji", "sara"] {
+        escribe(&mut h, q);
+        t(&mut h, Key::Enter);
+    }
+    captura(&mut h, "grupo-nuevo");
+    // Elegirla otra vez la quita.
+    escribe(&mut h, "sara");
+    t(&mut h, Key::Enter);
+    t(&mut h, Key::Enter);
+    escribe(&mut h, "Paseo del domingo");
+    captura(&mut h, "grupo-nuevo-nombre");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "se abre el grupo", |v| v.chats.iter().any(|c| c.jid == v.charla.jid && c.nombre == "Paseo del domingo"));
+    let j = h.state().charla.jid.clone();
+    tecla(&mut h, CTRL, Key::I);
+    hasta(&mut h, "están los dos y yo", |v| v.grupos.get(&j).is_some_and(|g| g.gente.len() == 3 && g.soy_admin));
 }
 
 const RAROS: &str = "573000000008@s.whatsapp.net";

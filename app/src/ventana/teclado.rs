@@ -27,6 +27,15 @@ pub(super) enum Pagina {
     Persona(String, String),
     Agregar(String),
     Renombrar(String),
+    /// Quién puede qué en ese grupo.
+    AjustesGrupo(String),
+    TemporalGrupo(String),
+    /// Quienes esperan entrar, y uno de ellos.
+    Esperan(String),
+    Espera(String, String),
+    /// Con quiénes, y luego cómo se llama.
+    NuevoGrupo(Vec<String>),
+    NombrarGrupo(Vec<String>),
     /// De qué avisa ese chat.
     Interes(String),
     /// Cómo son las notificaciones, y dos de sus ajustes.
@@ -54,6 +63,10 @@ pub(super) enum Haz {
     Grupo(String, idkchat_motor::CambioGrupo),
     /// Elegir la foto nueva de un grupo.
     FotoGrupo(String),
+    /// Escribir su descripción.
+    Describir(String),
+    /// Otra página en el lugar de esta: Esc no pasa por aquí.
+    Cambia(Pagina),
     /// Abrir el chat de alguien, venga como venga su identidad.
     ChatDe(String),
     Pagina(Pagina),
@@ -174,7 +187,7 @@ impl Comandos {
 impl Ventana {
     /// Hay algo encima que se queda con las teclas.
     pub(super) fn tapado(&self) -> bool {
-        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.llave.formulario.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.panel.is_some() || self.grabacion.is_some() || self.comodo.respuesta.is_some() || self.atrasado().is_some()
+        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.llave.formulario.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.panel.is_some() || self.grabacion.is_some() || self.comodo.abierto() || self.atrasado().is_some()
     }
 
     pub(super) fn a_zona(&mut self, ctx: &egui::Context, z: Zona) {
@@ -227,7 +240,7 @@ impl Ventana {
         }
         // Con una ventanita encima, los atajos de siempre esperan. La paleta y
         // la ayuda sí se cierran con la misma tecla que las abre.
-        if self.pregunta.is_some() || self.llave.formulario.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.grabacion.is_some() || self.habia_menu || self.comodo.respuesta.is_some() || self.atrasado().is_some() {
+        if self.pregunta.is_some() || self.llave.formulario.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.grabacion.is_some() || self.habia_menu || self.comodo.abierto() || self.atrasado().is_some() {
             return;
         }
         if let Some(c) = self.aj.atajos.pulsado(ctx, &Grupo::SIEMPRE) {
@@ -350,6 +363,11 @@ impl Ventana {
             }
             return;
         }
+        if c.grupo() == Grupo::Escribir
+            && let Some(m) = self.no_se_escribe()
+        {
+            return self.avisa(m);
+        }
         // Lo que se abre encima se cierra al pedir otra cosa.
         if !matches!(c, Cosa::Emojis | Cosa::Stickers) {
             self.panel = None;
@@ -461,6 +479,7 @@ impl Ventana {
             Cosa::Bloquear => self.bloquea(),
             Cosa::Clave => self.llave.formulario = Some(crate::puerta::Formulario::nuevo(&self.cerrojo)),
             Cosa::Avisos => self.abre_pagina(Pagina::Avisos),
+            Cosa::NuevoGrupo => self.abre_pagina(Pagina::NuevoGrupo(vec![])),
             Cosa::Respuestas => self.abre_pagina(Pagina::Respuestas),
             Cosa::Destacados => self.abre_pagina(Pagina::Destacados),
             Cosa::Programados => self.abre_pagina(Pagina::Programados),
@@ -598,7 +617,7 @@ impl Ventana {
     pub(super) fn entradas(&self, p: &Comandos) -> Vec<Entrada> {
         let q = sin_tildes(p.buscar.trim());
         if let Some(mut v) = self.entradas_pagina(p) {
-            if !matches!(p.pagina, Pagina::Renombrar(_) | Pagina::Horario | Pagina::Programar(_)) {
+            if !matches!(p.pagina, Pagina::Renombrar(_) | Pagina::NombrarGrupo(_) | Pagina::Horario | Pagina::Programar(_)) {
                 v.retain(|e| coincide(&e.titulo, &q));
             }
             return v;
@@ -680,6 +699,8 @@ impl Ventana {
                 let t = match &p.pagina {
                     q if Self::vacia_comoda(q, !p.buscar.trim().is_empty()).is_some() => Self::vacia_comoda(q, !p.buscar.trim().is_empty()).unwrap_or_default(),
                     Pagina::Renombrar(_) => "Escribe el nombre nuevo",
+                    Pagina::NombrarGrupo(_) => "Escribe cómo se va a llamar",
+                    Pagina::Esperan(_) if p.buscar.trim().is_empty() => "Nadie está esperando",
                     Pagina::Horario => "No se entiende. Prueba con «22:30 a 7»",
                     _ => "Nada con ese nombre",
                 };
@@ -704,6 +725,10 @@ impl Ventana {
             match e.haz {
                 Haz::Pagina(a) => {
                     p.atras.push(std::mem::replace(&mut p.pagina, a));
+                    self.va_a_pagina(p);
+                }
+                Haz::Cambia(a) => {
+                    p.pagina = a;
                     self.va_a_pagina(p);
                 }
                 Haz::Nada => self.comandos = Some(p),
@@ -753,10 +778,25 @@ impl Ventana {
                 self.cambia_chat(chat, cambio);
             }
             Haz::Grupo(chat, cambio) => {
-                self.motor.manda(Orden::CambiaGrupo { chat: chat.clone(), cambio });
-                // De vuelta al grupo, donde se verá lo que cambió.
-                self.comandos = Some(Comandos::en(Pagina::Grupo(chat)));
+                use idkchat_motor::CambioGrupo as G;
+                // De vuelta a donde se verá lo que cambió.
+                let donde = match cambio {
+                    G::SoloAdmins(_) | G::Cerrado(_) | G::TodosAgregan(_) | G::Aprobar(_) | G::Temporal(_) => Pagina::AjustesGrupo(chat.clone()),
+                    G::Entra(..) => Pagina::Esperan(chat.clone()),
+                    _ => Pagina::Grupo(chat.clone()),
+                };
+                let mut c = Comandos::en(donde);
+                if !matches!(c.pagina, Pagina::Grupo(_)) {
+                    c.atras.push(Pagina::Grupo(chat.clone()));
+                }
+                self.comandos = Some(c);
+                self.motor.manda(Orden::CambiaGrupo { chat, cambio });
             }
+            Haz::Describir(chat) => {
+                let texto = self.grupos.get(&chat).map(|g| g.descripcion.clone()).unwrap_or_default();
+                self.comodo.descripcion = Some(super::comodo::Descripcion { chat, texto, nueva: true });
+            }
+            Haz::Cambia(p) => self.abre_pagina(p),
             Haz::FotoGrupo(chat) => self.elige_foto(ctx, chat),
             Haz::ChatDe(jid) => self.motor.manda(Orden::ChatDe { jid }),
             Haz::Pagina(p) => self.abre_pagina(p),

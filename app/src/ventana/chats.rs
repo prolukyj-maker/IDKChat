@@ -34,6 +34,18 @@ fn dice_interes(i: Interes) -> &'static str {
     }
 }
 
+fn dice_temporal(s: u32) -> String {
+    match s {
+        0 => "no".into(),
+        s if s < 86400 => format!("{} h", (s / 3600).max(1)),
+        86400 => "24 horas".into(),
+        s => format!("{} días", s / 86400),
+    }
+}
+fn cuantas(n: usize) -> String {
+    if n == 1 { "1 persona".into() } else { format!("{n} personas") }
+}
+
 fn e(titulo: impl Into<String>, haz: Haz) -> Entrada {
     Entrada { titulo: titulo.into(), al_lado: String::new(), haz }
 }
@@ -144,7 +156,7 @@ impl Ventana {
     pub(super) fn va_a_pagina(&mut self, mut c: Comandos) {
         (c.i, c.buscar) = (0, String::new());
         match &c.pagina {
-            Pagina::Grupo(chat) => self.motor.manda(Orden::Grupo { chat: chat.clone() }),
+            Pagina::Grupo(chat) | Pagina::Esperan(chat) => self.motor.manda(Orden::Grupo { chat: chat.clone() }),
             Pagina::Renombrar(chat) => c.buscar = self.nombre_de(chat),
             Pagina::Destacados => self.motor.manda(Orden::Destacados),
             _ => {}
@@ -161,6 +173,13 @@ impl Ventana {
             Pagina::Persona(g, q) => format!("Qué hacer con {}", self.persona(g, q).map(|p| p.nombre.clone()).unwrap_or_default()),
             Pagina::Agregar(_) => "A quién agregar".into(),
             Pagina::Renombrar(_) => "Nombre del grupo".into(),
+            Pagina::AjustesGrupo(j) => format!("Quién puede qué en {}", self.nombre_de(j)),
+            Pagina::TemporalGrupo(_) => "Cuánto duran los mensajes nuevos".into(),
+            Pagina::Esperan(_) => "Quieren entrar al grupo".into(),
+            Pagina::Espera(g, q) => format!("Qué hacer con {}", self.quien_espera(g, q)),
+            Pagina::NuevoGrupo(v) if v.is_empty() => "Grupo nuevo: con quiénes".into(),
+            Pagina::NuevoGrupo(_) => "Con quién más".into(),
+            Pagina::NombrarGrupo(_) => "Cómo se llama el grupo".into(),
             Pagina::Interes(j) => format!("De qué avisa {}", self.nombre_de(j)),
             Pagina::Respuestas => "Respuestas rápidas".into(),
             Pagina::Destacados => "Buscar en los destacados".into(),
@@ -186,6 +205,10 @@ impl Ventana {
         self.grupos.get(grupo)?.gente.iter().find(|p| p.jid == q)
     }
 
+    fn quien_espera(&self, grupo: &str, q: &str) -> String {
+        self.grupos.get(grupo).and_then(|g| g.esperan.iter().find(|x| x.0 == q)).map(|x| x.1.clone()).unwrap_or_default()
+    }
+
     /// Lo que va encima de la lista.
     pub(super) fn cabeza(&mut self, ui: &mut Ui, p: &Pagina) {
         let Pagina::Grupo(chat) = p else { return };
@@ -196,8 +219,10 @@ impl Ventana {
         let g = self.grupos.get(chat);
         let sub = match g {
             None => "Consultando…".into(),
-            Some(g) if g.gente.len() == 1 => "1 persona".into(),
-            Some(g) => format!("{} personas{}", g.gente.len(), if g.soy_admin { ", y lo administras" } else { "" }),
+            Some(g) => {
+                let de = self.chats.iter().find(|c| c.jid == *chat).and_then(|c| c.comunidad.as_ref()).filter(|c| !c.nombre.is_empty());
+                format!("{}{}{}", cuantas(g.gente.len()), if g.soy_admin { ", y lo administras" } else { "" }, de.map(|c| format!(" · {}", c.nombre)).unwrap_or_default())
+            }
         };
         let q = ui.painter().with_clip_rect(r);
         q.text(pos2(r.left() + 74.0, r.center().y - 10.0), Align2::LEFT_CENTER, nombre, tema::titulo(19.0), pal.texto);
@@ -256,6 +281,57 @@ impl Ventana {
                 v
             }
             Pagina::Persona(chat, q) => self.entradas_persona(chat, q),
+            Pagina::AjustesGrupo(chat) => {
+                let Some(g) = self.grupos.get(chat) else { return Some(vec![]) };
+                let x = |titulo: &str, al_lado: &str, c: CambioGrupo| Entrada { titulo: titulo.into(), al_lado: al_lado.into(), haz: Haz::Grupo(chat.clone(), c) };
+                let quien = |solo: bool| if solo { "solo quienes administran" } else { "todos" };
+                vec![
+                    x("Quién escribe", quien(g.solo_admins), CambioGrupo::SoloAdmins(!g.solo_admins)),
+                    x("Quién cambia el nombre, la foto y la descripción", quien(g.cerrado), CambioGrupo::Cerrado(!g.cerrado)),
+                    x("Quién agrega gente", quien(!g.todos_agregan), CambioGrupo::TodosAgregan(!g.todos_agregan)),
+                    x("Aprobar a quien entra con el enlace", if g.aprobar { "sí" } else { "no" }, CambioGrupo::Aprobar(!g.aprobar)),
+                    Entrada { titulo: "Mensajes temporales".into(), al_lado: dice_temporal(g.temporal), haz: Haz::Pagina(Pagina::TemporalGrupo(chat.clone())) },
+                ]
+            }
+            Pagina::TemporalGrupo(chat) => {
+                let ya = self.grupos.get(chat).map(|g| g.temporal);
+                [(0, "No desaparecen"), (86400, "24 horas"), (7 * 86400, "7 días"), (90 * 86400, "90 días")]
+                    .map(|(s, t)| Entrada { titulo: t.into(), al_lado: ahora_si(ya == Some(s)), haz: Haz::Grupo(chat.clone(), CambioGrupo::Temporal(s)) })
+                    .into()
+            }
+            Pagina::Esperan(chat) => {
+                let Some(g) = self.grupos.get(chat) else { return Some(vec![]) };
+                g.esperan.iter().map(|(j, n)| e(n.clone(), Haz::Pagina(Pagina::Espera(chat.clone(), j.clone())))).collect()
+            }
+            Pagina::Espera(chat, q) => vec![
+                e("Dejar que entre", Haz::Grupo(chat.clone(), CambioGrupo::Entra(q.clone(), true))),
+                e("No dejar que entre", Haz::Grupo(chat.clone(), CambioGrupo::Entra(q.clone(), false))),
+                e("Ver su foto", Haz::VerFoto(q.clone())),
+            ],
+            Pagina::NuevoGrupo(van) => {
+                let con = |j: &String| {
+                    let mut v = van.clone();
+                    match v.iter().position(|x| x == j) {
+                        Some(i) => drop(v.remove(i)),
+                        None => v.push(j.clone()),
+                    }
+                    Haz::Cambia(Pagina::NuevoGrupo(v))
+                };
+                let mut v = vec![];
+                if !van.is_empty() {
+                    v.push(Entrada { titulo: "Seguir: ponerle nombre".into(), al_lado: cuantas(van.len()), haz: Haz::Pagina(Pagina::NombrarGrupo(van.clone())) });
+                }
+                v.extend(van.iter().map(|j| Entrada { titulo: self.nombre_de(j), al_lado: "va en el grupo".into(), haz: con(j) }));
+                v.extend(self.contactos.iter().filter(|x| !van.contains(&x.0)).map(|(j, n)| e(n.clone(), con(j))));
+                v
+            }
+            Pagina::NombrarGrupo(van) => {
+                let n = c.buscar.trim();
+                if n.is_empty() {
+                    return Some(vec![]);
+                }
+                vec![Entrada { al_lado: cuantas(van.len()), ..e(format!("Crear «{n}»"), Haz::Orden(Orden::CreaGrupo { nombre: n.to_owned(), gente: van.clone() })) }]
+            }
             Pagina::Agregar(chat) => {
                 let Some(g) = self.grupos.get(chat) else { return Some(vec![]) };
                 let hay: HashSet<&str> = self.miembros.get(chat).into_iter().flatten().map(|m| m.0.as_str()).chain(g.gente.iter().map(|p| p.jid.as_str())).collect();
@@ -295,17 +371,22 @@ impl Ventana {
         let Some(g) = self.grupos.get(chat) else { return vec![] };
         let c = || chat.to_owned();
         let mut v = vec![];
+        if !g.esperan.is_empty() {
+            v.push(Entrada { titulo: "Quieren entrar…".into(), al_lado: cuantas(g.esperan.len()), haz: Haz::Pagina(Pagina::Esperan(c())) });
+        }
         if g.puedo_agregar {
             v.push(e("Agregar a alguien", Haz::Pagina(Pagina::Agregar(c()))));
         }
         if g.puedo_editar {
             v.push(e("Cambiar el nombre", Haz::Pagina(Pagina::Renombrar(c()))));
             v.push(e("Cambiar la foto", Haz::FotoGrupo(c())));
+            v.push(e(if g.descripcion.trim().is_empty() { "Escribir una descripción…" } else { "Cambiar la descripción…" }, Haz::Describir(c())));
         }
         if self.fotos.contains_key(chat) {
             v.push(e("Ver la foto", Haz::VerFoto(c())));
         }
         if g.soy_admin {
+            v.push(e("Quién puede qué…", Haz::Pagina(Pagina::AjustesGrupo(c()))));
             v.push(e("Copiar el enlace para entrar", Haz::Grupo(c(), CambioGrupo::Enlace { nuevo: false })));
             v.push(e(
                 "Anular el enlace y hacer otro…",

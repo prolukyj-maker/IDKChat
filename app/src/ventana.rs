@@ -805,7 +805,7 @@ impl Ventana {
                 self.pide(ui.ctx(), crate::atajos::Cosa::Bloquear);
                 ui.close();
             }
-            for (t, c) in [("Mensajes destacados…", crate::atajos::Cosa::Destacados), ("Mensajes programados…", crate::atajos::Cosa::Programados), ("Respuestas rápidas…", crate::atajos::Cosa::Respuestas)] {
+            for (t, c) in [("Crear un grupo…", crate::atajos::Cosa::NuevoGrupo), ("Mensajes destacados…", crate::atajos::Cosa::Destacados), ("Mensajes programados…", crate::atajos::Cosa::Programados), ("Respuestas rápidas…", crate::atajos::Cosa::Respuestas)] {
                 if ui.add(b(t)).clicked() {
                     self.pide(ui.ctx(), c);
                     ui.close();
@@ -1512,6 +1512,10 @@ impl Ventana {
                 }
             }
             Accion::IrA(id) => self.charla.ir_a = Some(id),
+            Accion::Responder if self.no_se_escribe().is_some() => {
+                let m = self.no_se_escribe().unwrap_or_default();
+                self.avisa(m);
+            }
             Accion::Responder => {
                 if self.editando.take().is_some() {
                     self.texto.clear();
@@ -1546,7 +1550,19 @@ impl Ventana {
     }
 
     // ── Escribir ─────────────────────────────────────────────────────────
+    /// Por qué no se puede escribir en el chat abierto, si no se puede.
+    fn no_se_escribe(&self) -> Option<&'static str> {
+        let j = &self.charla.jid;
+        if self.chats.iter().any(|c| c.jid == *j && c.fuera) {
+            return Some("Ya no eres parte de este grupo");
+        }
+        self.grupos.get(j).filter(|g| g.solo_admins && !g.soy_admin).map(|_| "Solo quienes administran pueden escribir aquí")
+    }
+
     fn alto_redactor(&self, ui: &Ui, ancho: f32) -> f32 {
+        if self.no_se_escribe().is_some() && self.editando.is_none() {
+            return 56.0;
+        }
         let g = ui.fonts_mut(|f| f.layout(if self.texto.is_empty() { "x".into() } else { self.texto.clone() }, tema::normal(self.aj.aspecto.tam), Color32::WHITE, (ancho - 200.0).max(80.0)));
         let texto = g.size().y.min(150.0);
         texto + 40.0 + if self.cita.is_some() { 54.0 } else { 0.0 } + if self.editando.is_some() { 40.0 } else { 0.0 } + if self.adjuntos.is_empty() { 0.0 } else { 88.0 }
@@ -1556,6 +1572,15 @@ impl Ventana {
         let pal = self.pal();
         ui.painter().rect_filled(r, 0, pal.panel);
         ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, pal.linea));
+        if let Some(t) = self.no_se_escribe().filter(|_| self.editando.is_none()) {
+            ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, t, tema::normal(14.0), pal.tenue);
+            (self.enfocar, self.cita) = (false, None);
+            // Sin cuadro donde escribir, ↑ lleva a los mensajes.
+            if self.zona == Zona::Escribir && !self.tapado() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                self.a_zona(ui.ctx(), Zona::Mensajes);
+            }
+            return;
+        }
         let mut y = r.top();
         if let Some(m) = self.cita.clone() {
             let b = Rect::from_min_size(pos2(r.left() + 20.0, y + 10.0), vec2(r.width() - 40.0, 42.0));
@@ -2012,6 +2037,7 @@ impl eframe::App for Ventana {
         self.pinta_pregunta(&ctx);
         self.pinta_formulario(&ctx);
         self.pinta_respuesta(&ctx);
+        self.pinta_descripcion(&ctx);
         self.pinta_atrasado(&ctx);
         self.pinta_comandos(&ctx);
         self.pinta_teclado(&ctx);

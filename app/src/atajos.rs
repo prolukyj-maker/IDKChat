@@ -93,6 +93,7 @@ cosas! {
     VerGrupos "ver_grupos" "Ver los grupos" Chats ["Ctrl+3"];
     VerArchivados "ver_archivados" "Ver los archivados" Chats ["Ctrl+4"];
     BuscarAqui "buscar_aqui" "Buscar en este chat" Chats ["Ctrl+F"];
+    NuevoGrupo "nuevo_grupo" "Crear un grupo" Chats ["Ctrl+Shift+N"];
     AlFinal "al_final" "Ir al último mensaje" Chats ["Ctrl+End"];
     FotoChat "foto_chat" "Ver la foto del chat" Chats [];
     PedirViejos "pedir_viejos" "Pedir mensajes anteriores al teléfono" Chats [];
