@@ -2,18 +2,20 @@
 //! se pinta solo si está a la vista: por eso una conversación enorme cuesta
 //! lo mismo que una corta.
 
+use crate::aspecto::Estilo;
+use crate::especial::{self, Partes};
 use crate::formato;
 use crate::imagenes::{Fuente, Imagenes};
 use crate::tema::{self, Paleta};
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use eframe::egui::{self, Color32, CornerRadius, Galley, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, text::LayoutJob, vec2};
-use idkchat_motor::{Entrega, Mensaje, Tipo};
+use idkchat_motor::{ANONIMO, Nombrado, Entrega, Mensaje, Tipo};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const MARGEN: f32 = 26.0;
-const RELLENO: Vec2 = vec2(12.0, 8.0);
 const COLA: f32 = 9.0;
 /// Lo que se corren los mensajes ajenos en un grupo para dejar ver la foto.
 const SANGRIA: f32 = 36.0;
@@ -35,6 +37,8 @@ pub struct Sitio {
 pub struct Fila {
     pub m: Mensaje,
     pub sitio: Sitio,
+    /// La tarjeta a la vista de un carrusel.
+    pub hoja: usize,
     medida: Option<Medida>,
 }
 
@@ -45,16 +49,28 @@ struct Medida {
     globo: Vec2,
     dia: Option<Arc<Galley>>,
     autor: Option<Arc<Galley>>,
-    cita: Option<(Arc<Galley>, Arc<Galley>, f32)>,
+    cita: Option<Citado>,
     medio: Option<Vec2>,
     detalle: Option<(Arc<Galley>, Arc<Galley>)>,
     texto: Option<Arc<Galley>>,
     enlaces: Vec<(Range<usize>, String)>,
+    menciones: Vec<(Range<usize>, String)>,
     hora: Arc<Galley>,
     /// La hora cabe al lado del último renglón.
     hora_al_lado: bool,
     reacciones: Option<Arc<Galley>>,
+    partes: Partes,
 }
+
+/// Lo citado: quién, qué y su foto al final.
+struct Citado {
+    quien: Arc<Galley>,
+    que: Arc<Galley>,
+    foto: bool,
+    tam: Vec2,
+}
+/// Lado de la foto de una cita.
+const FOTO_CITA: f32 = 46.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Accion {
@@ -69,7 +85,8 @@ pub enum Accion {
     Eliminar,
     Reintentar,
     GuardarComo,
-    CopiarImagen,
+    /// La imagen de ese archivo, al portapapeles.
+    CopiarImagen(PathBuf),
     Editar,
     Reenviar,
     GuardarSticker,
@@ -80,6 +97,26 @@ pub enum Accion {
     /// Mover el audio a esa parte, de 0 a 1.
     Saltar(f32),
     Velocidad,
+    /// Un botón del mensaje: (hoja, botón).
+    Pulsar(usize, usize),
+    /// Ver los renglones de una lista.
+    Lista(usize, usize),
+    Votar(usize),
+    /// Abrir la página que trae, aislada.
+    Html,
+    AbrirUnaVez,
+    /// A un número con WhatsApp.
+    Escribirle(String),
+    /// Tocaron una mención: el número que lleva.
+    Quien(String),
+    Destacar(bool),
+    Transcribir,
+    /// Pasar a esa tarjeta de un carrusel.
+    Hoja(usize),
+    /// La foto de esa tarjeta, en grande.
+    VerHoja(usize),
+    /// Entrar al grupo al que invita ese botón.
+    Entrar(usize),
 }
 
 /// Nombres conocidos, por JID.
@@ -88,13 +125,30 @@ impl Nombres<'_> {
     pub fn de(&self, jid: &str) -> String {
         self.0.get(jid).cloned().unwrap_or_else(|| idkchat_motor::nombre_de_jid(jid))
     }
-    /// A quién se nombra con `@573…`.
-    pub fn mencion(&self, num: &str) -> Option<String> {
-        ["s.whatsapp.net", "lid"].iter().find_map(|s| self.0.get(&format!("{num}@{s}")).cloned())
+    /// Cómo se nombra a alguien: su nombre o, si no, su teléfono. Un `@lid`
+    /// no se enseña nunca.
+    pub fn llama(&self, n: &Nombrado) -> String {
+        if n.yo {
+            return "Tú".into();
+        }
+        self.0.get(&n.jid).cloned().unwrap_or_else(|| if n.jid.ends_with("@lid") { ANONIMO.into() } else { idkchat_motor::nombre_de_jid(&n.jid) })
+    }
+    /// A quién se nombra con `@573…`. `None`: es un número cualquiera.
+    pub fn mencion(&self, num: &str, nombra: &[Nombrado]) -> Option<String> {
+        nombra.iter().find(|n| n.num == num).map(|n| self.llama(n))
     }
     /// En una línea y sin marcas de formato.
-    pub fn plano(&self, t: &str) -> String {
-        formato::plano(t, &|n| self.mencion(n))
+    pub fn plano(&self, t: &str, nombra: &[Nombrado]) -> String {
+        formato::plano(t, &|n| self.mencion(n, nombra))
+    }
+    /// Con los nombres puestos y las marcas intactas.
+    pub fn copia(&self, t: &str, nombra: &[Nombrado]) -> String {
+        formato::con_nombres(t, &|n| self.mencion(n, nombra))
+    }
+    /// Lo que dice un aviso; en un grupo empieza por quién escribe.
+    pub fn aviso(&self, autor: &str, t: &str, nombra: &[Nombrado]) -> String {
+        let t = self.plano(t, nombra);
+        if autor.is_empty() { t } else { format!("{autor}: {t}") }
     }
 }
 
@@ -109,11 +163,14 @@ pub struct Oyendo {
 
 pub struct Contexto<'a> {
     pub pal: Paleta,
+    pub estilo: Estilo,
     pub trama: &'a egui::TextureHandle,
     pub imagenes: &'a mut Imagenes,
     pub bajando: bool,
     pub fallo: Option<&'a str>,
     pub resaltado: bool,
+    /// Elegido con el teclado.
+    pub elegido: bool,
     /// Había un menú abierto: el clic que lo cierra no hace nada más.
     pub menu: bool,
     pub audio: Option<Oyendo>,
@@ -130,8 +187,8 @@ pub fn hora_corta(hora: i64) -> String {
     let (tarde, h) = t.hour12();
     format!("{h}:{:02} {}", t.minute(), if tarde { "p. m." } else { "a. m." })
 }
-const DIAS: [&str; 7] = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"];
-const MESES: [&str; 12] = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+pub const DIAS: [&str; 7] = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"];
+pub const MESES: [&str; 12] = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
 
 pub fn dia_largo(hora: i64, ahora: i64) -> String {
     let (d, h) = (local(hora).date_naive(), local(ahora).date_naive());
@@ -158,6 +215,12 @@ pub fn cuando(hora: i64, ahora: i64) -> String {
         _ => format!("{}/{}/{:02}", d.day(), d.month(), d.year() % 100),
     }
 }
+/// «14 de marzo, 3:00 p. m.», con el año si no es este.
+pub fn dia_y_hora(hora: i64) -> String {
+    let t = local(hora);
+    let de = if t.year() == Local::now().year() { String::new() } else { format!(" de {}", t.year()) };
+    format!("{} de {}{de}, {}", t.day(), MESES[t.month0() as usize], hora_corta(hora))
+}
 pub fn peso(b: u64) -> String {
     match b {
         0 => String::new(),
@@ -180,6 +243,22 @@ fn una_linea(ui: &Ui, t: &str, f: egui::FontId, ancho: f32, filas: usize) -> Arc
     ui.fonts_mut(|x| x.layout_job(j))
 }
 
+/// Lo que ocupan esas letras, un rectángulo por renglón.
+fn renglones(g: &Galley, r: &Range<usize>) -> Vec<Rect> {
+    let mut v = vec![];
+    let mut i = 0;
+    for f in &g.rows {
+        let n = f.glyphs.len();
+        let (a, b) = (r.start.max(i), r.end.min(i + n));
+        if a < b {
+            let (p, q) = (&f.glyphs[a - i], &f.glyphs[b - i - 1]);
+            v.push(Rect::from_min_max(pos2(f.pos.x + p.pos.x, f.pos.y), pos2(f.pos.x + q.max_x(), f.pos.y + f.size.y)));
+        }
+        i += n + usize::from(f.ends_with_newline);
+    }
+    v
+}
+
 /// Cuando un mensaje son solo unos pocos emojis, se muestran grandes. Una
 /// familia o una bandera son varias letras, pero un solo emoji.
 fn solo_emojis(t: &str) -> bool {
@@ -190,7 +269,7 @@ fn solo_emojis(t: &str) -> bool {
 
 impl Fila {
     pub fn nueva(m: Mensaje) -> Fila {
-        Fila { m, sitio: Sitio::default(), medida: None }
+        Fila { m, sitio: Sitio::default(), hoja: 0, medida: None }
     }
     pub fn cambia(&mut self) {
         self.medida = None;
@@ -203,26 +282,29 @@ impl Fila {
     }
 
     /// Alto total que ocupa en la conversación.
-    pub fn alto(&mut self, ui: &Ui, ancho: f32, ahora: i64, nombres: &Nombres) -> f32 {
+    pub fn alto(&mut self, ui: &Ui, ancho: f32, ahora: i64, nombres: &Nombres, e: &Estilo) -> f32 {
         if self.medida.as_ref().is_none_or(|x| (x.ancho_dado - ancho).abs() > 0.5) {
-            self.medida = Some(self.mide(ui, ancho, ahora, nombres));
+            self.medida = Some(self.mide(ui, ancho, ahora, nombres, e));
         }
         self.medida.as_ref().map(|x| x.alto).unwrap_or(0.0)
     }
 
-    fn mide(&self, ui: &Ui, ancho: f32, ahora: i64, nombres: &Nombres) -> Medida {
+    fn mide(&self, ui: &Ui, ancho: f32, ahora: i64, nombres: &Nombres, est: &Estilo) -> Medida {
         let m = &self.m;
+        let (k, relleno) = (est.k, est.relleno());
         let max = ((ancho - 2.0 * MARGEN - if self.sitio.grupo { SANGRIA } else { 0.0 }) * 0.72).clamp(160.0, 520.0);
-        let util = max - 2.0 * RELLENO.x;
+        let util = max - 2.0 * relleno.x;
+        // Un sticker va suelto, salvo que responda a algo: ahí lleva globo.
         let sticker = m.tipo == Tipo::Sticker;
+        let suelto = sticker && m.cita.is_none();
 
-        let etiqueta = format!("{}{}", if m.editado { "editado · " } else { "" }, hora_corta(m.hora));
+        let etiqueta = format!("{}{}{}", if m.destacado { "★ " } else { "" }, if m.editado { "editado · " } else { "" }, hora_corta(m.hora));
         let hora = ui.fonts_mut(|f| f.layout_no_wrap(etiqueta, tema::normal(10.5), Color32::PLACEHOLDER));
         // Espacio para las marcas de entrega.
         let ancho_hora = hora.size().x + if m.mio && m.tipo != Tipo::Eliminado { 21.0 } else { 0.0 };
 
         let dia = self.sitio.dia.then(|| ui.fonts_mut(|f| f.layout_no_wrap(dia_largo(m.hora, ahora), tema::fuerte(11.5), Color32::PLACEHOLDER)));
-        let autor = self.sitio.autor.then(|| una_linea(ui, &nombres.de(&m.autor), tema::fuerte(12.5), util, 1));
+        let autor = self.sitio.autor.then(|| una_linea(ui, &nombres.de(&m.autor), tema::fuerte(12.5 * k), util, 1));
 
         let mut medio = None;
         let mut detalle = None;
@@ -252,33 +334,35 @@ impl Fila {
         }
 
         let cuerpo = match m.tipo {
+            _ if m.extra != Default::default() && especial::cuerpo(m).is_some() => especial::cuerpo(m).unwrap_or_default(),
             Tipo::Eliminado => if m.mio { "Eliminaste este mensaje".to_owned() } else { "Se eliminó este mensaje".to_owned() },
             Tipo::UnaVez => "Mensaje de una sola vista. Ábrelo en tu teléfono.".to_owned(),
             Tipo::Desconocido => "Mensaje no compatible todavía".to_owned(),
             Tipo::Contacto => format!("Contacto: {}", m.texto),
             Tipo::Interactivo if m.texto.is_empty() => m.tipo.resumen().to_owned(),
+            Tipo::Voz | Tipo::Audio if m.texto.is_empty() => m.transcrito.clone(),
             _ => m.texto.clone(),
         };
-        let aviso = matches!(m.tipo, Tipo::Eliminado | Tipo::UnaVez | Tipo::Desconocido);
-        let mut enl = vec![];
+        let aviso = matches!(m.tipo, Tipo::Eliminado | Tipo::UnaVez | Tipo::Desconocido) || (matches!(m.tipo, Tipo::Voz | Tipo::Audio) && m.texto.is_empty());
+        let (mut enl, mut menciones) = (vec![], vec![]);
         let ancho_texto = medio.filter(|_| detalle.is_none() && !sticker).map(|x| x.x).unwrap_or(util);
         let texto = (!cuerpo.is_empty()).then(|| {
             let grande = m.tipo == Tipo::Texto && m.cita.is_none() && solo_emojis(&cuerpo);
-            let fuente = tema::normal(if grande { 34.0 } else if aviso { 13.0 } else { 14.5 });
+            let fuente = tema::normal(k * if grande { 34.0 } else if aviso { 13.0 } else { 14.5 });
             let mut j = LayoutJob { wrap: egui::text::TextWrapping { max_width: ancho_texto, ..Default::default() }, ..Default::default() };
-            let base = egui::TextFormat { font_id: fuente.clone(), color: Color32::PLACEHOLDER, line_height: (!grande).then_some(20.0), italics: aviso, ..Default::default() };
+            let base = egui::TextFormat { font_id: fuente.clone(), color: Color32::PLACEHOLDER, line_height: (!grande).then_some(20.0 * k), italics: aviso, ..Default::default() };
             if aviso || grande {
                 j.append(&cuerpo, 0.0, base);
             } else {
-                let x = formato::lee(&cuerpo, &|n| nombres.mencion(n));
-                enl = x.enlaces;
+                let x = formato::lee(&cuerpo, &|n| nombres.mencion(n, &m.nombra));
+                (enl, menciones) = (x.enlaces, x.menciones);
                 let mut i = 0;
                 for (t, e) in x.tramos {
                     let mut f = base.clone();
                     if e & formato::CODIGO != 0 {
-                        f.font_id = egui::FontId::monospace(13.0);
+                        f.font_id = egui::FontId::monospace(13.0 * k);
                     } else if e & formato::NEGRITA != 0 {
-                        f.font_id = tema::fuerte(14.5);
+                        f.font_id = tema::fuerte(14.5 * k);
                     }
                     f.italics = e & (formato::CURSIVA | formato::CITA) != 0;
                     if e & formato::TACHADO != 0 {
@@ -307,11 +391,17 @@ impl Fila {
             ui.fonts_mut(|f| f.layout_job(j))
         });
 
+        let partes = especial::mide(ui, m, util, texto.as_ref().map(|t| t.size().x).unwrap_or(0.0), self.hoja, k, &|j| nombres.de(j));
         let cita = m.cita.as_ref().map(|c| {
-            let quien = una_linea(ui, &nombres.de(&c.autor), tema::fuerte(12.0), util - 22.0, 1);
-            let que = una_linea(ui, &if c.texto.is_empty() { "Mensaje".to_owned() } else { nombres.plano(&c.texto) }, tema::normal(12.5), util - 22.0, 3);
+            let foto = !c.mini.is_empty() || c.archivo.is_some();
+            // Junto a un sticker, una cita muy ancha se ve enorme.
+            let cabe = if sticker { util.min(290.0) } else { util } - 22.0 - if foto { FOTO_CITA + 8.0 } else { 0.0 };
+            let quien = una_linea(ui, &nombres.de(&c.autor), tema::fuerte(12.0 * k), cabe, 1);
+            let que = una_linea(ui, &if c.texto.is_empty() { "Mensaje".to_owned() } else { nombres.plano(&c.texto, &c.nombra) }, tema::normal(12.5 * k), cabe, 3);
+            let w = quien.size().x.max(que.size().x) + 22.0;
             let alto = quien.size().y + que.size().y + 10.0;
-            (quien, que, alto)
+            let tam = if foto { vec2(w + FOTO_CITA + 8.0, alto.max(FOTO_CITA)) } else { vec2(w, alto) };
+            Citado { quien, que, foto, tam }
         });
 
         // Ancho del contenido.
@@ -321,9 +411,9 @@ impl Fila {
             w = w.max(a.size().x);
             h += a.size().y + 3.0;
         }
-        if let Some((a, b, alto)) = &cita {
-            w = w.max(a.size().x.max(b.size().x) + 22.0);
-            h += alto + 6.0;
+        if let Some(c) = &cita {
+            w = w.max(c.tam.x);
+            h += c.tam.y + 6.0;
         }
         if let Some(x) = medio {
             w = w.max(match &detalle {
@@ -331,6 +421,12 @@ impl Fila {
                 None => x.x,
             });
             h += x.y;
+        }
+        for c in [&partes.arriba, &partes.abajo].into_iter().flatten() {
+            w = w.max(c.tam.x);
+        }
+        if let Some(a) = &partes.arriba {
+            h += a.tam.y + 7.0;
         }
         let mut hora_al_lado = false;
         match &texto {
@@ -341,7 +437,9 @@ impl Fila {
                 w = w.max(t.size().x);
                 let ultima = t.rows.last().map(|r| r.rect().width()).unwrap_or(0.0);
                 h += t.size().y;
-                if ultima + 12.0 + ancho_hora <= w.max((ultima + 12.0 + ancho_hora).min(util)) {
+                if let Some(a) = &partes.abajo {
+                    h += a.tam.y + 7.0 + 18.0;
+                } else if ultima + 12.0 + ancho_hora <= w.max((ultima + 12.0 + ancho_hora).min(util)) {
                     w = w.max(ultima + 12.0 + ancho_hora);
                     hora_al_lado = true;
                 } else {
@@ -349,18 +447,18 @@ impl Fila {
                 }
             }
             // Una foto sin texto lleva la hora encima.
-            None if medio.is_some() && detalle.is_none() => hora_al_lado = true,
-            None => h += 15.0,
+            None if medio.is_some() && detalle.is_none() && (suelto || !sticker) => hora_al_lado = true,
+            None => h += 15.0 + partes.abajo.as_ref().map(|a| a.tam.y + 3.0).unwrap_or(0.0),
         }
         w = w.max(ancho_hora);
-        let globo = if sticker { vec2(148.0, h + if cita.is_some() { 6.0 } else { 0.0 }) } else { vec2(w, h) + RELLENO * 2.0 };
+        let globo = if suelto { vec2(148.0, h) } else { vec2(w, h) + relleno * 2.0 };
 
         let reacciones = (!m.reacciones.is_empty()).then(|| {
             let t = m.reacciones.iter().map(|(e, n)| if *n > 1 { format!("{e} {n}") } else { e.clone() }).collect::<Vec<_>>().join("  ");
             ui.fonts_mut(|f| f.layout_no_wrap(t, tema::normal(13.0), Color32::PLACEHOLDER))
         });
-        let alto = globo.y + if self.sitio.primero { 10.0 } else { 3.0 } + if dia.is_some() { 44.0 } else { 0.0 } + if reacciones.is_some() { 19.0 } else { 0.0 };
-        Medida { ancho_dado: ancho, alto, globo, dia, autor, cita, medio, detalle, texto, enlaces: enl, hora, hora_al_lado, reacciones }
+        let alto = globo.y + est.separa(self.sitio.primero) + if dia.is_some() { 44.0 } else { 0.0 } + if reacciones.is_some() { 19.0 } else { 0.0 };
+        Medida { ancho_dado: ancho, alto, globo, dia, autor, cita, medio, detalle, texto, enlaces: enl, menciones, hora, hora_al_lado, reacciones, partes }
     }
 
     /// Pinta la fila dentro de `r` y devuelve lo que la persona pidió.
@@ -380,10 +478,14 @@ impl Fila {
             let linea = Stroke::new(1.0, pal.linea);
             p.hline(r.left() + MARGEN..=caja.left() - 10.0, c.y, linea);
             p.hline(caja.right() + 10.0..=r.right() - MARGEN, c.y, linea);
+            if cx.estilo.foto {
+                p.rect_filled(caja, 9, pal.fondo);
+            }
             p.galley(caja.center() - d.size() / 2.0, d.clone(), pal.tenue);
             y += 44.0;
         }
-        y += if self.sitio.primero { 10.0 } else { 3.0 };
+        y += cx.estilo.separa(self.sitio.primero);
+        let relleno = cx.estilo.relleno();
 
         let g = if m.mio { Rect::from_min_size(pos2(r.right() - MARGEN - x.globo.x, y), x.globo) } else { Rect::from_min_size(pos2(r.left() + MARGEN + if self.sitio.grupo { SANGRIA } else { 0.0 }, y), x.globo) };
         let resp = ui.interact(g, id, Sense::click());
@@ -391,61 +493,105 @@ impl Fila {
             p.rect_filled(Rect::from_x_y_ranges(r.x_range(), g.y_range().expand(4.0)), 0, pal.trama.gamma_multiply(3.0));
         }
 
+        if cx.elegido {
+            let punta = if self.sitio.primero && (m.tipo != Tipo::Sticker || m.cita.is_some()) { COLA } else { 0.0 };
+            let r = if m.mio { g.with_max_x(g.right() + punta) } else { g.with_min_x(g.left() - punta) };
+            p.rect_stroke(r.expand(4.0), cx.estilo.esquina(), Stroke::new(2.5, pal.texto), StrokeKind::Middle);
+        }
         let sticker = m.tipo == Tipo::Sticker;
-        let (fondo, tinta, suave) = if sticker {
+        let suelto = sticker && m.cita.is_none();
+        let (fondo, tinta, suave) = if suelto {
             (Color32::TRANSPARENT, pal.texto, pal.tenue)
         } else if m.mio {
-            (pal.realce, pal.sobre_realce, if pal.realce.r() > 128 { Color32::from_rgb(104, 102, 96) } else { Color32::from_rgb(176, 174, 166) })
+            (pal.realce, pal.sobre_realce, pal.sobre_tenue)
         } else {
             (pal.panel, pal.texto, pal.tenue)
         };
-        if !sticker {
-            globo(&p, g, m.mio, self.sitio.primero, fondo, if m.mio { Stroke::NONE } else { Stroke::new(1.5, pal.texto) });
+        if !suelto {
+            globo(&p, g, m.mio, self.sitio.primero, cx.estilo.esquina(), fondo, if m.mio && !pal.borde_propio { Stroke::NONE } else { Stroke::new(1.5, pal.texto) });
+            // Me nombran a mí: una banda al margen, que se ve de reojo.
+            if !m.mio && m.nombra.iter().any(|n| n.yo) {
+                p.rect_filled(Rect::from_min_max(pos2(g.right() + 6.0, g.top()), pos2(g.right() + 10.0, g.bottom())), 2, pal.texto);
+            }
         }
 
-        let dentro = if sticker { g } else { g.shrink2(RELLENO) };
+        let dentro = if suelto { g } else { g.shrink2(relleno) };
         let mut c = dentro.min;
         if let Some(a) = &x.autor {
             p.galley(c, a.clone(), tinta);
             c.y += a.size().y + 3.0;
         }
-        if let Some((a, b, alto)) = &x.cita {
-            let caja = Rect::from_min_size(c, vec2(if sticker { 220.0 } else { dentro.width() }, *alto));
+        if let (Some(k), Some(cita)) = (&x.cita, &m.cita) {
+            let alto = k.tam.y;
+            let caja = Rect::from_min_size(c, vec2(dentro.width(), alto));
             let rc = ui.interact(caja, id.with("cita"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             p.rect_filled(caja, 3, tinta.gamma_multiply(if rc.hovered() { 0.14 } else { 0.08 }));
-            p.rect_filled(Rect::from_min_size(caja.min, vec2(3.0, *alto)), 1, tinta);
-            p.galley(caja.min + vec2(11.0, 4.0), a.clone(), tinta);
-            p.galley(caja.min + vec2(11.0, 5.0 + a.size().y), b.clone(), suave);
+            p.rect_filled(Rect::from_min_size(caja.min, vec2(3.0, alto)), 1, tinta);
+            p.galley(caja.min + vec2(11.0, 4.0), k.quien.clone(), tinta);
+            p.galley(caja.min + vec2(11.0, 5.0 + k.quien.size().y), k.que.clone(), suave);
+            if k.foto {
+                let r = caja.with_min_x(caja.right() - FOTO_CITA);
+                let i = match &cita.archivo {
+                    Some(a) => cx.imagenes.archivo(a, 160.0),
+                    None => cx.imagenes.pide(Fuente::Dentro(format!("{}|{}|cita", m.chat, m.id)), 160.0, || Some(cita.mini.clone())),
+                };
+                if let Some((t, tam)) = i.map(|i| (i.cuadro(ui.ctx()), i.tam)) {
+                    pinta_foto(&p, r, t, tam, 3, cita.archivo.is_some());
+                }
+            }
             if rc.clicked() {
-                acc = m.cita.as_ref().map(|c| Accion::IrA(c.id.clone()));
+                acc = Some(Accion::IrA(cita.id.clone()));
             }
             c.y += alto + 6.0;
         }
+        // En un globo más ancho, el sticker va al centro.
+        let corre = if sticker { (dentro.width() - 148.0) / 2.0 } else { 0.0 };
         if let Some(t) = x.medio {
-            let caja = Rect::from_min_size(c, vec2(if x.detalle.is_some() { dentro.width() } else { t.x }, t.y));
+            let caja = Rect::from_min_size(c + vec2(corre, 0.0), vec2(if x.detalle.is_some() { dentro.width() } else { t.x }, t.y));
             let rm = ui.interact(caja, id.with("medio"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             if matches!(m.tipo, Tipo::Voz | Tipo::Audio) {
                 self.pinta_audio(ui, &p, caja, cx, tinta, suave, id, &rm, &mut acc);
             } else {
                 self.pinta_medio(ui, &p, caja, x, cx, tinta, suave);
                 if rm.clicked() {
-                    acc = Some(self.al_tocar());
+                    acc = Some(al_tocar(m));
                 }
             }
             menu(&rm, m, &mut del_menu);
             c.y += t.y;
+        }
+        if let Some(a) = &x.partes.arriba {
+            let t = a.pinta(ui, &p, c, m, cx, tinta, suave, id.with("arriba"), &mut |r| menu(r, m, &mut del_menu));
+            acc = acc.or(t);
+            c.y += a.tam.y + 7.0;
         }
         if let Some(t) = &x.texto {
             if x.medio.is_some() {
                 c.y += 7.0;
             }
             let color = if matches!(m.tipo, Tipo::Eliminado | Tipo::UnaVez | Tipo::Desconocido) { suave } else { tinta };
+            let sobre = resp.hover_pos().filter(|r| Rect::from_min_size(c, t.size()).contains(*r)).map(|r| r - c);
+            for (r, num) in &x.menciones {
+                let yo = m.nombra.iter().any(|n| n.yo && n.num == *num);
+                let cajas = renglones(t, r);
+                let encima = !yo && sobre.is_some_and(|s| cajas.iter().any(|k| k.contains(s.to_pos2())));
+                if yo || encima {
+                    for k in &cajas {
+                        p.rect_filled(k.translate(c.to_vec2()).expand2(vec2(2.0, 0.0)), 3, tinta.gamma_multiply(if yo { 0.18 } else { 0.1 }));
+                    }
+                }
+                if encima {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        acc = Some(Accion::Quien(num.clone()));
+                    }
+                }
+            }
             p.galley(c, t.clone(), color);
             if !x.enlaces.is_empty()
-                && let Some(raton) = resp.hover_pos()
-                && Rect::from_min_size(c, t.size()).contains(raton)
+                && let Some(raton) = sobre
             {
-                let i = t.cursor_from_pos(raton - c).index;
+                let i = t.cursor_from_pos(raton).index;
                 if let Some((_, u)) = x.enlaces.iter().find(|(r, _)| r.contains(&usize::from(i))) {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     if resp.clicked() {
@@ -453,13 +599,18 @@ impl Fila {
                     }
                 }
             }
+            c.y += t.size().y + 7.0;
+        }
+        if let Some(a) = &x.partes.abajo {
+            let t = a.pinta(ui, &p, c, m, cx, tinta, suave, id.with("abajo"), &mut |r| menu(r, m, &mut del_menu));
+            acc = acc.or(t);
         }
 
         // Hora y marcas de entrega.
         let marcas = m.mio && m.tipo != Tipo::Eliminado;
         let ancho = x.hora.size().x + if marcas { 21.0 } else { 0.0 };
         let sobre_foto = x.hora_al_lado && x.texto.is_none();
-        let fin = if sobre_foto { g.max - vec2(if sticker { 2.0 } else { RELLENO.x + 8.0 }, if sticker { 0.0 } else { RELLENO.y + 7.0 }) } else { dentro.max };
+        let fin = if sobre_foto { g.max - vec2(if sticker { 2.0 } else { relleno.x + 8.0 }, if sticker { 0.0 } else { relleno.y + 7.0 }) } else { dentro.max };
         let ph = fin - vec2(ancho, x.hora.size().y);
         let color = if sobre_foto {
             let caja = Rect::from_min_max(ph, fin).expand2(vec2(7.0, 3.0));
@@ -470,7 +621,7 @@ impl Fila {
         };
         p.galley(ph, x.hora.clone(), color);
         if marcas {
-            pinta_entrega(&p, pos2(fin.x - 16.0, ph.y + x.hora.size().y / 2.0), m.entrega, color, if sobre_foto { Color32::WHITE } else { tinta });
+            pinta_entrega(&p, pos2(fin.x - 16.0, ph.y + x.hora.size().y / 2.0), m.entrega, color, if suelto { pal.texto } else if sobre_foto { Color32::WHITE } else { tinta });
         }
         if m.entrega == Entrega::Fallo && m.mio {
             let c = pos2(g.left() - 18.0, g.center().y);
@@ -495,15 +646,6 @@ impl Fila {
             acc = Some(Accion::Responder);
         }
         del_menu.or(acc.filter(|_| !cx.menu))
-    }
-
-    fn al_tocar(&self) -> Accion {
-        let listo = self.m.archivo.is_some();
-        match self.m.tipo {
-            Tipo::Imagen | Tipo::Video | Tipo::Gif if listo => Accion::Ver,
-            _ if listo => Accion::Abrir,
-            _ => Accion::Descargar,
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -654,6 +796,54 @@ impl Fila {
     }
 }
 
+/// Las reacciones que están a un toque.
+pub const RAPIDAS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🔥"];
+
+/// Lo que se puede hacer con un mensaje ahora mismo, en orden.
+pub fn opciones(m: &Mensaje) -> Vec<(String, Accion)> {
+    let mut v = especial::opciones(m);
+    let mut op = |si: bool, t: &str, a: Accion| {
+        if si {
+            v.push((t.to_owned(), a));
+        }
+    };
+    let archivo = m.tipo.tiene_archivo();
+    op(m.tipo != Tipo::Eliminado, "Responder", Accion::Responder);
+    op(!m.texto.is_empty(), "Copiar texto", Accion::Copiar(m.texto.clone()));
+    let listo = matches!(m.entrega, Entrega::Enviado | Entrega::Entregado | Entrega::Leido);
+    let hace = chrono::Utc::now().timestamp() - m.hora;
+    op(m.mio && m.tipo == Tipo::Texto && listo && hace < 14 * 60, "Editar", Accion::Editar);
+    op((archivo || !m.texto.is_empty()) && m.caduca == 0 && !matches!(m.tipo, Tipo::Eliminado | Tipo::UnaVez) && (listo || !m.mio), "Reenviar", Accion::Reenviar);
+    op(m.tipo == Tipo::Sticker && m.archivo.is_some(), "Guardar sticker", Accion::GuardarSticker);
+    if let Some(a) = m.archivo.as_ref().filter(|_| matches!(m.tipo, Tipo::Imagen | Tipo::Sticker)) {
+        op(true, "Copiar imagen", Accion::CopiarImagen(a.clone()));
+    }
+    for (_, u) in formato::enlaces(&m.texto).into_iter().take(3) {
+        op(true, "Copiar enlace", Accion::Copiar(u));
+    }
+    op(archivo && m.archivo.is_some(), "Abrir con otra app", Accion::Abrir);
+    op(archivo && m.archivo.is_some(), "Guardar en Descargas", Accion::GuardarComo);
+    op(archivo && m.archivo.is_none(), "Descargar", Accion::Descargar);
+    op(m.tipo != Tipo::Eliminado, if m.destacado { "Quitar de destacados" } else { "Destacar" }, Accion::Destacar(!m.destacado));
+    op(matches!(m.tipo, Tipo::Voz | Tipo::Audio) && m.archivo.is_some(), if m.transcrito.is_empty() { "Pasar a texto" } else { "Pasar a texto otra vez" }, Accion::Transcribir);
+    op(!m.transcrito.is_empty(), "Copiar la transcripción", Accion::Copiar(m.transcrito.clone()));
+    op(!m.mi_reaccion.is_empty(), "Quitar mi reacción", Accion::Reaccionar(String::new()));
+    op(m.mio && m.entrega == Entrega::Fallo, "Reintentar envío", Accion::Reintentar);
+    op(m.mio && m.tipo != Tipo::Eliminado && m.entrega != Entrega::Pendiente, if m.entrega == Entrega::Fallo { "Descartar" } else { "Eliminar para todos" }, Accion::Eliminar);
+    v.extend(especial::opciones_adjuntas(m));
+    v
+}
+
+/// Lo que pasa al tocar un mensaje con archivo.
+pub fn al_tocar(m: &Mensaje) -> Accion {
+    let listo = m.archivo.is_some();
+    match m.tipo {
+        Tipo::Imagen | Tipo::Video | Tipo::Gif if listo => Accion::Ver,
+        _ if listo => Accion::Abrir,
+        _ => Accion::Descargar,
+    }
+}
+
 /// Opciones al hacer clic derecho.
 fn menu(r: &Response, m: &Mensaje, acc: &mut Option<Accion>) {
     r.context_menu(|ui| {
@@ -661,7 +851,7 @@ fn menu(r: &Response, m: &Mensaje, acc: &mut Option<Accion>) {
         if m.tipo != Tipo::Eliminado {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                for e in ["👍", "❤️", "😂", "😮", "😢", "🔥"] {
+                for e in RAPIDAS {
                     let b = egui::Button::new(egui::RichText::new(e).size(19.0)).frame(false).min_size(vec2(32.0, 32.0));
                     if ui.add(b).clicked() {
                         *acc = Some(Accion::Reaccionar(e.to_owned()));
@@ -675,36 +865,17 @@ fn menu(r: &Response, m: &Mensaje, acc: &mut Option<Accion>) {
             });
             ui.separator();
         }
-        let mut op = |si: bool, t: &str, a: Accion| {
-            if si && ui.add(egui::Button::selectable(false, t).min_size(vec2(224.0, 28.0))).clicked() {
+        for (t, a) in opciones(m) {
+            if ui.add(egui::Button::selectable(false, t).min_size(vec2(224.0, 28.0))).clicked() {
                 *acc = Some(a);
                 ui.close();
             }
-        };
-        let archivo = m.tipo.tiene_archivo();
-        op(m.tipo != Tipo::Eliminado, "Responder", Accion::Responder);
-        op(!m.texto.is_empty(), "Copiar texto", Accion::Copiar(m.texto.clone()));
-        let listo = matches!(m.entrega, Entrega::Enviado | Entrega::Entregado | Entrega::Leido);
-        let hace = chrono::Utc::now().timestamp() - m.hora;
-        op(m.mio && m.tipo == Tipo::Texto && listo && hace < 14 * 60, "Editar", Accion::Editar);
-        op((archivo || !m.texto.is_empty()) && m.caduca == 0 && !matches!(m.tipo, Tipo::Eliminado | Tipo::UnaVez) && (listo || !m.mio), "Reenviar", Accion::Reenviar);
-        op(m.tipo == Tipo::Sticker && m.archivo.is_some(), "Guardar sticker", Accion::GuardarSticker);
-        op(m.tipo == Tipo::Imagen && m.archivo.is_some(), "Copiar imagen", Accion::CopiarImagen);
-        for (_, u) in formato::enlaces(&m.texto).into_iter().take(3) {
-            op(true, "Copiar enlace", Accion::Copiar(u));
         }
-        op(archivo && m.archivo.is_some(), "Abrir con otra app", Accion::Abrir);
-        op(archivo && m.archivo.is_some(), "Guardar en Descargas", Accion::GuardarComo);
-        op(archivo && m.archivo.is_none(), "Descargar", Accion::Descargar);
-        op(!m.mi_reaccion.is_empty(), "Quitar mi reacción", Accion::Reaccionar(String::new()));
-        op(m.mio && m.entrega == Entrega::Fallo, "Reintentar envío", Accion::Reintentar);
-        op(m.mio && m.tipo != Tipo::Eliminado && m.entrega != Entrega::Pendiente, if m.entrega == Entrega::Fallo { "Descartar" } else { "Eliminar para todos" }, Accion::Eliminar);
     });
 }
 
 /// El globo, con su punta si abre la racha.
-fn globo(p: &Painter, r: Rect, mio: bool, punta: bool, fondo: Color32, borde: Stroke) {
-    let n = 9;
+fn globo(p: &Painter, r: Rect, mio: bool, punta: bool, n: u8, fondo: Color32, borde: Stroke) {
     let esquina = CornerRadius { nw: if punta && !mio { 0 } else { n }, ne: if punta && mio { 0 } else { n }, sw: n, se: n };
     if !punta {
         p.rect(r, esquina, fondo, borde, StrokeKind::Middle);
@@ -714,7 +885,8 @@ fn globo(p: &Painter, r: Rect, mio: bool, punta: bool, fondo: Color32, borde: St
     let mut v: Vec<Pos2> = vec![];
     let rad = n as f32;
     let arco = |v: &mut Vec<Pos2>, c: Pos2, a: f32| {
-        for i in 0..=6 {
+        // Sin redondeo, la esquina es un solo punto.
+        for i in 0..=if n == 0 { 0 } else { 6 } {
             let t = (a + i as f32 * 15.0).to_radians();
             v.push(c + vec2(t.cos(), t.sin()) * rad);
         }

@@ -1,7 +1,7 @@
 //! Imágenes en pantalla: se decodifican en otro hilo, se guardan a la medida
 //! en que se ven y se sueltan cuando dejan de usarse.
 
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions, Vec2, vec2};
+use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions, Vec2, vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -143,9 +143,32 @@ impl Imagenes {
     pub fn archivo(&mut self, r: &std::path::Path, lado: f32) -> Option<&Imagen> {
         self.pide(Fuente::Archivo(r.to_owned()), lado, || None)
     }
+    /// Ya hay alguna versión de ese archivo lista para dibujar.
+    #[cfg(test)]
+    pub fn lista(&self, r: &std::path::Path) -> bool {
+        self.todas.iter().any(|(k, e)| k.0 == Fuente::Archivo(r.to_owned()) && k.1 >= 1024 && matches!(e, Estado::Lista(_)))
+    }
     pub fn olvida(&mut self, r: &std::path::Path) {
         self.todas.retain(|k, _| k.0 != Fuente::Archivo(r.to_owned()));
     }
+}
+
+/// Una foto lista para ir de fondo: derecha, sin datos de más (dónde se tomó,
+/// con qué cámara) y del tamaño que hace falta.
+pub fn para_fondo(d: &[u8]) -> Result<Vec<u8>, String> {
+    let (i, _) = decodifica(d, 1920)?.into_iter().next().ok_or("la imagen está vacía")?;
+    let [a, b] = i.resolution();
+    // Lo transparente queda sobre negro: un JPEG no lo guarda.
+    let px: Vec<u8> = i.pixels().iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect();
+    let mut v = vec![];
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut v, 86).encode(&px, a as u32, b as u32, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
+    Ok(v)
+}
+
+/// Los colores de una imagen, en pequeño.
+pub fn puntos(d: &[u8]) -> Result<Vec<Color32>, String> {
+    let (i, _) = decodifica(d, 128)?.into_iter().next().ok_or("la imagen está vacía")?;
+    Ok(i.pixels().to_vec())
 }
 
 fn a_medida(i: image::RgbaImage, lado: u32) -> ColorImage {
@@ -157,6 +180,23 @@ fn a_medida(i: image::RgbaImage, lado: u32) -> ColorImage {
         i
     };
     ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
+}
+
+/// La imagen a tamaño completo, para copiarla. De un sticker que se mueve, el
+/// primer cuadro.
+pub fn entera(d: &[u8]) -> Result<image::RgbaImage, String> {
+    if d.len() > 12 && &d[..4] == b"RIFF" && &d[8..12] == b"WEBP" {
+        let dec = webp_animation::Decoder::new(d).map_err(|e| format!("{e:?}"))?;
+        let (a, b) = dec.dimensions();
+        if u64::from(a) * u64::from(b) > 4096 * 4096 {
+            return Err("sticker demasiado grande".into());
+        }
+        let c = dec.into_iter().next().ok_or("la imagen está vacía")?;
+        return image::RgbaImage::from_raw(a, b, c.data().to_vec()).ok_or_else(|| "cuadro dañado".into());
+    }
+    let (i, _) = decodifica(d, 16384)?.into_iter().next().ok_or("la imagen está vacía")?;
+    let px = i.pixels().iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+    image::RgbaImage::from_raw(i.width() as u32, i.height() as u32, px).ok_or_else(|| "imagen dañada".into())
 }
 
 fn decodifica(d: &[u8], lado: u32) -> Result<Vec<(ColorImage, u32)>, String> {

@@ -29,7 +29,7 @@ impl Drop for Hijo {
     }
 }
 
-fn silencioso(c: &mut Command) -> &mut Command {
+pub fn silencioso(c: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

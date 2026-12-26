@@ -1,9 +1,10 @@
 //! Lo que comparten el motor y la ventana. Aquí no hay ningún tipo de
 //! whatsapp-rust: la ventana no sabe qué librería hay debajo.
 
+use crate::especial::Extra;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Tipo {
     #[default]
     Texto,
@@ -17,7 +18,7 @@ pub enum Tipo {
     Contacto,
     Ubicacion,
     Encuesta,
-    /// Botones, listas, HTML Rich y otros que todavía solo muestran su texto.
+    /// Botones, listas, carruseles, cobros, pedidos, invitaciones y HTML Rich.
     Interactivo,
     UnaVez,
     Eliminado,
@@ -129,11 +130,45 @@ pub struct Medio {
     pub onda: Vec<u8>,
 }
 
+/// Cómo se le dice a quien no se conoce: nunca con su `@lid`, que parece un
+/// teléfono y no lo es.
+pub const ANONIMO: &str = "Participante";
+
+/// El «chat» donde viven los estados. No sale en la lista.
+pub const ESTADOS: &str = "status@broadcast";
+/// Lo que dura un estado, en segundos.
+pub const DURA_ESTADO: i64 = 86400;
+
+/// Alguien nombrado con @ en un texto.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Nombrado {
+    /// Los dígitos que van tras la @, tal como están en el texto.
+    pub num: String,
+    /// Quién es. Con teléfono si se conoce; si no, su `@lid`.
+    pub jid: String,
+    pub yo: bool,
+}
+impl Nombrado {
+    /// Su JID con la misma identidad que lleva el texto: es lo que WhatsApp
+    /// espera al mandarlo otra vez.
+    pub fn escrito(&self) -> String {
+        if self.jid.split(['@', ':']).next() == Some(self.num.as_str()) { self.jid.clone() } else { format!("{}@lid", self.num) }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cita {
     pub id: String,
     pub autor: String,
     pub texto: String,
+    /// A quién nombra, como lo dijo WhatsApp. `None`: se guardó sin ese dato.
+    pub dichos: Option<Vec<String>>,
+    /// Lo mismo, ya sabiendo quién es quién.
+    pub nombra: Vec<Nombrado>,
+    /// Miniatura de lo citado, si tiene foto.
+    pub mini: Vec<u8>,
+    /// Lo citado, si es un sticker que está aquí. Se llena al leer.
+    pub archivo: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -161,6 +196,35 @@ pub struct Mensaje {
     pub reacciones: Vec<(String, u32)>,
     /// El que puse yo; vacío si ninguno.
     pub mi_reaccion: String,
+    pub extra: Extra,
+    /// Las menciones del texto. Un número con @ que no esté aquí no lo es.
+    pub nombra: Vec<Nombrado>,
+    /// Nombra a todo el grupo.
+    pub a_todos: bool,
+    pub destacado: bool,
+    /// Lo que dice una nota de voz, si se transcribió.
+    pub transcrito: String,
+}
+
+/// Un mensaje que saldrá más tarde.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Programado {
+    pub n: i64,
+    pub chat: String,
+    pub texto: String,
+    pub menciones: Vec<String>,
+    pub cita: Option<String>,
+    /// Segundos Unix.
+    pub hora: i64,
+    /// Se le pasó la hora: ya no sale sin preguntar.
+    pub tarde: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ConProgramado {
+    EnviaYa,
+    Mueve(i64),
+    Cancela,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -169,13 +233,42 @@ pub struct Chat {
     pub nombre: String,
     pub grupo: bool,
     pub hora: i64,
+    /// En un grupo, quién escribió lo último, si no fui yo.
+    pub de: String,
     pub resumen: String,
+    pub nombra: Vec<Nombrado>,
     pub ultimo_mio: bool,
     pub ultima_entrega: Entrega,
     pub sin_leer: u32,
     pub fijado: bool,
     pub silenciado: bool,
     pub archivado: bool,
+    /// Señalado como no leído, sin mensajes nuevos.
+    pub marcado: bool,
+    /// Un grupo del que ya no soy parte.
+    pub fuera: bool,
+    pub interes: Interes,
+    /// Su propio fondo, como lo escribió la ventana: aquí no se interpreta.
+    pub fondo: Option<String>,
+    pub comunidad: Option<Comunidad>,
+}
+
+/// La comunidad a la que pertenece un grupo.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Comunidad {
+    pub jid: String,
+    pub nombre: String,
+    /// Este es su grupo de avisos.
+    pub avisos: bool,
+}
+
+/// Qué es un grupo dentro de su comunidad.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Puesto {
+    /// La comunidad misma: no es un chat.
+    Padre,
+    Avisos { de: String },
+    Grupo { de: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -192,6 +285,128 @@ pub enum Conexion {
     Desconectado(String),
 }
 
+/// De qué avisa un chat. Es de este equipo: WhatsApp no se entera.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Interes {
+    #[default]
+    Todo,
+    /// Solo lo que es para mí: que me nombren, que nombren a todos o que me
+    /// respondan.
+    Menciones,
+    Nada,
+}
+
+/// Por qué un mensaje es para mí, si lo es.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Por {
+    #[default]
+    Nada,
+    Mencion,
+    Todos,
+    Respuesta,
+}
+
+/// Hasta cuándo no avisa un chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Silencio {
+    #[default]
+    No,
+    Siempre,
+    /// Segundos Unix en que vuelve a avisar.
+    Hasta(i64),
+}
+impl Silencio {
+    /// Como lo da WhatsApp: negativo es para siempre, y según de dónde venga
+    /// está en segundos o en milisegundos.
+    pub fn de_whatsapp(fin: i64) -> Self {
+        match fin {
+            0 => Silencio::No,
+            f if f < 0 => Silencio::Siempre,
+            f if f > 100_000_000_000 => Silencio::Hasta(f / 1000),
+            f => Silencio::Hasta(f),
+        }
+    }
+    /// En la base: 0 no, 1 siempre, y si no, la hora en que termina.
+    pub(crate) fn numero(self) -> i64 {
+        match self {
+            Silencio::No => 0,
+            Silencio::Siempre => 1,
+            Silencio::Hasta(f) => f.max(2),
+        }
+    }
+}
+
+/// Algo que se le hace a un chat entero.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cambio {
+    Silencio(Silencio),
+    Fijado(bool),
+    Archivado(bool),
+    /// Señalarlo para después, o quitarle la señal y lo que tenga sin leer.
+    NoLeido(bool),
+    /// Borra los mensajes hasta esa hora y deja el chat. Es en todos los
+    /// dispositivos de la cuenta, no en los de la otra persona.
+    Vaciar { hasta: i64 },
+    /// Además quita el chat de la lista.
+    Eliminar { hasta: i64 },
+}
+
+/// Quien está en un grupo.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Persona {
+    /// Como la llama el grupo: sirve para pedir cambios sobre ella.
+    pub jid: String,
+    pub nombre: String,
+    pub admin: bool,
+    pub creador: bool,
+    pub yo: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Grupo {
+    pub chat: String,
+    pub nombre: String,
+    pub descripcion: String,
+    pub soy_admin: bool,
+    /// Cambiar el nombre y la foto.
+    pub puedo_editar: bool,
+    pub puedo_agregar: bool,
+    /// Solo escribe quien administra.
+    pub solo_admins: bool,
+    /// Solo quien administra cambia el nombre, la foto y la descripción.
+    pub cerrado: bool,
+    pub todos_agregan: bool,
+    /// Quien entra con el enlace espera a que alguien lo acepte.
+    pub aprobar: bool,
+    /// Segundos que duran los mensajes nuevos; 0 = para siempre.
+    pub temporal: u32,
+    /// Quienes esperan entrar: (JID, nombre). Solo lo sabe quien administra.
+    pub esperan: Vec<(String, String)>,
+    /// Primero quienes administran, y luego por nombre.
+    pub gente: Vec<Persona>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CambioGrupo {
+    Nombre(String),
+    Foto(PathBuf),
+    Agregar(Vec<String>),
+    Sacar(String),
+    Admin(String, bool),
+    /// `nuevo`: el que había deja de servir.
+    Enlace { nuevo: bool },
+    Salir,
+    /// Vacía la quita.
+    Descripcion(String),
+    SoloAdmins(bool),
+    Cerrado(bool),
+    TodosAgregan(bool),
+    Aprobar(bool),
+    Temporal(u32),
+    /// Dejar entrar a esa persona, o no.
+    Entra(String, bool),
+}
+
 /// Lo que la ventana le pide al motor.
 #[derive(Clone, Debug)]
 pub enum Orden {
@@ -204,7 +419,7 @@ pub enum Orden {
     PedirAlTelefono { chat: String },
     /// `menciones`: JID de las personas nombradas con @ en el texto.
     Texto { chat: String, texto: String, cita: Option<String>, menciones: Vec<String> },
-    Archivo { chat: String, ruta: PathBuf, texto: String, cita: Option<String> },
+    Archivo { chat: String, ruta: PathBuf, texto: String, cita: Option<String>, menciones: Vec<String> },
     /// Una grabación en Ogg/Opus.
     Voz { chat: String, ruta: PathBuf, segundos: u32, onda: Vec<u8>, cita: Option<String> },
     Sticker { chat: String, ruta: PathBuf, cita: Option<String> },
@@ -230,6 +445,45 @@ pub enum Orden {
     /// El chat abierto se está viendo con la ventana en primer plano.
     Leido { chat: String },
     Escribiendo { chat: String, si: bool },
+    /// Se hace en WhatsApp y, si sale bien, también aquí.
+    Chat { chat: String, cambio: Cambio },
+    /// De qué avisa ese chat en este equipo.
+    Interes { chat: String, interes: Interes },
+    /// Destacar es de este equipo: WhatsApp no se entera.
+    Destacar { chat: String, id: String, si: bool },
+    /// Responde `Evento::Destacados`.
+    Destacados,
+    /// Guarda lo que dice una nota de voz.
+    Transcrito { chat: String, id: String, texto: String },
+    Programar { chat: String, texto: String, cita: Option<String>, menciones: Vec<String>, hora: i64 },
+    Programado { n: i64, que: ConProgramado },
+    /// Responde `Evento::Programados`.
+    Programados,
+    /// El fondo de un solo chat; sin nada, el de todos.
+    Fondo { chat: String, fondo: Option<String> },
+    /// Pide lo que se sabe de un grupo; responde `Evento::Grupo`.
+    Grupo { chat: String },
+    CambiaGrupo { chat: String, cambio: CambioGrupo },
+    /// Responde `ChatListo` con el grupo recién hecho.
+    CreaGrupo { nombre: String, gente: Vec<String> },
+    /// El chat de una persona que puede venir como @lid; responde `ChatListo`.
+    ChatDe { jid: String },
+    /// Tocar un botón de un mensaje. En una lista, además, (sección, renglón).
+    Pulsar { chat: String, id: String, hoja: usize, boton: usize, fila: Option<(usize, usize)> },
+    /// La foto completa de una hoja; responde con el mensaje, ya con ella.
+    FotoHoja { chat: String, id: String, hoja: usize },
+    /// Aceptar la invitación a un grupo; responde `ChatListo`.
+    Entrar { chat: String, id: String, boton: usize },
+    /// Mi voto completo: reemplaza al anterior, y vacío lo quita.
+    Votar { chat: String, id: String, opciones: Vec<usize> },
+    /// La página de un mensaje Rich; responde `Evento::Html`.
+    Html { chat: String, id: String },
+    /// Abre algo de una sola vista y le avisa a quien lo mandó.
+    AbrirUnaVez { chat: String, id: String },
+    /// Responde `Evento::Estados`.
+    Estados,
+    /// Se vio: aquí y, según la privacidad de la cuenta, para quien lo puso.
+    EstadoVisto { id: String },
     /// La ventana ganó o perdió el foco.
     Foco(bool),
     Desvincular,
@@ -249,25 +503,44 @@ pub enum Evento {
     /// Mensaje nuevo o versión nueva de uno que ya estaba.
     Mensaje(Box<Mensaje>),
     /// Acaba de llegar algo que vale la pena avisar.
-    Nuevo { chat: String, titulo: String, texto: String },
+    /// `autor`: el nombre de quien escribe, solo en los grupos; `quien`: su JID.
+    Nuevo { chat: String, titulo: String, autor: String, quien: String, texto: String, nombra: Vec<Nombrado>, por: Por, interes: Interes },
     /// Una página más nueva que lo cargado.
     Despues { chat: String, mensajes: Vec<Mensaje>, hay_mas: bool },
     /// Respuesta a `AbrirEn`: `hay_despues` si no llega hasta el final.
     PaginaEn { chat: String, id: String, mensajes: Vec<Mensaje>, hay_antes: bool, hay_despues: bool },
     /// Respuesta a `Buscar`, del más nuevo al más viejo.
     Resultados { texto: String, chat: Option<String>, mensajes: Vec<Mensaje> },
+    /// Del más nuevo al más viejo.
+    Destacados(Vec<Mensaje>),
+    /// Los estados vigentes, del más viejo al más nuevo. Visto: `Leido`.
+    Estados(Vec<Mensaje>),
+    /// Todos los que faltan por salir, por orden de hora.
+    Programados(Vec<Programado>),
+    /// A ese se le acaba de pasar la hora.
+    Atrasado(Programado),
     Miembros { chat: String, quienes: Vec<(String, String)> },
     /// Personas guardadas en el teléfono: (JID, nombre).
     Contactos(Vec<(String, String)>),
     ChatListo { jid: String },
+    Grupo(Box<Grupo>),
+    /// El enlace para entrar a un grupo.
+    Enlace { enlace: String },
+    /// Se borraron los mensajes hasta esa hora.
+    Vaciado { chat: String, hasta: i64, eliminado: bool },
     Stickers(Vec<PathBuf>),
     FotoGrande { jid: String, archivo: PathBuf },
     Quitado { chat: String, id: String },
+    /// Cómo se llama cada quien. Solo trae a quien se conoce, aunque sea por
+    /// su teléfono: de los demás no se dice nada.
     Nombres(Vec<(String, String)>),
     Descargado { chat: String, id: String, archivo: PathBuf },
     DescargaFallida { chat: String, id: String, motivo: String },
     Foto { jid: String, archivo: PathBuf },
     Escribiendo { chat: String, autor: String, si: bool },
+    Html { chat: String, id: String, html: String },
+    /// Listo para verse una vez. Quien lo recibe borra el archivo.
+    UnaVez { chat: String, id: String, tipo: Tipo, archivo: PathBuf },
     /// Avance de la sincronización inicial, de 0 a 100.
     Sincronizando(Option<u32>),
     /// Llegaron mensajes viejos que se le pidieron al teléfono.

@@ -1,5 +1,12 @@
 //! De protobuf de WhatsApp a nuestro modelo. No usa la red ni la base.
 
+mod especial;
+mod ficha;
+
+pub use especial::{contesta, contesta_lista};
+pub use ficha::foto_de;
+
+use crate::especial::{Extra, UnaVez};
 use crate::modelo::{Cita, Medio, Tipo};
 use whatsapp_rust::prelude::*;
 
@@ -10,9 +17,15 @@ pub enum Decodificado {
     /// El autor borró otro mensaje.
     Elimina { id: String },
     /// El autor cambió el texto de otro mensaje.
-    Edita { id: String, texto: String },
+    Edita { id: String, texto: String, nombra: Vec<String> },
     /// Emoji vacío = quitó su reacción.
     Reacciona { id: String, emoji: String },
+    /// Un voto cifrado en una encuesta; `hora` en milisegundos.
+    Vota { id: String, carga: Vec<u8>, iv: Vec<u8>, hora: i64 },
+    /// Una solicitud de pago cambió: cómo queda y si solo vale de su autor.
+    Cobro { id: String, estado: &'static str, solo_autor: bool },
+    /// Una opción más en una encuesta que lo permite.
+    Opcion { id: String, texto: String },
     /// Alguien cambió cuánto duran los mensajes del chat (0 = para siempre).
     Temporal { segundos: u32 },
     /// Señal interna, sin nada que mostrar.
@@ -30,6 +43,15 @@ pub struct Contenido {
     pub crudo: Vec<u8>,
     /// Segundos que dura el mensaje si es temporal.
     pub expira: u32,
+    pub extra: Extra,
+    /// Lo que acompaña a `extra` y la ventana no recibe con el mensaje: el
+    /// secreto de una encuesta, una página HTML, o lo necesario para bajar
+    /// algo de una sola vista, que nunca llega a la base.
+    pub reserva: Vec<u8>,
+    /// Los JID que el mensaje dice nombrar. `None`: no se sabe.
+    pub nombra: Option<Vec<String>>,
+    /// Nombra a todo el grupo.
+    pub a_todos: bool,
 }
 
 fn limpio(t: Option<&str>) -> String {
@@ -57,57 +79,131 @@ pub fn decodifica(m: &wa::Message) -> Decodificado {
             (_, Some(id)) if p.edited_message.is_set() => {
                 let nuevo = p.edited_message.as_option().expect("comprobado arriba");
                 let texto = primero([nuevo.text_content(), nuevo.get_caption()]);
-                if texto.is_empty() { Decodificado::Nada } else { Decodificado::Edita { id, texto } }
+                if texto.is_empty() { Decodificado::Nada } else { Decodificado::Edita { id, texto, nombra: nuevo.context_info().map(|x| x.mentioned_jid.clone()).unwrap_or_default() } }
             }
             _ => Decodificado::Nada,
         };
     }
 
-    let mut c = contenido(b);
+    if let Some(p) = b.poll_update_message.as_option() {
+        let id = p.poll_creation_message_key.as_option().and_then(|k| k.id.clone());
+        let v = p.vote.as_option().and_then(|v| Some((v.enc_payload.clone()?, v.enc_iv.clone()?)));
+        return match (id, v) {
+            (Some(id), Some((carga, iv))) => Decodificado::Vota { id, carga, iv, hora: p.sender_timestamp_ms.unwrap_or(0) },
+            _ => Decodificado::Nada,
+        };
+    }
+
+    let llave = |k: &MessageField<wa::MessageKey>| k.as_option().and_then(|k| k.id.clone());
+    if let Some(p) = b.cancel_payment_request_message.as_option() {
+        return llave(&p.key).map(|id| Decodificado::Cobro { id, estado: "Cancelada", solo_autor: true }).unwrap_or(Decodificado::Nada);
+    }
+    if let Some(p) = b.decline_payment_request_message.as_option() {
+        return llave(&p.key).map(|id| Decodificado::Cobro { id, estado: "Rechazada", solo_autor: false }).unwrap_or(Decodificado::Nada);
+    }
+    if let Some(p) = b.poll_add_option_message.as_option() {
+        let texto = p.add_option.as_option().and_then(|o| o.option_name.clone()).filter(|t| !t.trim().is_empty());
+        return match (llave(&p.poll_creation_message_key), texto) {
+            (Some(id), Some(texto)) => Decodificado::Opcion { id, texto },
+            _ => Decodificado::Nada,
+        };
+    }
+
+    let mut c = especial::contenido(b, m).or_else(|| ficha::contenido(b)).unwrap_or_else(|| contenido(b));
+    ficha::adjunta(&mut c, b);
     if c.tipo == Tipo::Desconocido && !hay_algo(b) {
         return Decodificado::Nada;
     }
     c.expira = m.get_ephemeral_expiration().unwrap_or(0);
-    if m.is_view_once() || b.is_view_once() {
-        // Solo el aviso: ni archivo ni miniatura, como en el teléfono.
-        c = Contenido { tipo: Tipo::UnaVez, expira: c.expira, ..Default::default() };
+    // Los bots envuelven así sus botones, que se ven las veces que sea.
+    if c.tipo != Tipo::Interactivo && (m.is_view_once() || b.is_view_once()) {
+        // Solo el aviso: ni texto ni miniatura, como en el teléfono. Lo que
+        // permite abrirlo va en `reserva`, que se queda en memoria.
+        let extra = Extra::UnaVez { que: c.tipo, estado: UnaVez::Telefono };
+        // Sin la clave no hay nada que bajar: solo se sabe que llegó.
+        let clave = [
+            b.image_message.as_option().and_then(|x| x.media_key.as_ref()),
+            b.video_message.as_option().and_then(|x| x.media_key.as_ref()),
+            b.audio_message.as_option().and_then(|x| x.media_key.as_ref()),
+        ];
+        let reserva = if clave.iter().any(Option::is_some) { c.crudo } else { vec![] };
+        c = Contenido { tipo: Tipo::UnaVez, expira: c.expira, extra, reserva, ..Default::default() };
     }
-    c.cita = m.context_info().and_then(cita);
+    let x = m.context_info();
+    c.cita = x.and_then(cita).or(c.cita);
+    c.nombra = Some(x.map(|x| x.mentioned_jid.clone()).unwrap_or_default());
+    c.a_todos = x.is_some_and(|x| x.non_jid_mentions.unwrap_or(0) > 0);
     Decodificado::Contenido(Box::new(c))
 }
 
 fn cita(x: &wa::ContextInfo) -> Option<Cita> {
     let id = x.stanza_id.clone().filter(|i| !i.is_empty())?;
-    let texto = match x.quoted_message.as_option().map(decodifica) {
-        Some(Decodificado::Contenido(c)) if !c.texto.is_empty() => c.texto,
-        Some(Decodificado::Contenido(c)) => c.tipo.resumen().to_owned(),
-        _ => String::new(),
+    let mut mini = vec![];
+    let (texto, dichos) = match x.quoted_message.as_option().map(decodifica).map(|d| {
+        if let Decodificado::Contenido(c) = &d {
+            mini = achica(match &c.extra {
+                Extra::Botones(b) if c.mini.is_empty() => b.hojas.first().map(|h| &h.foto[..]).unwrap_or_default(),
+                _ => &c.mini,
+            });
+        }
+        d
+    }) {
+        // Muchos teléfonos citan solo el texto, sin decir a quién nombra: con
+        // una lista vacía no se puede afirmar que no nombre a nadie.
+        Some(Decodificado::Contenido(c)) if !c.texto.is_empty() => (c.texto, c.nombra.filter(|n| !n.is_empty())),
+        Some(Decodificado::Contenido(c)) => (c.tipo.resumen().to_owned(), None),
+        _ => (String::new(), None),
     };
-    Some(Cita { id, autor: x.participant.clone().unwrap_or_default(), texto: recorta(&texto, 280) })
+    Some(Cita { id, autor: x.participant.clone().unwrap_or_default(), texto: recorta(&texto, 280), dichos, mini, ..Default::default() })
 }
 
-/// Corta por caracteres, nunca a mitad de uno.
-pub fn recorta(t: &str, max: usize) -> String {
-    match t.char_indices().nth(max) {
-        Some((i, _)) => format!("{}…", t[..i].trim_end()),
-        None => t.to_owned(),
+/// La miniatura de una cita: se ve muy pequeña y va en cada respuesta, así que
+/// se guarda en lo mínimo.
+fn achica(d: &[u8]) -> Vec<u8> {
+    const LADO: u32 = 128;
+    if d.is_empty() || d.len() > 64 * 1024 {
+        return vec![];
     }
+    let abre = || image::ImageReader::new(std::io::Cursor::new(d)).with_guessed_format().ok();
+    // Primero las medidas: abrir una enorme gastaría mucha memoria.
+    let Some((a, b)) = abre().and_then(|r| r.into_dimensions().ok()).filter(|(a, b)| *a <= 4096 && *b <= 4096) else { return vec![] };
+    if d.len() <= 6 * 1024 {
+        return d.to_vec();
+    }
+    let Some(i) = abre().and_then(|r| r.decode().ok()) else { return vec![] };
+    let i = if a.max(b) > LADO { i.thumbnail(LADO, LADO) } else { i }.into_rgb8();
+    let mut v = vec![];
+    if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut v, 78).encode_image(&i).is_err() {
+        return vec![];
+    }
+    v
+}
+
+/// Corta por caracteres, nunca a mitad de uno ni de una mención: media
+/// identidad ya no se podría cambiar por el nombre.
+pub fn recorta(t: &str, max: usize) -> String {
+    let Some((i, sigue)) = t.char_indices().nth(max) else { return t.to_owned() };
+    let mut a = &t[..i];
+    let sin = a.trim_end_matches(|c: char| c.is_ascii_digit());
+    if sigue.is_ascii_digit() && sin.ends_with('@') {
+        a = &sin[..sin.len() - 1];
+    }
+    format!("{}…", a.trim_end())
+}
+
+/// Teléfonos o identidades nombradas con @ en un texto.
+pub fn nombrados(t: &str) -> impl Iterator<Item = &str> {
+    t.split('@').skip(1).filter_map(|p| {
+        let n = p.find(|c: char| !c.is_ascii_digit()).unwrap_or(p.len());
+        (n >= 7).then(|| &p[..n])
+    })
 }
 
 /// ¿Trae algo que una persona esperaría ver? Las claves de grupo y avisos
 /// internos llegan como mensajes sin nada reconocible.
 fn hay_algo(b: &wa::Message) -> bool {
     b.rich_response_message.is_set()
-        || b.event_message.is_set()
-        || b.group_invite_message.is_set()
-        || b.request_payment_message.is_set()
-        || b.send_payment_message.is_set()
-        || b.order_message.is_set()
-        || b.product_message.is_set()
-        || b.album_message.is_set()
-        || b.sticker_pack_message.is_set()
         || b.placeholder_message.is_set()
-        || b.call_log_messsage.is_set()
 }
 
 /// Copia solo el campo del archivo, sin citas ni miniatura.
@@ -198,49 +294,6 @@ fn contenido(b: &wa::Message) -> Contenido {
             x.jpeg_thumbnail = None;
         }
         c.crudo = m.encode_to_vec();
-    } else if let Some(x) = b.contact_message.as_option() {
-        c.tipo = Tipo::Contacto;
-        c.texto = limpio(x.display_name.as_deref());
-    } else if let Some(x) = b.contacts_array_message.as_option() {
-        c.tipo = Tipo::Contacto;
-        c.texto = x.contacts.iter().map(|k| limpio(k.display_name.as_deref())).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", ");
-    } else if let Some(x) = b.location_message.as_option() {
-        c.tipo = Tipo::Ubicacion;
-        let nombre = primero([x.name.as_deref(), x.address.as_deref()]);
-        let punto = format!("{:.6}, {:.6}", x.degrees_latitude.unwrap_or(0.0), x.degrees_longitude.unwrap_or(0.0));
-        c.texto = if nombre.is_empty() { punto } else { format!("{nombre}\n{punto}") };
-    } else if b.live_location_message.is_set() {
-        c.tipo = Tipo::Ubicacion;
-        c.texto = "Ubicación en tiempo real".into();
-    } else if let Some(p) = [
-        &b.poll_creation_message,
-        &b.poll_creation_message_v2,
-        &b.poll_creation_message_v3,
-        &b.poll_creation_message_v5,
-        &b.poll_creation_message_v6,
-    ]
-    .into_iter()
-    .find_map(|p| p.as_option())
-    {
-        c.tipo = Tipo::Encuesta;
-        c.texto = limpio(p.name.as_deref());
-        for o in &p.options {
-            c.texto.push_str("\n○ ");
-            c.texto.push_str(&limpio(o.option_name.as_deref()));
-        }
-    } else if let Some(x) = b.buttons_message.as_option() {
-        c.tipo = Tipo::Interactivo;
-        c.texto = primero([x.content_text.as_deref(), x.footer_text.as_deref()]);
-    } else if let Some(x) = b.list_message.as_option() {
-        c.tipo = Tipo::Interactivo;
-        c.texto = primero([x.description.as_deref(), x.title.as_deref()]);
-    } else if let Some(x) = b.interactive_message.as_option() {
-        c.tipo = Tipo::Interactivo;
-        c.texto = primero([
-            x.body.as_option().and_then(|t| t.text.as_deref()),
-            x.header.as_option().and_then(|t| t.title.as_deref()),
-            x.footer.as_option().and_then(|t| t.text.as_deref()),
-        ]);
     } else if let Some(x) = b.buttons_response_message.as_option() {
         c.tipo = Tipo::Texto;
         c.texto = primero([
@@ -256,9 +309,6 @@ fn contenido(b: &wa::Message) -> Contenido {
     } else if let Some(x) = b.template_button_reply_message.as_option() {
         c.tipo = Tipo::Texto;
         c.texto = primero([x.selected_display_text.as_deref(), x.selected_id.as_deref()]);
-    } else if b.rich_response_message.is_set() {
-        c.tipo = Tipo::Interactivo;
-        c.texto = "Mensaje HTML Rich".into();
     } else {
         c.tipo = Tipo::Desconocido;
     }
@@ -322,6 +372,8 @@ mod pruebas {
         let c = como(&m);
         assert_eq!(c.tipo, Tipo::UnaVez);
         assert!(c.crudo.is_empty() && c.mini.is_empty() && c.texto.is_empty());
+        assert_eq!(c.extra, Extra::UnaVez { que: Tipo::Imagen, estado: UnaVez::Telefono });
+        assert!(!c.reserva.is_empty(), "lo que permite abrirla va aparte");
     }
 
     #[test]
@@ -352,7 +404,7 @@ mod pruebas {
         p.edited_message = MessageField::some(texto("corregido"));
         let mut m = wa::Message::default();
         m.protocol_message = MessageField::some(p);
-        assert_eq!(decodifica(&m), Decodificado::Edita { id: "C".into(), texto: "corregido".into() });
+        assert_eq!(decodifica(&m), Decodificado::Edita { id: "C".into(), texto: "corregido".into(), nombra: vec![] });
     }
 
     #[test]
@@ -364,6 +416,19 @@ mod pruebas {
     fn recorta_sin_partir_caracteres() {
         assert_eq!(recorta("ñandú corre", 5), "ñandú…");
         assert_eq!(recorta("corto", 9), "corto");
+        assert_eq!(recorta("hola @48748013084890 ven", 12), "hola…", "ni a mitad de una mención");
+        assert_eq!(recorta("hola @48748013084890 ven", 20), "hola @48748013084890…");
+    }
+
+    #[test]
+    fn reconoce_a_quien_se_nombra() {
+        assert_eq!(nombrados("hola @573001112233, y @12 o a@b.com @999888777").collect::<Vec<_>>(), ["573001112233", "999888777"]);
+        let mut x = wa::ContextInfo::default();
+        x.mentioned_jid = vec!["999888777@lid".into()];
+        x.non_jid_mentions = Some(1);
+        let c = como(&wa::Message::text_with_context("@999888777 ven", x));
+        assert_eq!((c.nombra, c.a_todos), (Some(vec!["999888777@lid".to_owned()]), true));
+        assert_eq!(como(&texto("@999888777")).nombra, Some(vec![]), "se sabe que no nombra a nadie");
     }
 
     fn waproto_decodifica(b: &[u8]) -> wa::Message {

@@ -37,10 +37,14 @@ pub(super) struct Reenvio {
     m: Mensaje,
     a: Vec<String>,
     buscar: String,
+    /// El renglón elegido con el teclado.
+    i: usize,
+    mira: bool,
+    id: Option<egui::Id>,
 }
 impl Reenvio {
     pub(super) fn de(m: Mensaje) -> Self {
-        Reenvio { m, a: vec![], buscar: String::new() }
+        Reenvio { m, a: vec![], buscar: String::new(), i: 0, mira: false, id: None }
     }
 }
 
@@ -49,10 +53,50 @@ pub(super) struct Visor {
     video: Option<Video>,
     zoom: f32,
     corre: egui::Vec2,
+    pub(super) pide: Pedido,
+    /// Es de una sola vista: no se guarda, y al cerrar se borra.
+    pub(super) una_vez: bool,
+}
+impl Visor {
+    pub(super) fn sonando(&self) -> bool {
+        self.video.as_ref().is_some_and(|v| v.sonando())
+    }
+}
+impl Drop for Visor {
+    fn drop(&mut self) {
+        if self.una_vez {
+            self.video = None;
+            let _ = std::fs::remove_file(&self.ruta);
+        }
+    }
+}
+/// Lo que se pidió con el teclado y se atiende al dibujar.
+#[derive(Default)]
+pub(super) struct Pedido {
+    pub(super) copiar: bool,
+    pub(super) guardar: bool,
+    pub(super) abrir: bool,
 }
 impl Visor {
     pub(super) fn foto(ruta: PathBuf) -> Self {
-        Visor { ruta, video: None, zoom: 1.0, corre: egui::Vec2::ZERO }
+        Visor { ruta, video: None, zoom: 1.0, corre: egui::Vec2::ZERO, pide: Pedido::default(), una_vez: false }
+    }
+    pub(super) fn pausa(&mut self) {
+        if let Some(x) = &mut self.video {
+            if x.sonando() { x.pausa() } else { x.sigue() }
+        }
+    }
+    pub(super) fn salta(&mut self, s: f64) {
+        if let Some(x) = self.video.as_mut().filter(|x| !x.bucle && x.dura > 0.0) {
+            x.salta((x.posicion() + s).clamp(0.0, x.dura));
+        }
+    }
+    pub(super) fn acerca(&mut self, k: f32) {
+        if self.video.is_none() {
+            let z = (self.zoom * k).clamp(1.0, 8.0);
+            self.corre *= z / self.zoom;
+            self.zoom = z;
+        }
     }
 }
 
@@ -89,7 +133,7 @@ fn a_quien(t: &str, cursor: usize) -> Option<(usize, String)> {
 }
 
 /// Cambia lo que se ve (@Mora) por lo que espera WhatsApp (@573…).
-fn traduce(t: &str, menciones: &[(String, String)]) -> (String, Vec<String>) {
+pub(super) fn traduce(t: &str, menciones: &[(String, String)]) -> (String, Vec<String>) {
     let mut t = t.to_owned();
     let mut v = vec![];
     // Los más largos primero: «@Ana María» antes que «@Ana».
@@ -106,6 +150,34 @@ fn traduce(t: &str, menciones: &[(String, String)]) -> (String, Vec<String>) {
 
 impl Ventana {
     // ── Adjuntar y enviar ────────────────────────────────────────────────
+    /// Abre el diálogo del sistema para elegir archivos.
+    pub(super) fn elige_archivos(&mut self, ctx: &egui::Context) {
+        self.elige(ctx, None);
+    }
+    /// La foto nueva de un grupo.
+    pub(super) fn elige_foto(&mut self, ctx: &egui::Context, grupo: String) {
+        self.elige(ctx, Some(grupo));
+    }
+    fn elige(&mut self, ctx: &egui::Context, grupo: Option<String>) {
+        if self.elegir.is_some() {
+            return;
+        }
+        let foto = grupo.is_some();
+        self.foto_para = grupo;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let d = rfd::FileDialog::new();
+            let _ = tx.send(if foto {
+                d.set_title("Foto del grupo").add_filter("Imágenes", &["jpg", "jpeg", "png"]).pick_file().into_iter().collect()
+            } else {
+                d.set_title("Elegir archivos").pick_files().unwrap_or_default()
+            });
+            ctx.request_repaint();
+        });
+        self.elegir = Some(rx);
+    }
+
     pub(super) fn adjunta(&mut self, v: Vec<PathBuf>) {
         let v: Vec<_> = v.into_iter().filter(|r| r.is_file()).collect();
         if v.is_empty() {
@@ -114,6 +186,9 @@ impl Ventana {
         if self.charla.jid.is_empty() {
             self.avisa("Abre un chat para adjuntarlo");
             return;
+        }
+        if let Some(m) = self.no_se_escribe() {
+            return self.avisa(m);
         }
         if self.editando.take().is_some() {
             self.texto.clear();
@@ -176,7 +251,7 @@ impl Ventana {
                 } else {
                     r
                 };
-                self.motor.manda(Orden::Archivo { chat: chat.clone(), ruta, texto: std::mem::take(&mut texto), cita: cita.take() });
+                self.motor.manda(Orden::Archivo { chat: chat.clone(), ruta, menciones: if texto.is_empty() { vec![] } else { menciones.clone() }, texto: std::mem::take(&mut texto), cita: cita.take() });
             }
         }
         self.al_final();
@@ -243,12 +318,12 @@ impl Ventana {
         self.enfocar = true;
         ctx.request_repaint();
     }
-    fn donde_va(&self, ctx: &egui::Context) -> usize {
+    pub(super) fn donde_va(&self, ctx: &egui::Context) -> usize {
         let n = self.texto.chars().count();
         egui::text_edit::TextEditState::load(ctx, egui::Id::unique(REDACTOR)).and_then(|e| e.cursor.char_range()).map(|r| usize::from(r.primary.index)).unwrap_or(n).min(n)
     }
     /// Cambia las letras de `a` a `b` por `t` y deja el cursor después.
-    fn inserta(&mut self, ctx: &egui::Context, a: usize, b: usize, t: &str) {
+    pub(super) fn inserta(&mut self, ctx: &egui::Context, a: usize, b: usize, t: &str) {
         let c: Vec<char> = self.texto.chars().collect();
         self.texto = c[..a].iter().copied().chain(t.chars()).chain(c[b..].iter().copied()).collect();
         self.cursor(ctx, a + t.chars().count());
@@ -312,17 +387,10 @@ impl Ventana {
         // Las menciones vuelven a verse con nombre mientras se corrige.
         let mut t = m.texto.clone();
         self.menciones.clear();
-        let nums: HashSet<String> = m.texto.split('@').skip(1).map(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>()).filter(|n| n.len() >= 7).collect();
-        for n in nums {
-            for s in ["s.whatsapp.net", "lid"] {
-                let j = format!("{n}@{s}");
-                if let Some(x) = self.nombres.get(&j) {
-                    let visto = format!("@{x}");
-                    t = t.replace(&format!("@{n}"), &visto);
-                    self.menciones.push((visto, j));
-                    break;
-                }
-            }
+        for n in &m.nombra {
+            let visto = format!("@{}", if n.yo { "Tú".to_owned() } else { Nombres(&self.nombres).llama(n) });
+            t = t.replace(&format!("@{}", n.num), &visto);
+            self.menciones.push((visto, n.escrito()));
         }
         (self.cita, self.editando) = (None, Some(m.id.clone()));
         self.adjuntos.clear();
@@ -394,7 +462,7 @@ impl Ventana {
         self.audio = None;
         let Some(ruta) = m.archivo.clone() else { return };
         // Las canciones a su velocidad; la que se elige es para voces.
-        let vel = if m.tipo == Tipo::Voz { self.vel } else { 1.0 };
+        let vel = if m.tipo == Tipo::Voz { self.aj.vel } else { 1.0 };
         match Audio::nuevo(clave, ruta, m.medio.as_ref().map(|x| f64::from(x.segundos)).unwrap_or(0.0), vel) {
             Ok(a) => self.audio = Some(a),
             Err(e) => self.avisa(e),
@@ -482,6 +550,7 @@ impl Ventana {
         if self.buscado.0 != crudo {
             self.buscado = (crudo.clone(), Some(Instant::now()));
             self.hallados.clear();
+            self.hallado = 0;
         }
         if let Some(t) = self.buscado.1 {
             if t.elapsed() >= ESPERA {
@@ -498,6 +567,27 @@ impl Ventana {
         let gente: Vec<(String, String)> = self.contactos.iter().filter(|(j, n)| coincide(n, j) && !self.chats.iter().any(|c| c.jid == *j)).take(25).cloned().collect();
         let mensajes = self.hallados.clone();
         let mut abre: Option<(String, Option<String>)> = None;
+        // El renglón elegido: cuenta de corrido chats, contactos y mensajes.
+        let n = chats.len() + gente.len() + mensajes.len();
+        let con_foco = self.foco_antes.is_some() && self.foco_antes == self.id_buscar && !self.tapado();
+        let mut mira = false;
+        if con_foco && let Some(i) = mueve(ui.ctx(), self.hallado, n, false) {
+            (self.hallado, mira) = (i, true);
+        }
+        self.hallado = self.hallado.min(n.saturating_sub(1));
+        let elegido = self.hallado;
+        let entra = con_foco && ui.input(|i| i.key_pressed(Key::Enter));
+        let alto_chat = self.aj.aspecto.alto_chat();
+        let mut k = 0;
+        let mut marca = |ui: &Ui| {
+            let si = k == elegido && con_foco;
+            if k == elegido && mira {
+                let r = Rect::from_min_size(ui.cursor().min, vec2(1.0, alto_chat));
+                ui.scroll_to_rect(if k == 0 { r.with_min_y(r.top() - 40.0) } else { r }, None);
+            }
+            k += 1;
+            si
+        };
         let titulo = |ui: &mut Ui, t: &str| {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
             ui.painter().text(r.left_bottom() + vec2(2.0, -7.0), Align2::LEFT_BOTTOM, t, tema::fuerte(12.5), pal.tenue);
@@ -506,14 +596,15 @@ impl Ventana {
             if es_numero {
                 ui.add_space(6.0);
                 let b = egui::Button::new(egui::RichText::new(format!("Escribirle al +{digitos}")).font(tema::fuerte(14.0))).min_size(vec2(ui.available_width(), 40.0));
-                if ui.add(b).clicked() {
+                if ui.add(b).clicked() || (entra && n == 0) {
                     self.motor.manda(Orden::NuevoChat { numero: digitos.clone() });
                 }
             }
             if !chats.is_empty() {
                 titulo(ui, "Chats");
                 for c in &chats {
-                    if self.un_chat(ui, c, "c") {
+                    let si = marca(ui);
+                    if self.un_chat(ui, c, "c", si) || (si && entra) {
                         abre = Some((c.jid.clone(), None));
                     }
                 }
@@ -522,7 +613,8 @@ impl Ventana {
                 titulo(ui, "Contactos");
                 for (j, n) in &gente {
                     let c = Chat { jid: j.clone(), nombre: n.clone(), resumen: idkchat_motor::nombre_de_jid(j), hora: 0, ..Default::default() };
-                    if self.un_chat(ui, &c, "p") {
+                    let si = marca(ui);
+                    if self.un_chat(ui, &c, "p", si) || (si && entra) {
                         abre = Some((j.clone(), None));
                     }
                 }
@@ -531,8 +623,11 @@ impl Ventana {
                 titulo(ui, "Mensajes");
                 for m in &mensajes {
                     let nombre = self.chats.iter().find(|c| c.jid == m.chat).map(|c| c.nombre.clone()).unwrap_or_else(|| Nombres(&self.nombres).de(&m.chat));
-                    let c = Chat { jid: m.chat.clone(), nombre, resumen: recorte(&m.texto, &crudo), hora: m.hora, ultimo_mio: m.mio, ultima_entrega: m.entrega, ..Default::default() };
-                    if self.un_chat(ui, &c, &m.id) {
+                    // Si lo buscado es alguien a quien nombran, se enseña ahí.
+                    let q = m.nombra.iter().find(|n| !sin_tildes(&m.texto).contains(&q) && sin_tildes(&Nombres(&self.nombres).llama(n)).contains(q.trim_start_matches('@'))).map(|n| format!("@{}", n.num));
+                    let c = Chat { jid: m.chat.clone(), nombre, resumen: recorte(&m.texto, q.as_ref().unwrap_or(&crudo)), nombra: m.nombra.clone(), hora: m.hora, ultimo_mio: m.mio, ultima_entrega: m.entrega, ..Default::default() };
+                    let si = marca(ui);
+                    if self.un_chat(ui, &c, &m.id, si) || (si && entra) {
                         abre = Some((m.chat.clone(), Some(m.id.clone())));
                     }
                 }
@@ -542,9 +637,6 @@ impl Ventana {
                 ui.vertical_centered(|ui| ui.label(egui::RichText::new("Nada con ese nombre ni ese texto").color(pal.tenue)));
             }
         });
-        if ui.input(|i| i.key_pressed(Key::Enter)) && abre.is_none() {
-            abre = chats.first().map(|c| c.jid.clone()).or(gente.first().map(|g| g.0.clone())).map(|j| (j, None));
-        }
         match abre {
             Some((j, Some(id))) => {
                 self.abre_chat(&j);
@@ -634,14 +726,35 @@ impl Ventana {
         let r = egui::Modal::new(egui::Id::unique("reenviar")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(20)).show(ctx, |ui| {
             ui.set_width(360.0);
             ui.label(egui::RichText::new("Reenviar a").font(tema::titulo(20.0)));
-            ui.add(egui::TextEdit::singleline(&mut f.buscar).hint_text(egui::RichText::new("Buscar").color(pal.tenue)).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 7)));
+            // Antes que el cuadro, que con Enter soltaría el foco.
+            let manda = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+            let toca = ui.memory(|m| m.focused()) == f.id && f.id.is_some() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+            let e = ui.add(egui::TextEdit::singleline(&mut f.buscar).hint_text(egui::RichText::new("Buscar").color(pal.tenue)).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 7)));
+            if ui.memory(|m| m.focused().is_none()) {
+                e.request_focus();
+            }
+            if e.changed() {
+                (f.i, f.mira) = (0, true);
+            }
+            let con_foco = e.has_focus();
+            f.id = Some(e.id);
             let q = sin_tildes(f.buscar.trim());
             let mut v: Vec<(String, String)> = self.chats.iter().map(|c| (c.jid.clone(), c.nombre.clone())).collect();
             v.extend(self.contactos.iter().filter(|x| !self.chats.iter().any(|c| c.jid == x.0)).cloned());
             v.retain(|x| q.is_empty() || sin_tildes(&x.1).contains(&q));
             ui.spacing_mut().item_spacing.y = 0.0;
-            egui::ScrollArea::vertical().max_height(330.0).auto_shrink([false, false]).show_rows(ui, 48.0, v.len(), |ui, rango| {
-                for (j, n) in &v[rango] {
+            if con_foco && let Some(i) = mueve(ui.ctx(), f.i, v.len(), false) {
+                (f.i, f.mira) = (i, true);
+            }
+            f.i = f.i.min(v.len().saturating_sub(1));
+            let mut area = egui::ScrollArea::vertical().max_height(330.0).auto_shrink([false, false]);
+            let desplazada = egui::Id::unique("desplazamiento al reenviar");
+            if std::mem::take(&mut f.mira) {
+                let y = f.i as f32 * 48.0;
+                area = area.vertical_scroll_offset(a_la_vista(ui.data(|d| d.get_temp(desplazada)).unwrap_or(0.0), 330.0, y, y + 48.0));
+            }
+            let s = area.show_rows(ui, 48.0, v.len(), |ui, rango| {
+                for (k, (j, n)) in v[rango.clone()].iter().enumerate().map(|(k, x)| (k + rango.start, x)) {
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
                     let i = f.a.iter().position(|x| x == j);
                     if resp.hovered() {
@@ -650,7 +763,10 @@ impl Ventana {
                     self.avatar(ui, r.left_center() + vec2(24.0, 0.0), 17.0, j, n, false);
                     ui.painter().with_clip_rect(r.with_max_x(r.right() - 40.0)).text(r.left_center() + vec2(52.0, 0.0), Align2::LEFT_CENTER, n, tema::normal(14.0), pal.texto);
                     casilla(ui, r.right_center() - vec2(22.0, 0.0), i.is_some(), pal);
-                    if resp.clicked() {
+                    if k == f.i && con_foco {
+                        marco(ui.painter(), r.shrink(1.5), pal.texto);
+                    }
+                    if resp.clicked() || (toca && k == f.i) {
                         match i {
                             Some(i) => {
                                 f.a.remove(i);
@@ -661,10 +777,12 @@ impl Ventana {
                     }
                 }
             });
-            ui.add_space(12.0);
+            ui.data_mut(|d| d.insert_temp(desplazada, s.state.clamped_offset().y));
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Enter marca, Ctrl+Enter reenvía").color(pal.tenue).size(12.5));
             ui.horizontal(|ui| {
                 let t = if f.a.len() > 1 { format!("Reenviar a {}", f.a.len()) } else { "Reenviar".into() };
-                if ui.add_enabled(!f.a.is_empty(), egui::Button::new(t)).clicked() {
+                if ui.add_enabled(!f.a.is_empty(), egui::Button::new(t)).clicked() || (manda && !f.a.is_empty()) {
                     self.motor.manda(Orden::Reenviar { chat: f.m.chat.clone(), id: f.m.id.clone(), a: f.a.clone() });
                     listo = true;
                 }
@@ -692,13 +810,31 @@ impl Ventana {
         }
     }
 
+    pub(super) fn ve_una_vez(&mut self, ruta: PathBuf, tipo: Tipo) {
+        self.ve(ruta.clone(), Some(tipo));
+        self.visor.as_mut().expect("recién puesto").una_vez = true;
+        if matches!(tipo, Tipo::Voz | Tipo::Audio) {
+            self.audio = None;
+            match Audio::nuevo("una vez".into(), ruta, 0.0, 1.0) {
+                Ok(a) => self.audio = Some(a),
+                Err(e) => self.avisa(e),
+            }
+        }
+    }
+
     pub(super) fn visor(&mut self, ui: &mut Ui, r: Rect) {
         let Some(mut v) = self.visor.take() else { return };
         let fondo = ui.interact(r, ui.scope_id().with("visor"), Sense::click_and_drag());
         ui.painter().rect_filled(r, 0, Color32::from_black_alpha(238));
         let zona = Rect::from_min_max(r.min + vec2(30.0, 58.0), r.max - vec2(30.0, if v.video.is_some() { 66.0 } else { 24.0 }));
+        let voz = v.una_vez && v.ruta.extension().is_some_and(|e| e == "ogg");
+        if voz {
+            let t = if self.audio.is_some() { "Suena una sola vez" } else { "Ya terminó" };
+            ui.painter().text(zona.center(), Align2::CENTER_CENTER, t, tema::titulo(22.0), Color32::WHITE);
+        }
         let foto = match &mut v.video {
             Some(x) => x.cuadro(),
+            None if voz => None,
             None => self.imagenes.archivo(&v.ruta, zona.width().max(zona.height()) * ui.ctx().pixels_per_point() * v.zoom.min(3.0)).map(|i| (i.cuadro(ui.ctx()), i.tam)),
         };
         let mut caja = Rect::NOTHING;
@@ -714,6 +850,11 @@ impl Ventana {
                 v.zoom = z;
             }
             v.corre += fondo.drag_delta();
+            for (k, d) in [(Key::ArrowLeft, vec2(80.0, 0.0)), (Key::ArrowRight, vec2(-80.0, 0.0)), (Key::ArrowUp, vec2(0.0, 80.0)), (Key::ArrowDown, vec2(0.0, -80.0))] {
+                if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, k)) {
+                    v.corre += d;
+                }
+            }
             let lim = ((tam * k * v.zoom - zona.size()) / 2.0).max(egui::Vec2::ZERO);
             v.corre = v.corre.clamp(-lim, lim);
             caja = Rect::from_center_size(zona.center() + v.corre, tam * k * v.zoom);
@@ -728,30 +869,62 @@ impl Ventana {
             ui.painter().text(b.center(), Align2::CENTER_CENTER, t, tema::normal(13.5), Color32::WHITE);
             rb.clicked()
         };
-        let (cerrar, guardar, abrir) = (boton(0.0, "Cerrar"), boton(1.0, "Guardar"), boton(2.0, "Abrir"));
-        if guardar {
+        let cerrar = boton(0.0, "Cerrar");
+        let (mut copiar, mut guardar, mut abrir) = (false, false, false);
+        let es_foto = v.video.is_none() && !v.una_vez;
+        let mut del_menu = false;
+        let mut pide = std::mem::take(&mut v.pide);
+        if v.una_vez {
+            // Ni guardar ni sacarlo a otra app.
+            pide = Pedido::default();
+            ui.painter().text(r.min + vec2(30.0, 30.0), Align2::LEFT_CENTER, "De una sola vista: al cerrar, desaparece", tema::normal(13.5), Color32::WHITE);
+        } else {
+            (guardar, abrir) = (boton(1.0, "Guardar"), boton(2.0, "Abrir"));
+            copiar = es_foto && boton(3.0, "Copiar");
+            egui::Popup::context_menu(&fondo).show(|ui| {
+                copiar |= es_foto && ui.button("Copiar imagen").clicked();
+                guardar |= ui.button("Guardar en Descargas").clicked();
+                abrir |= ui.button("Abrir con otra app").clicked();
+                del_menu = ui.button("Cerrar").clicked();
+            });
+        }
+        if es_foto {
+            // Con su fondo, que se lea aunque la foto llegue hasta ahí.
+            let g = ui.painter().layout_no_wrap("Ctrl+C copia la imagen · clic derecho para más".into(), tema::normal(12.5), Color32::from_gray(205));
+            let k = Rect::from_min_size(pos2(r.left() + 16.0, r.bottom() - g.size().y - 20.0), g.size() + vec2(16.0, 8.0));
+            ui.painter().rect_filled(k, 4, Color32::from_black_alpha(190));
+            ui.painter().galley(k.min + vec2(8.0, 4.0), g, Color32::WHITE);
+            if copiar || pide.copiar {
+                self.portapapeles.copia_archivo(v.ruta.clone(), ui.ctx());
+            }
+        }
+        if guardar || pide.guardar {
             let n = format!("idkchat-{}.{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), v.ruta.extension().and_then(|e| e.to_str()).unwrap_or("jpg"));
             self.a_descargas(&v.ruta, &n);
         }
         if let Some(x) = &mut v.video {
             controles(ui, Rect::from_min_max(pos2(r.left() + 30.0, r.bottom() - 54.0), pos2(r.right() - 30.0, r.bottom() - 14.0)), x);
-            if (fondo.clicked() && caja.contains(fondo.interact_pointer_pos().unwrap_or_default())) || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+            if fondo.clicked() && caja.contains(fondo.interact_pointer_pos().unwrap_or_default()) {
                 if x.sonando() { x.pausa() } else { x.sigue() }
             }
         }
-        if abrir {
+        if abrir || pide.abrir {
             if let Some(x) = &mut v.video {
                 x.pausa();
             }
             abre_fuera(v.ruta.as_os_str());
         }
-        let fuera = fondo.clicked() && !caja.contains(fondo.interact_pointer_pos().unwrap_or_default());
-        if cerrar || fuera || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        // El clic o el Esc que cierran el menú no cierran también la foto.
+        let fuera = fondo.clicked() && !self.habia_menu && !caja.contains(fondo.interact_pointer_pos().unwrap_or_default());
+        if cerrar || del_menu || fuera || !self.habia_menu && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if voz {
+                self.audio = None;
+            }
             return;
         }
         // ← y → recorren las fotos y videos del chat.
         let paso = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight) as i32 - i.consume_key(Modifiers::NONE, Key::ArrowLeft) as i32);
-        if paso != 0 {
+        if paso != 0 && !v.una_vez {
             let todas: Vec<(PathBuf, Tipo)> = self.charla.filas.iter().filter(|f| matches!(f.m.tipo, Tipo::Imagen | Tipo::Video | Tipo::Gif)).filter_map(|f| f.m.archivo.clone().map(|a| (a, f.m.tipo))).collect();
             if let Some((a, t)) = todas.iter().position(|x| x.0 == v.ruta).and_then(|i| todas.get((i as i32 + paso).max(0) as usize)).filter(|x| x.0 != v.ruta) {
                 drop(v);
@@ -763,11 +936,22 @@ impl Ventana {
     }
 
     pub(super) fn cuenta_sin_leer(&mut self, ctx: &egui::Context) {
-        let n = self.chats.iter().filter(|c| !c.silenciado && !c.archivado).map(|c| c.sin_leer).sum();
+        let n = crate::bandeja::sin_leer(&self.chats);
         if n != self.sin_leer {
             self.sin_leer = n;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(if n > 0 { format!("({n}) IDKChat") } else { "IDKChat".into() }));
+            self.pon_titulo(ctx);
         }
+    }
+    /// Bloqueada no dice ni cuántos hay.
+    pub(super) fn pon_titulo(&self, ctx: &egui::Context) {
+        let n = if self.cerrada() { 0 } else { self.sin_leer };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(if n > 0 { format!("({n}) IDKChat") } else { "IDKChat".into() }));
+    }
+    /// Lo que se suelte sobre la ventana bloqueada no llega a ningún chat.
+    pub(super) fn ignora_soltado(&mut self) {
+        self.encima = false;
+        #[cfg(target_os = "linux")]
+        while self.arrastre.as_ref().and_then(|a| a.siguiente()).is_some() {}
     }
 }
 
@@ -775,7 +959,7 @@ fn es_num_en(jid: &str, digitos: &str) -> bool {
     jid.ends_with("@s.whatsapp.net") && jid.contains(digitos)
 }
 
-fn controles(ui: &Ui, r: Rect, v: &mut Video) {
+pub(super) fn controles(ui: &Ui, r: Rect, v: &mut Video) {
     let blanco = Color32::WHITE;
     let c = r.left_center() + vec2(18.0, 0.0);
     let rb = ui.interact(Rect::from_center_size(c, vec2(38.0, 38.0)), ui.scope_id().with("tocar"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);

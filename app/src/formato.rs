@@ -8,6 +8,7 @@ pub const CURSIVA: u8 = 2;
 pub const TACHADO: u8 = 4;
 pub const CODIGO: u8 = 8;
 pub const CITA: u8 = 16;
+pub const MENCION: u8 = 32;
 
 #[derive(Default, Debug, PartialEq)]
 pub struct Texto {
@@ -15,6 +16,8 @@ pub struct Texto {
     pub tramos: Vec<(String, u8)>,
     /// Enlaces, en caracteres del texto que se ve.
     pub enlaces: Vec<(Range<usize>, String)>,
+    /// Dónde quedó cada nombre, y con qué número venía en el texto.
+    pub menciones: Vec<(Range<usize>, String)>,
 }
 
 impl Texto {
@@ -110,6 +113,7 @@ pub fn lee(t: &str, nombre: &dyn Fn(&str) -> Option<String>) -> Texto {
 
     // Se arma lo que se ve, cambiando viñetas, citas y menciones.
     let mut ver: Vec<(char, u8)> = Vec::with_capacity(n);
+    let mut menciones = vec![];
     let mut linea = 0u8;
     let mut i = 0;
     while i < n {
@@ -139,7 +143,11 @@ pub fn lee(t: &str, nombre: &dyn Fn(&str) -> Option<String>) -> Texto {
             if num.len() >= 7
                 && let Some(x) = nombre(&num)
             {
-                ver.extend(std::iter::once('@').chain(x.chars()).map(|x| (x, estilo[i] | linea | NEGRITA)));
+                // El nombre va tal cual lo escribió su dueño, con adornos y
+                // todo: lo que parezca una marca de formato no lo es.
+                let a = ver.len();
+                ver.extend(std::iter::once('@').chain(x.chars().map(|x| if x.is_control() { ' ' } else { x })).map(|x| (x, estilo[i] | linea | NEGRITA | MENCION)));
+                menciones.push((a..ver.len(), num.clone()));
                 i += 1 + num.len();
                 continue;
             }
@@ -156,12 +164,32 @@ pub fn lee(t: &str, nombre: &dyn Fn(&str) -> Option<String>) -> Texto {
         }
     }
     x.enlaces = enlaces(&x.plano());
+    x.enlaces.retain(|e| !menciones.iter().any(|m| m.0.start < e.0.end && e.0.start < m.0.end));
+    x.menciones = menciones;
     x
 }
 
 /// En una sola línea y sin marcas, para la lista de chats y las citas.
 pub fn plano(t: &str, nombre: &dyn Fn(&str) -> Option<String>) -> String {
     lee(t, nombre).plano()
+}
+
+/// Cambia solo las menciones y deja las marcas: es lo que se copia.
+pub fn con_nombres(t: &str, nombre: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut s = String::with_capacity(t.len());
+    let mut resto = t;
+    while let Some(i) = resto.find('@') {
+        s.push_str(&resto[..=i]);
+        resto = &resto[i + 1..];
+        let n = resto.find(|c: char| !c.is_ascii_digit()).unwrap_or(resto.len());
+        if n >= 7
+            && let Some(x) = nombre(&resto[..n])
+        {
+            s.push_str(&x);
+            resto = &resto[n..];
+        }
+    }
+    s + resto
 }
 
 #[cfg(test)]
@@ -192,9 +220,24 @@ mod pruebas {
 
     #[test]
     fn menciones_vinetas_y_citas() {
-        assert_eq!(l("hola @573001112233, y @999888777"), v(&[("hola ", 0), ("@Mora", NEGRITA), (", y @999888777", 0)]));
+        assert_eq!(l("hola @573001112233, y @999888777"), v(&[("hola ", 0), ("@Mora", NEGRITA | MENCION), (", y @999888777", 0)]));
         assert_eq!(l("- uno\n- *dos*"), v(&[("• uno\n• ", 0), ("dos", NEGRITA)]));
         assert_eq!(l("> cita\nno"), v(&[("┃ cita\n", CITA), ("no", 0)]));
+    }
+
+    #[test]
+    fn diez_menciones_seguidas_y_nombres_con_adornos() {
+        let adorno = "꧁𝕬𝖑𝖕𝖍𝖆꧂ *_x_* www.a.b.co";
+        let t: String = (0..10).map(|i| format!("@4874801308489{i} ")).collect();
+        let f = |n: &str| Some(if n.ends_with('4') { adorno.to_owned() } else { format!("P{}", &n[13..]) });
+        let x = lee(&t, &f);
+        let c: Vec<char> = x.plano().chars().collect();
+        assert_eq!(x.menciones.len(), 10);
+        for (i, (r, n)) in x.menciones.iter().enumerate() {
+            assert_eq!(c[r.clone()].iter().collect::<String>(), format!("@{}", f(n).unwrap()), "la {i} cae donde es");
+        }
+        assert!(x.plano().contains(adorno) && x.enlaces.is_empty(), "un nombre no se formatea ni es un enlace");
+        assert_eq!(con_nombres("*hola* @48748013084890, a@b y @12", &f), "*hola* @P0, a@b y @12");
     }
 
     #[test]

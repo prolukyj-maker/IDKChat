@@ -21,10 +21,13 @@ todo se elimina esa carpeta.
   recibe `Evento`; no sabe qué librería hay debajo.
   - `conexion.rs` y `decodifica.rs` son los únicos que usan `whatsapp-rust`.
   - `historial.rs`, la base y la importación. `demo.rs`, el motor de mentira.
-- `app/`: la ventana (egui). `tema.rs` colores y tramas, `burbuja.rs` los
+- `app/`: la ventana (egui). `tema.rs` tinta, papel y
+  tramas, `aspecto.rs` lo que se personaliza, `burbuja.rs` los
   mensajes, `formato.rs` sus estilos, `imagenes.rs` fotos y stickers,
-  `sonido.rs` audio, video y grabación, `portapapeles.rs` y `arrastre.rs`
-  copiar, pegar y soltar, `ventana.rs` y `ventana/extras.rs` lo demás.
+  `sonido.rs` audio, video y grabación, `atajos.rs` las teclas, `portapapeles.rs` y `arrastre.rs`
+  copiar, pegar y soltar. `ventana.rs` y su carpeta, lo demás: `teclado.rs`
+  las zonas, la paleta y la ayuda. `fondo.rs` guarda lo que sigue vivo sin
+  ventana, con `bandeja.rs` e `instancia.rs`; `ajustes.rs`, lo que se elige.
 
 Para usar un fork propio de `whatsapp-rust`, está el `[patch.crates-io]` listo
 en `Cargo.toml`. La versión va fijada a propósito.
@@ -40,30 +43,113 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 - **Audio y video:** se oyen y se ven aquí. Notas de voz: el micrófono aparece
   cuando no hay nada escrito.
 - **Fotos de perfil:** guardadas en el equipo; se muestran al instante y se
-  consultan de nuevo cada tres días.
+  consultan de nuevo cada tres días. Las de la gente de los grupos se traen por
+  detrás, de a una y con pausa; si una falla, se vuelve a intentar sola.
 - **Buscar:** arriba a la izquierda, en chats, contactos y mensajes; Ctrl+F
   dentro de un chat. Escribe un número con código de país para un chat nuevo.
 - **Stickers:** clic derecho en uno para guardarlo.
-- **Notificaciones** del escritorio; al tocar una se abre su chat.
+- **Notificaciones** del escritorio; al tocar una se abre su chat. «Responder»
+  abre una ventanita para contestar sin abrir todo, y «Marcar leído» hace eso.
+  En el menú se elige si enseñan el mensaje, solo de quién es o nada.
+- **Avisos sin spam:** un grupo avisa una vez, calla 5 minutos y al final dice
+  cuántos llegaron. Si te nombran o te responden avisa igual, con un límite para
+  que nadie abuse. En el menú, «Pausa, horario y contenido» cambia la pausa y
+  pone un horario para no molestar; Ctrl+Mayús+D o la bandeja callan una hora.
+  Al terminar hay un solo resumen. Leer el chat, aquí o en el teléfono, quita su
+  aviso. En las opciones de cada chat, «De qué avisa»: todo, menciones o nada.
+- **Contraseña** (en el menú): se pide al mostrar la ventana, sea cada vez, tras
+  5, 15 o 60 minutos sin usarla, o al bloquear el equipo; suspenderlo la pide
+  siempre y Ctrl+Mayús+L bloquea ya. Bloqueada sigue recibiendo, pero no enseña
+  nada, tampoco en los avisos. Si la olvidas, vuelves a vincular el mismo número
+  y se quita sin perder el historial. Protege la ventana, no cifra los archivos.
+- **Silenciar** un chat por 8 horas, una semana o siempre: clic derecho en la
+  lista, los tres puntos del chat o Ctrl+M.
+- **Chats:** en ese mismo menú se fijan, archivan, marcan como no leídos, vacían
+  y eliminan. Lo que borra pregunta antes, y vale también en el teléfono.
+- **Grupos:** toca su nombre o pulsa Ctrl+I para ver quién está, agregar o sacar
+  gente, nombrar administradores, cambiar nombre, foto y descripción, copiar el
+  enlace o salir. También se elige quién escribe, quién cambia los datos, quién
+  agrega gente y si hay que aprobar a quien entra, y se acepta o rechaza a quienes
+  esperan. Ctrl+Mayús+N crea uno.
+- **Lista ordenada:** solo salen personas con las que hubo conversación; a las
+  demás se llega buscando. En el filtro «Grupos» los de una misma comunidad van
+  juntos, y su grupo de avisos dice de cuál es.
+- **Estados** (Ctrl+5): por persona, con los que no has visto primero. ← y → pasan
+  de uno a otro, Espacio pausa el video, R responde en el chat y Esc sale. Se
+  descargan al abrirlos y se borran a las 24 horas. Al verlos se le avisa a su
+  autor, salvo que tengas quitadas las confirmaciones de lectura en WhatsApp.
+- **Menciones:** con el nombre del contacto, el de su perfil o su teléfono; de
+  quien no se sabe nada dice «Participante» hasta averiguarlo. Tócalas para ver
+  la foto o escribirle. Si te nombran a ti, el mensaje lleva una banda al lado.
+- **Respuestas rápidas:** guarda textos en el menú y escribe `/` y su atajo: el
+  primer Enter lo cambia por el texto y el segundo lo envía.
+- **Destacados:** D con un mensaje elegido, o clic derecho; Ctrl+Mayús+S abre la
+  lista. Son solo de este equipo, no se ven en el teléfono.
+- **Programar** (Ctrl+Mayús+P o clic derecho en enviar): «mañana 8:30», «en 2
+  horas», «lunes 9». Sale si IDKChat está abierto, aunque sea sin ventana. Si se
+  pasó por más de 10 minutos, pregunta antes. En el menú se cambian y cancelan.
+- **Notas de voz a texto:** T con una nota elegida. Usa el `whisper-cli` de
+  whisper.cpp y un modelo que ya tengas; se eligen en la paleta («Notas de voz a
+  texto»). No descarga nada y el audio no sale del equipo.
+- **Mensajes especiales:** botones, listas y carruseles se pueden usar, con sus
+  fotos completas; en las
+  encuestas se vota y se ve quién eligió qué; las ubicaciones se abren en el mapa
+  y a los contactos se les escribe. Las páginas HTML se abren en el navegador,
+  aisladas: sin archivos, sin cuenta y sin Internet.
+- **Mensajes de bots:** solicitudes y comprobantes de pago, pedidos, productos,
+  eventos, llamadas, cuentas divididas e invitaciones se leen como un recibo (lo
+  que lleva un monto, como un tiquete), y
+  de un anuncio o un enlace se ve a qué sitio lleva de verdad. A un grupo se entra
+  desde su invitación. Pagar se hace en el teléfono.
+- **Copiar imágenes:** Ctrl+C con una foto o un sticker elegido, o viéndola en
+  grande; también con clic derecho.
+- **Una sola vista:** si WhatsApp lo entrega aquí, se abre una vez, le avisa a
+  quien lo mandó y no se guarda. Si no, dice que lo veas en el teléfono.
+- **Segundo plano:** al cerrar la ventana sigue recibiendo, con su icono en la
+  bandeja. Abrirlo otra vez muestra el que ya estaba. En el menú se cambia eso y
+  se elige si inicia con el sistema. Ctrl+Q lo cierra del todo.
+
+- **Personalizar** (Ctrl+,): un panel por secciones y con búsqueda. Los temas
+  listos se ven puestos antes de aceptarlos; los tuyos se guardan con nombre, se
+  hacen a mano con cuatro colores o salen del fondo de pantalla o de una imagen.
+  Si unos colores no se leen, la letra se ajusta. También la letra, tamaños,
+  densidad, forma de los globos y fondo, para todos los chats o solo para uno.
+  Ctrl+Z y Ctrl+Mayús+Z deshacen y rehacen mientras el panel está abierto.
+  «Exportar» guarda lo que usas en un archivo con los atajos y la foto de fondo,
+  para llevarlo a otro equipo; la letra no va.
 
 ## Lo que usa del sistema
 
 - `ffmpeg`, y `pacat`/`parec` (vienen con `libpulse`) o `pw-cat`: audio, video
   y notas de voz.
+- `whisper-cli`, opcional, para pasar notas de voz a texto.
 - `noto-fonts-emoji` para emojis a color y `noto-fonts`, `noto-fonts-cjk` para
   otras escrituras. Sin ellas se usa lo que haya.
 
 ## Qué falta
 
-Bandeja, estados, canales, comunidades, votar en encuestas, HTML Rich, estudio
-de stickers y administrar grupos. Tampoco se pueden seleccionar trozos de un
-mensaje: se copia entero.
+Publicar estados, canales, administrar comunidades y estudio de stickers. Tampoco se pueden
+seleccionar trozos de un mensaje: se copia entero.
 
 ## Teclas
 
-Enter envía, Mayús+Enter baja de línea, ↑ corrige el último mensaje, Ctrl+K
-busca, Ctrl+F busca en el chat, Ctrl+E abre los emojis, Alt+↑/↓ cambia de chat,
-doble clic responde, ←/→ pasa las fotos, Esc cancela.
+Todo se puede hacer sin ratón. **F1** muestra la ayuda y ahí mismo se cambian
+los atajos; **Ctrl+K** abre la paleta de comandos, que también busca chats.
+
+- **Moverse:** Ctrl+L va a los chats, Ctrl+↑ a los mensajes y Ctrl+↓ a escribir;
+  F6 pasa de una zona a otra. Con ↑ ↓ se elige y con Enter se abre.
+- **Con un mensaje elegido:** R responde, X reacciona (1 a 6, las de siempre),
+  E edita, F reenvía, C copia, G guarda, Q va a lo citado, D destaca,
+  T pasa a texto, Supr elimina y M enseña todo lo que se puede hacer.
+- **Escribir:** Enter envía, Mayús+Enter baja de línea, ↑ corrige lo último,
+  Ctrl+O adjunta, Ctrl+E emojis, Ctrl+Mayús+E stickers, Ctrl+R graba,
+  Ctrl+Mayús+P programa y `/atajo` pone una respuesta rápida.
+- **Chats:** Alt+↑/↓ cambia de chat, Alt+Mayús+↓ va al siguiente sin leer,
+  Ctrl+F busca en el chat y Ctrl+Mayús+F en todos.
+- **De todo:** Ctrl+, personaliza, Ctrl+Mayús+S abre los destacados, Ctrl+Mayús+D
+  calla los avisos una hora y Ctrl+Mayús+L bloquea la ventana.
+- **Tamaño:** Ctrl++ y Ctrl+- agrandan y achican todo; Ctrl+0 lo deja normal.
+- **Esc** siempre vuelve un paso atrás.
 
 ## Pruebas y registro
 
