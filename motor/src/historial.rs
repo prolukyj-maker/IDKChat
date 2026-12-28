@@ -992,28 +992,27 @@ impl Historial {
     }
     /// Un mensaje Rich cambia entero. Los bots lo mandan otra vez sin cambios
     /// para que el teléfono lo abra: eso no cuenta como editarlo.
-    pub fn rehace(&self, chat: &str, id: &str, c: &Contenido) -> Res<bool> {
+    /// `editado`: si se dice que cambió.
+    pub fn rehace(&self, chat: &str, id: &str, c: &Contenido, editado: bool) -> Res<bool> {
         let Some(m) = self.mensaje(chat, id)?.filter(|m| matches!(m.tipo, Tipo::Interactivo | Tipo::Texto | Tipo::Desconocido)) else { return Ok(false) };
-        if !matches!(m.extra, Extra::Rico(_) | Extra::Html | Extra::Nada) || (m.texto == c.texto && m.extra == c.extra && self.reserva(chat, id)?.unwrap_or_default() == c.reserva) {
+        // Lo guardado, sin los archivos que se le ponen al leerlo. Lo que dura un
+        // video se supo al bajarlo: lo nuevo no lo trae.
+        let (antes, mut extra) = (self.extra(chat, id)?, c.extra.clone());
+        for h in extra.hojas_mut().into_iter().filter(|h| !h.clave.is_empty() && h.segundos == 0) {
+            h.segundos = antes.hojas().iter().find(|a| a.clave == h.clave).map_or(0, |a| a.segundos);
+        }
+        if !matches!(antes, Extra::Rico(_) | Extra::Html | Extra::Nada) || (m.texto == c.texto && antes == extra && self.reserva(chat, id)?.unwrap_or_default() == c.reserva) {
             return Ok(false);
         }
         self.db.execute("DELETE FROM extras WHERE chat=? AND id=?", [chat, id])?;
-        if c.extra != Extra::Nada {
-            let datos = serde_json::to_string(&c.extra).unwrap_or_default();
+        if extra != Extra::Nada {
+            let datos = serde_json::to_string(&extra).unwrap_or_default();
             self.db.execute("INSERT INTO extras VALUES(?,?,?,?)", params![chat, id, datos, (!c.reserva.is_empty()).then_some(&c.reserva)])?;
         }
-        self.db.execute("UPDATE mensajes SET tipo=?3,texto=?4,editado=1 WHERE chat=?1 AND id=?2", params![chat, id, c.tipo.clave(), c.texto])?;
+        self.db.execute("UPDATE mensajes SET tipo=?3,texto=?4,editado=?5 WHERE chat=?1 AND id=?2", params![chat, id, c.tipo.clave(), c.texto, editado])?;
         self.db.execute("DELETE FROM menciones WHERE chat=? AND id=?", [chat, id])?;
         self.anota_menciones(chat, id, &c.texto, c.nombra.as_deref().unwrap_or_default(), c.a_todos)?;
         Ok(true)
-    }
-    /// Lo que va escribiendo Meta AI: cambia sin que se note que se editó.
-    pub fn va_diciendo(&self, chat: &str, id: &str, c: &Contenido) -> Res<bool> {
-        let si = self.rehace(chat, id, c)?;
-        if si {
-            self.db.execute("UPDATE mensajes SET editado=0 WHERE chat=? AND id=?", [chat, id])?;
-        }
-        Ok(si)
     }
     /// Borra el contenido y deja el aviso. Si el mensaje aún no llegó, lo
     /// recuerda para que no aparezca después.
@@ -1039,6 +1038,10 @@ impl Historial {
     /// Solo avanza: un «entregado» tardío no tapa un «leído».
     pub fn entrega(&self, chat: &str, id: &str, e: Entrega) -> Res<bool> {
         Ok(self.db.prepare_cached("UPDATE mensajes SET entrega=?3 WHERE chat=?1 AND id=?2 AND mio AND entrega<?3")?.execute(params![chat, id, e as i64])? > 0)
+    }
+    /// Llegó al servidor. Solo cambia lo que seguía pendiente.
+    pub fn salio(&self, chat: &str, id: &str) -> Res<()> {
+        self.db.execute("UPDATE mensajes SET entrega=2 WHERE chat=? AND id=? AND mio AND entrega=1", [chat, id]).map(|_| ())
     }
     /// Un envío que no salió. No toca lo que ya llegó al servidor.
     pub fn fallo(&self, chat: &str, id: &str) -> Res<()> {
@@ -1645,12 +1648,23 @@ mod pruebas {
         let mut n = msj(G, "R", 9, "");
         n.contenido = rico("0 %", "<p>uno");
         h.guarda(&n).unwrap();
-        assert!(!h.rehace(G, "R", &rico("0 %", "<p>uno")).unwrap());
+        assert!(!h.rehace(G, "R", &rico("0 %", "<p>uno"), true).unwrap());
         assert!(!h.mensaje(G, "R").unwrap().unwrap().editado);
-        assert!(h.rehace(G, "R", &rico("100 %", "<p>dos")).unwrap());
+        assert!(h.rehace(G, "R", &rico("100 %", "<p>dos"), true).unwrap());
         let m = h.mensaje(G, "R").unwrap().unwrap();
         assert_eq!((m.texto.as_str(), m.editado, m.extra), ("100 %", true, rico("100 %", "").extra));
         assert_eq!(h.reserva(G, "R").unwrap().unwrap(), b"<p>dos");
+        // Con un video ya bajado sigue siendo lo mismo, y no olvida cuánto dura.
+        let hoja = |segundos| crate::especial::Hoja { clave: "ab".into(), video: true, segundos, ..Default::default() };
+        let video = |t: &str| Contenido { extra: Extra::Rico(crate::especial::Rico { bloques: vec![crate::especial::Bloque::Estado(t.into(), false), crate::especial::Bloque::Foto(Box::new(hoja(0)))], pagina: None }), ..rico(t, "v") };
+        assert!(h.rehace(G, "R", &video("uno"), false).unwrap());
+        let mut x = h.mensaje(G, "R").unwrap().unwrap();
+        assert!(!x.editado, "lo va escribiendo");
+        x.extra.hojas_mut()[0].segundos = 7;
+        h.cambia_extra(G, "R", &x.extra).unwrap();
+        assert!(!h.rehace(G, "R", &video("uno"), true).unwrap());
+        assert!(h.rehace(G, "R", &video("dos"), true).unwrap());
+        assert_eq!(h.mensaje(G, "R").unwrap().unwrap().extra.hojas(), [&hoja(7)]);
         h.edita(G, "R", "solo texto", &[]).unwrap();
         assert_eq!(h.mensaje(G, "R").unwrap().unwrap().extra, Extra::Nada);
     }

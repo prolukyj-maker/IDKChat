@@ -3,8 +3,9 @@
 
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions, Vec2, vec2};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 /// Memoria de vídeo que pueden ocupar en total.
@@ -33,14 +34,13 @@ struct Lista {
     cuadros: Result<Cuadros, String>,
 }
 enum Cuadros {
-    Sueltos(Vec<(ColorImage, u32)>),
+    Quieta(ColorImage),
     Cinta(Cinta),
 }
 
 pub struct Imagen {
-    /// Textura y milisegundo en que termina cada cuadro.
-    cuadros: Vec<(TextureHandle, u32)>,
-    /// Lo que se mueve en la lista tiene una sola textura; con cuál va puesta.
+    tex: TextureHandle,
+    /// Lo que se mueve tiene también una sola textura; con cuál cuadro va puesta.
     cinta: Option<(Cinta, std::cell::Cell<usize>)>,
     pub tam: Vec2,
     bytes: usize,
@@ -51,60 +51,93 @@ impl Imagen {
     /// El cuadro que toca ahora; si es animada, pide volver a dibujar justo
     /// cuando cambie.
     pub fn cuadro(&self, ctx: &egui::Context) -> egui::TextureId {
-        let (n, total) = match &self.cinta {
-            Some((c, _)) => (c.len(), c.cada * c.len() as u32),
-            None => (self.cuadros.len(), self.cuadros.last().map_or(0, |c| c.1)),
-        };
-        if n < 2 || total == 0 {
-            return self.cuadros[0].0.id();
-        }
-        let t = (ctx.input(|i| i.time) * 1000.0) as u64 % u64::from(total);
-        let (i, fin) = match &self.cinta {
-            Some((c, _)) => (t as usize / c.cada as usize, (t / u64::from(c.cada) + 1) * u64::from(c.cada)),
-            None => {
-                let i = self.cuadros.partition_point(|c| u64::from(c.1) <= t).min(n - 1);
-                (i, u64::from(self.cuadros[i].1))
-            }
-        };
+        let Some((c, puesto)) = self.cinta.as_ref().filter(|(c, _)| c.len() > 1) else { return self.tex.id() };
+        let t = (ctx.input(|i| i.time) * 1000.0) as u64 % u64::from(c.fines[c.len() - 1].max(1));
+        let i = c.fines.partition_point(|f| u64::from(*f) <= t).min(c.len() - 1);
         // En segundo plano se queda quieta: nadie la está mirando.
         if ctx.input(|i| i.focused) {
-            ctx.request_repaint_after(Duration::from_millis((fin - t).max(8)));
+            ctx.request_repaint_after(Duration::from_millis((u64::from(c.fines[i]) - t).max(8)));
         }
-        let Some((c, puesto)) = &self.cinta else { return self.cuadros[i].0.id() };
-        let mut tex = self.cuadros[0].0.clone();
         if puesto.replace(i) != i {
-            tex.set(c.cuadro(i), TextureOptions::LINEAR);
+            self.tex.clone().set(c.cuadro(i), TextureOptions::LINEAR);
         }
-        tex.id()
+        self.tex.id()
     }
 }
 
-/// Cuadros chicos con 256 colores entre todos: un byte por punto. En pantalla
-/// solo está el que toca.
+/// Lo que se mueve, con 256 colores por tramo: un byte por punto. En pantalla
+/// solo está el cuadro que toca.
+#[derive(Default)]
 pub struct Cinta {
     tam: [usize; 2],
+    /// 256 por cada tramo.
     colores: Vec<Color32>,
     puntos: Vec<u8>,
-    /// Lo que dura cada uno, en milisegundos.
-    cada: u32,
+    /// El milisegundo en que termina cada uno.
+    fines: Vec<u32>,
+    /// De cuántos cuadros es cada tramo; 0 si son los mismos colores para todos.
+    tramo: usize,
+    /// A color completo, hasta que se junta un tramo.
+    junta: Vec<ColorImage>,
 }
 impl Cinta {
-    /// `puntos` son cuadros enteros, seguidos; `colores`, siempre 256.
-    pub fn nueva(tam: [usize; 2], colores: Vec<Color32>, puntos: Vec<u8>, cada: u32) -> Cinta {
-        Cinta { tam, colores, puntos, cada }
+    /// Lo que puede ocupar una, y los cuadros que puede tener.
+    const PESO: usize = 32 * 1024 * 1024;
+    const CUADROS: usize = 300;
+    const TRAMO: usize = 8;
+
+    /// Agrega un cuadro que termina en ese milisegundo. `false`: ya no cabe otro.
+    pub fn pon(&mut self, i: ColorImage, fin: u32) -> bool {
+        self.tam = i.resolution();
+        self.fines.push(fin);
+        self.junta.push(i);
+        if self.junta.len() == Self::TRAMO {
+            self.cierra_tramo();
+        }
+        (self.fines.len() + Self::TRAMO) * self.tam[0] * self.tam[1] <= Self::PESO && self.fines.len() < Self::CUADROS
+    }
+    fn cierra_tramo(&mut self) {
+        self.tramo = Self::TRAMO;
+        let mut p = crate::colores::Colores::de(&self.junta);
+        self.puntos.reserve_exact(self.junta.len() * self.tam[0] * self.tam[1]);
+        for i in self.junta.drain(..) {
+            self.puntos.extend(i.pixels().iter().map(|c| p.cual(*c)));
+        }
+        self.colores.extend(p.termina());
+    }
+    pub fn lista(mut self) -> Option<Cinta> {
+        if !self.junta.is_empty() {
+            self.cierra_tramo();
+        }
+        self.junta = vec![];
+        self.puntos.shrink_to_fit();
+        (!self.puntos.is_empty()).then_some(self)
+    }
+    fn de_webp(d: &[u8], lado: u32) -> Result<Cinta, String> {
+        let dec = abre_webp(d)?;
+        let (a, b) = dec.dimensions();
+        let mut v = Cinta::default();
+        for c in dec {
+            let i = image::RgbaImage::from_raw(a, b, c.data().to_vec()).ok_or("cuadro dañado")?;
+            if !v.pon(a_medida(i, lado), c.timestamp().max(0) as u32) {
+                break;
+            }
+        }
+        v.lista().ok_or_else(|| "la imagen está vacía".into())
     }
     pub fn de_gif(r: impl std::io::Read, cada: u32, tope: usize) -> Option<Cinta> {
         let mut o = gif::DecodeOptions::new();
         o.set_color_output(gif::ColorOutput::Indexed);
         let mut g = o.read_info(r).ok()?;
         let (a, b) = (usize::from(g.width()), usize::from(g.height()));
-        let mut c = Cinta { tam: [a, b], colores: vec![], puntos: vec![], cada };
+        let mut c = Cinta { tam: [a, b], ..Default::default() };
         while c.len() < tope && let Ok(Some(f)) = g.read_next_frame() {
             // Siempre viene entero; si no, no es lo que se le pidió a FFmpeg.
             if f.buffer.len() != a * b || a * b == 0 {
                 break;
             }
             c.puntos.extend_from_slice(&f.buffer);
+            c.fines.push(c.fines.len() as u32 * cada + cada);
             if c.colores.is_empty() {
                 let (nada, propia) = (f.transparent, f.palette.clone());
                 let p = propia.as_deref().or(g.global_palette())?;
@@ -119,11 +152,12 @@ impl Cinta {
         (!c.puntos.is_empty()).then_some(c)
     }
     pub fn len(&self) -> usize {
-        self.puntos.len() / (self.tam[0] * self.tam[1])
+        self.fines.len()
     }
     pub fn cuadro(&self, i: usize) -> ColorImage {
         let n = self.tam[0] * self.tam[1];
-        ColorImage::new(self.tam, self.puntos[i * n..(i + 1) * n].iter().map(|p| self.colores[usize::from(*p)]).collect())
+        let colores = &self.colores[i.checked_div(self.tramo).unwrap_or(0) * 256..][..256];
+        ColorImage::new(self.tam, self.puntos[i * n..(i + 1) * n].iter().map(|p| colores[usize::from(*p)]).collect())
     }
 }
 
@@ -138,6 +172,19 @@ pub fn mide_gif(d: &[u8]) -> Option<(u32, u32)> {
         t = t.saturating_add(if f.delay < 2 { 100 } else { u32::from(f.delay) * 10 });
     }
     Some((t, u32::from(g.width().max(g.height()))))
+}
+
+/// Lo que sigue por hacer. Si tras una tanda no llega nada más, devuelve una
+/// vez la memoria que quedó suelta y espera sin gastar.
+fn espera<T>(rx: &Receiver<T>) -> Option<T> {
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(x) => Some(x),
+        Err(RecvTimeoutError::Timeout) => {
+            crate::libera();
+            rx.recv().ok()
+        }
+        Err(RecvTimeoutError::Disconnected) => None,
+    }
 }
 
 enum Estado {
@@ -159,17 +206,18 @@ impl Imagenes {
         let (pide, rx) = channel::<Pedido>();
         let (tx, listas) = channel();
         let ctx2 = ctx.clone();
-        // Dibujar un sticker premium o sacar el cuadro de un video toma más: va
-        // aparte para no atrasar las fotos.
-        let (lentas, rx2) = channel::<(Fuente, u32, Vec<u8>)>();
+        // Lo que se mueve y sacar el cuadro de un video toma más: va aparte para
+        // no atrasar las fotos.
+        let (lentas, rx2) = channel::<(Fuente, u32, Option<Vec<u8>>)>();
         let (tx2, ctx3) = (tx.clone(), ctx.clone());
         std::thread::Builder::new()
             .name("lentas".into())
             .spawn(move || {
-                while let Ok((fuente, lado, d)) = rx2.recv() {
-                    let cuadros = match &fuente {
-                        Fuente::Quieta(r) => miniatura(r, lado).map(|i| Cuadros::Sueltos(vec![(i, 0)])),
-                        _ => crate::premium::cinta(&d, lado).inspect_err(|e| log::info!("sticker premium: {e}")).map(Cuadros::Cinta),
+                while let Some((fuente, lado, d)) = espera(&rx2) {
+                    let cuadros = match (&fuente, d) {
+                        (Fuente::Quieta(r), _) => miniatura(r, lado).map(Cuadros::Quieta),
+                        (_, Some(d)) if idkchat_motor::was::es(&d) => crate::premium::cinta(&d, lado).inspect_err(|e| log::info!("sticker premium: {e}")).map(Cuadros::Cinta),
+                        (_, d) => Cinta::de_webp(&d.unwrap_or_default(), lado).map(Cuadros::Cinta),
                     };
                     if tx2.send(Lista { fuente, lado, cuadros }).is_err() {
                         return;
@@ -181,7 +229,7 @@ impl Imagenes {
         std::thread::Builder::new()
             .name("imagenes".into())
             .spawn(move || {
-                while let Ok(p) = rx.recv() {
+                while let Some(p) = espera(&rx) {
                     if let Fuente::Franja(r, alto) = &p.fuente {
                         let cuadros = franja(r, *alto, p.lado);
                         if tx.send(Lista { fuente: p.fuente, lado: p.lado, cuadros }).is_err() {
@@ -190,23 +238,25 @@ impl Imagenes {
                         ctx.request_repaint();
                         continue;
                     }
-                    if matches!(p.fuente, Fuente::Quieta(_)) {
-                        let _ = lentas.send((p.fuente, p.lado, vec![]));
+                    if let Fuente::Quieta(r) = &p.fuente
+                        && cuesta(r)
+                    {
+                        let _ = lentas.send((p.fuente, p.lado, None));
                         continue;
                     }
                     let datos = match (&p.fuente, p.datos) {
                         (_, Some(d)) => Ok(d),
-                        (Fuente::Archivo(r), _) => std::fs::read(r).map_err(|e| e.to_string()),
+                        (Fuente::Archivo(r) | Fuente::Quieta(r), _) => std::fs::read(r).map_err(|e| e.to_string()),
                         _ => Err("sin datos".into()),
                     };
                     let datos = match datos {
-                        Ok(d) if idkchat_motor::was::es(&d) => {
-                            let _ = lentas.send((p.fuente, p.lado, d));
+                        Ok(d) if !matches!(p.fuente, Fuente::Quieta(_)) && (idkchat_motor::was::es(&d) || clase(&d) == Clase::WebpAnimado) => {
+                            let _ = lentas.send((p.fuente, p.lado, Some(d)));
                             continue;
                         }
                         d => d,
                     };
-                    let cuadros = datos.and_then(|d| decodifica(&d, p.lado)).map(Cuadros::Sueltos);
+                    let cuadros = datos.and_then(|d| primera(&d, p.lado)).map(Cuadros::Quieta);
                     if tx.send(Lista { fuente: p.fuente, lado: p.lado, cuadros }).is_err() {
                         return;
                     }
@@ -222,18 +272,15 @@ impl Imagenes {
         self.vuelta += 1;
         while let Ok(l) = self.listas.try_recv() {
             let e = match l.cuadros {
-                Ok(Cuadros::Cinta(c)) => {
-                    let i = c.cuadro(0);
-                    let (tam, bytes) = (vec2(i.width() as f32, i.height() as f32), c.puntos.len() + i.pixels().len() * 4);
-                    Estado::Lista(Imagen { cuadros: vec![(ctx.load_texture("img", i, TextureOptions::LINEAR), 0)], cinta: Some((c, Default::default())), tam, bytes, usada: self.vuelta })
+                Ok(c) => {
+                    let (i, cinta) = match c {
+                        Cuadros::Quieta(i) => (i, None),
+                        Cuadros::Cinta(c) => (c.cuadro(0), Some((c, Default::default()))),
+                    };
+                    let bytes = i.pixels().len() * 4 + cinta.as_ref().map_or(0, |(c, _): &(Cinta, _)| c.puntos.len() + c.colores.len() * 4);
+                    Estado::Lista(Imagen { tam: vec2(i.width() as f32, i.height() as f32), tex: ctx.load_texture("img", i, TextureOptions::LINEAR), cinta, bytes, usada: self.vuelta })
                 }
-                Ok(Cuadros::Sueltos(v)) if !v.is_empty() => {
-                    let tam = vec2(v[0].0.width() as f32, v[0].0.height() as f32);
-                    let bytes = v.iter().map(|c| c.0.width() * c.0.height() * 4).sum();
-                    let cuadros = v.into_iter().map(|(i, t)| (ctx.load_texture("img", i, TextureOptions::LINEAR), t)).collect();
-                    Estado::Lista(Imagen { cuadros, cinta: None, tam, bytes, usada: self.vuelta })
-                }
-                _ => Estado::Mala,
+                Err(_) => Estado::Mala,
             };
             self.todas.insert((l.fuente, l.lado), e);
         }
@@ -250,6 +297,12 @@ impl Imagenes {
                 total -= bytes;
             }
         }
+    }
+
+    /// Olvida lo que no está a la vista: si hace falta, se vuelve a leer.
+    pub fn suelta(&mut self) {
+        let ya = self.vuelta;
+        self.todas.retain(|_, e| !matches!(e, Estado::Lista(i) if i.usada + 2 < ya));
     }
 
     /// `lado`: tamaño máximo en píxeles reales. Se redondea para no guardar
@@ -304,7 +357,7 @@ impl Imagenes {
 /// Una foto lista para ir de fondo: derecha, sin datos de más (dónde se tomó,
 /// con qué cámara) y del tamaño que hace falta.
 pub fn para_fondo(d: &[u8]) -> Result<Vec<u8>, String> {
-    let (i, _) = decodifica(d, 1920)?.into_iter().next().ok_or("la imagen está vacía")?;
+    let i = primera(d, 1920)?;
     let [a, b] = i.resolution();
     // Lo transparente queda sobre negro: un JPEG no lo guarda.
     en_jpeg(&i.pixels().iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect::<Vec<_>>(), a as u32, b as u32)
@@ -425,8 +478,7 @@ pub fn webp_a_gif(d: &[u8], lado: u32) -> Result<Vec<u8>, String> {
 
 /// Los colores de una imagen, en pequeño.
 pub fn puntos(d: &[u8]) -> Result<Vec<Color32>, String> {
-    let (i, _) = decodifica(d, 128)?.into_iter().next().ok_or("la imagen está vacía")?;
-    Ok(i.pixels().to_vec())
+    primera(d, 128).map(|i| i.pixels().to_vec())
 }
 
 /// Alto de una franja por cada punto de ancho: un poco más que la fila más alta.
@@ -443,7 +495,7 @@ fn franja(r: &std::path::Path, alto: u8, lado: u32) -> Result<Cuadros, String> {
     let (a, b) = (f64::from(i.width()), f64::from(i.height()));
     let (w, h) = (a.min(b / FRANJA).max(1.0), b.min(a * FRANJA).max(1.0));
     let c = image::imageops::crop_imm(&i, ((a - w) / 2.0) as u32, ((b - h) * f64::from(alto) / 100.0) as u32, w as u32, h as u32).to_image();
-    Ok(Cuadros::Sueltos(vec![(a_medida(c, lado), 0)]))
+    Ok(Cuadros::Quieta(a_medida(c, lado)))
 }
 
 fn a_medida(i: image::RgbaImage, lado: u32) -> ColorImage {
@@ -457,69 +509,61 @@ fn a_medida(i: image::RgbaImage, lado: u32) -> ColorImage {
     ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
 }
 
+fn es_webp(d: &[u8]) -> bool {
+    d.len() > 12 && d.starts_with(b"RIFF") && &d[8..12] == b"WEBP"
+}
+fn abre_webp(d: &[u8]) -> Result<webp_animation::Decoder<'_>, String> {
+    let dec = webp_animation::Decoder::new(d).map_err(|e| format!("{e:?}"))?;
+    let (a, b) = dec.dimensions();
+    if u64::from(a) * u64::from(b) > 4096 * 4096 { Err("sticker demasiado grande".into()) } else { Ok(dec) }
+}
+
 /// La imagen a tamaño completo, para copiarla. De un sticker que se mueve, el
 /// primer cuadro.
 pub fn entera(d: &[u8]) -> Result<image::RgbaImage, String> {
     if idkchat_motor::was::es(d) {
         return crate::premium::quieto(d, 1024);
     }
-    if d.len() > 12 && &d[..4] == b"RIFF" && &d[8..12] == b"WEBP" {
-        let dec = webp_animation::Decoder::new(d).map_err(|e| format!("{e:?}"))?;
+    if es_webp(d) {
+        let dec = abre_webp(d)?;
         let (a, b) = dec.dimensions();
-        if u64::from(a) * u64::from(b) > 4096 * 4096 {
-            return Err("sticker demasiado grande".into());
-        }
         let c = dec.into_iter().next().ok_or("la imagen está vacía")?;
         return image::RgbaImage::from_raw(a, b, c.data().to_vec()).ok_or_else(|| "cuadro dañado".into());
     }
-    let (i, _) = decodifica(d, 16384)?.into_iter().next().ok_or("la imagen está vacía")?;
+    let i = decodifica(d, 16384)?;
     let px = i.pixels().iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
     image::RgbaImage::from_raw(i.width() as u32, i.height() as u32, px).ok_or_else(|| "imagen dañada".into())
 }
 
 /// El primer cuadro de una imagen, a ese tamaño como mucho.
 pub fn primera(d: &[u8], lado: u32) -> Result<ColorImage, String> {
-    // De un WebP que se mueve no hace falta leer lo demás.
-    if clase(d) == Clase::WebpAnimado || idkchat_motor::was::es(d) {
-        return Ok(a_medida(entera(d)?, lado));
-    }
-    decodifica(d, lado)?.into_iter().next().map(|c| c.0).ok_or_else(|| "la imagen está vacía".into())
+    if es_webp(d) || idkchat_motor::was::es(d) { entera(d).map(|i| a_medida(i, lado)) } else { decodifica(d, lado) }
 }
 /// Lo mismo para un archivo, que también puede ser un video.
 pub fn miniatura(r: &std::path::Path, lado: u32) -> Result<ColorImage, String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(r).map_err(|e| e.to_string())?;
-    let mut d = vec![];
-    f.by_ref().take(64).read_to_end(&mut d).map_err(|e| e.to_string())?;
-    if matches!(clase(&d), Clase::Video(_)) {
+    if matches!(empieza(r).map(|d| clase(&d)), Ok(Clase::Video(_))) {
         return crate::sonido::primer_cuadro(r, lado);
     }
-    f.take(64 * 1024 * 1024).read_to_end(&mut d).map_err(|e| e.to_string())?;
+    let mut d = vec![];
+    std::fs::File::open(r).and_then(|f| f.take(64 * 1024 * 1024).read_to_end(&mut d)).map_err(|e| e.to_string())?;
     primera(&d, lado)
+}
+/// Lo primero de un archivo: basta para saber qué es.
+fn empieza(r: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let mut d = vec![];
+    std::fs::File::open(r)?.take(64).read_to_end(&mut d)?;
+    Ok(d)
+}
+/// Sacarle el primer cuadro toma más que leer una foto.
+fn cuesta(r: &std::path::Path) -> bool {
+    empieza(r).is_ok_and(|d| matches!(clase(&d), Clase::Video(_)) || d.starts_with(b"PK\x03\x04"))
 }
 
 fn no_es(e: impl std::fmt::Display) -> String {
     log::info!("imagen: {e}");
     "no es una imagen que se pueda leer, o está dañada".into()
 }
-fn decodifica(d: &[u8], lado: u32) -> Result<Vec<(ColorImage, u32)>, String> {
-    if d.len() > 12 && &d[..4] == b"RIFF" && &d[8..12] == b"WEBP" {
-        let dec = webp_animation::Decoder::new(d).map_err(|e| format!("{e:?}"))?;
-        let (a, b) = dec.dimensions();
-        if u64::from(a) * u64::from(b) > 4096 * 4096 {
-            return Err("sticker demasiado grande".into());
-        }
-        let mut v = vec![];
-        for c in dec {
-            let fin = c.timestamp().max(0) as u32;
-            let i = image::RgbaImage::from_raw(a, b, c.data().to_vec()).ok_or("cuadro dañado")?;
-            v.push((a_medida(i, lado), fin));
-            if v.len() >= 300 {
-                break;
-            }
-        }
-        return Ok(v);
-    }
+fn decodifica(d: &[u8], lado: u32) -> Result<ColorImage, String> {
     let mut r = image::ImageReader::new(std::io::Cursor::new(d)).with_guessed_format().map_err(no_es)?;
     let mut lim = image::Limits::default();
     lim.max_alloc = Some(320 * 1024 * 1024);
@@ -532,7 +576,7 @@ fn decodifica(d: &[u8], lado: u32) -> Result<Vec<(ColorImage, u32)>, String> {
     if i.width().max(i.height()) > lado {
         i = i.thumbnail(lado, lado);
     }
-    Ok(vec![(a_medida(i.into_rgba8(), lado), 0)])
+    Ok(a_medida(i.into_rgba8(), lado))
 }
 
 #[cfg(test)]
@@ -562,6 +606,37 @@ pub mod pruebas {
             assert_eq!(clase(d), Clase::Quieta);
             assert!(para_fondo(d).is_err() && para_figura(d).is_err());
         }
+    }
+
+    /// Cuánto se parece el peor cuadro al original, en decibelios.
+    fn parecido(d: &[u8], c: &Cinta, lado: u32) -> f64 {
+        let dec = abre_webp(d).unwrap();
+        let (a, b) = dec.dimensions();
+        let de = |(i, x): (usize, webp_animation::Frame)| {
+            let x = a_medida(image::RgbaImage::from_raw(a, b, x.data().to_vec()).unwrap(), lado);
+            let v: Vec<f64> = x.pixels().iter().zip(c.cuadro(i).pixels()).flat_map(|(a, b)| a.to_array().into_iter().zip(b.to_array())).map(|(a, b)| f64::from(a.abs_diff(b)).powi(2)).collect();
+            10.0 * (65025.0 * v.len() as f64 / v.iter().sum::<f64>().max(1.0)).log10()
+        };
+        dec.into_iter().enumerate().map(de).fold(f64::MAX, f64::min)
+    }
+
+    #[test]
+    fn lo_que_se_mueve_ocupa_un_byte_por_punto() {
+        let mut e = webp_animation::Encoder::new((64, 64)).unwrap();
+        // Más de un tramo, y cada cuadro con su duración.
+        let fin = |k: i32| k * 40 + k * k;
+        for k in 0..11 {
+            let i: Vec<u8> = (0..64 * 64u32).flat_map(|p| if p % 64 < 8 { [0; 4] } else { [k as u8 * 20, (p / 64) as u8 * 4, 90, 255] }).collect();
+            e.add_frame(&i, fin(k)).unwrap();
+        }
+        let d = e.finalize(fin(11)).unwrap();
+        let c = Cinta::de_webp(&d, 64).unwrap();
+        assert_eq!((c.len(), c.puntos.len(), c.colores.len()), (11, 11 * 64 * 64, 2 * 256));
+        assert!(c.junta.is_empty() && c.fines.is_sorted());
+        let p = parecido(&d, &c, 64);
+        assert!(p > 26.0, "un cuadro pierde sus colores: {p}");
+        // Quieto, solo el primero.
+        assert_eq!(primera(&d, 32).unwrap().resolution(), [32, 32]);
     }
 
     #[test]

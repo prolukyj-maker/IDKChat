@@ -17,6 +17,7 @@ mod atajos;
 mod bandeja;
 mod burbuja;
 mod cerrojo;
+mod colores;
 mod equipo;
 mod cuando;
 mod dictado;

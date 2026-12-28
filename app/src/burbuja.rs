@@ -1145,11 +1145,15 @@ pub fn pinta_tocar(p: &Painter, r: Rect, segundos: u32) {
     p.circle_filled(r.center(), 24.0, Color32::from_black_alpha(165));
     triangulo(p, r.center() + vec2(1.0, 0.0), 10.0, Color32::WHITE);
     if segundos > 0 {
-        let g = p.layout_no_wrap(duracion(segundos), tema::fuerte(11.0), Color32::WHITE);
-        let c = Rect::from_min_size(r.left_bottom() + vec2(6.0, -23.0), g.size() + vec2(10.0, 4.0));
-        p.rect_filled(c, 4, Color32::from_black_alpha(175));
-        p.galley(c.min + vec2(5.0, 2.0), g, Color32::WHITE);
+        pinta_nota(p, r, duracion(segundos));
     }
+}
+/// Una etiqueta en la esquina de lo que se mueve.
+pub fn pinta_nota(p: &Painter, r: Rect, t: String) {
+    let g = p.layout_no_wrap(t, tema::fuerte(11.0), Color32::WHITE);
+    let c = Rect::from_min_size(r.left_bottom() + vec2(6.0, -23.0), g.size() + vec2(10.0, 4.0));
+    p.rect_filled(c, 4, Color32::from_black_alpha(175));
+    p.galley(c.min + vec2(5.0, 2.0), g, Color32::WHITE);
 }
 
 fn triangulo(p: &Painter, c: Pos2, t: f32, color: Color32) {

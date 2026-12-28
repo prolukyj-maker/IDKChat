@@ -1541,10 +1541,8 @@ impl Ventana {
                 let k = (f.m.chat.clone(), f.m.id.clone());
                 // Fotos y stickers se bajan solos al verse; lo demás, al tocarlo.
                 for m in f.album.iter().map(|j| &c.filas[*j].m).chain(f.album.is_empty().then_some(&f.m)) {
-                    let k = (m.chat.clone(), m.id.clone());
-                    let pesa = m.medio.as_ref().map(|m| m.bytes).unwrap_or(0);
-                    if matches!(m.tipo, Tipo::Imagen | Tipo::Sticker | Tipo::Gif | Tipo::Voz) && m.archivo.is_none() && pesa < 16_000_000 && !self.bajando.contains(&k) && !self.fallos.contains_key(&k) {
-                        bajar_solas.push(k);
+                    if self.se_baja_solo(m) {
+                        bajar_solas.push((m.chat.clone(), m.id.clone()));
                     }
                 }
                 // La tarjeta a la vista y la que sigue, una vez cada una. Las
@@ -2291,6 +2289,7 @@ impl eframe::App for Ventana {
             self.motor.manda(Orden::Foco(foco));
             if !foco {
                 // Buen momento: nadie espera nada de la ventana.
+                self.imagenes.suelta();
                 crate::libera();
             }
         }

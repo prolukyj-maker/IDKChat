@@ -2657,12 +2657,12 @@ fn para_un_sticker_se_ve_todo_lo_del_chat() {
     v.bajando.clear();
     v.fallos.clear();
     let medios = v.hechura.as_mut().unwrap().medios.as_mut().unwrap();
-    for m in medios.iter_mut().filter(|m| m.tipo != Tipo::Video) {
+    for m in medios.iter_mut().filter(|m| m.tipo != Tipo::Video).map(Arc::make_mut) {
         (m.archivo, m.mini) = (None, vec![]);
     }
-    let mut perdido = medios.iter().find(|m| m.tipo == Tipo::Sticker).unwrap().clone();
+    let mut perdido = Mensaje::clone(medios.iter().find(|m| m.tipo == Tipo::Sticker).unwrap());
     perdido.id = "NO ESTA".into();
-    medios.insert(0, perdido);
+    medios.insert(0, Arc::new(perdido));
     let bajan = |t: Tipo| matches!(t, Tipo::Imagen | Tipo::Sticker | Tipo::Gif);
     hasta(&mut h, "se bajan solos", |v| v.hechura.as_ref().unwrap().medios.iter().flatten().all(|m| !bajan(m.tipo) || m.archivo.is_some() || v.fallos.contains_key(&(m.chat.clone(), m.id.clone()))));
     let v = h.state();

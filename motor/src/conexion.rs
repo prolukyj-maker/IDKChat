@@ -41,8 +41,8 @@ enum Interno {
     Enviado { chat: String, id: String, res: Result<Option<Vec<u8>>, String> },
     Descargado { chat: String, id: String, res: Result<PathBuf, String> },
     /// La foto completa de una tarjeta, por su clave.
-    /// `segundos`: lo que dura, si era un video.
-    Hoja { clave: String, segundos: u32, res: Result<PathBuf, String> },
+    /// `res`: los segundos que dura, si era un video.
+    Hoja { clave: String, res: Result<u32, String> },
     Foto { jid: String, grande: bool, res: Result<Option<PathBuf>, SinFoto> },
     Grupo(Box<GrupoCrudo>),
     /// Ya se hizo algo en un grupo: hay que volver a mirarlo.
@@ -263,7 +263,6 @@ async fn sesion(carpeta: &Path, android: &mut bool, tx: &Emisor, ordenes: &mut m
         bajadas: Arc::new(Semaphore::new(3)),
         fotos: Arc::new(Semaphore::new(3)),
         en_curso: HashSet::new(),
-        rechazados: HashSet::new(),
         hojas: Default::default(),
         hojas_sucias: true,
         por_leer: VecDeque::new(),
@@ -1024,15 +1023,15 @@ fn es_video(d: &[u8]) -> bool {
 }
 
 /// El video de una hoja. El mensaje lo enseña al verlo en su sitio, así que se
-/// pone al final, cuando ya está su primer cuadro.
-async fn descarga_video(cli: Arc<Client>, crudo: Vec<u8>, destino: PathBuf) -> Result<(PathBuf, u32), String> {
+/// pone al final, cuando ya está su primer cuadro. Dice cuántos segundos dura.
+async fn descarga_video(cli: Arc<Client>, crudo: Vec<u8>, destino: PathBuf) -> Result<u32, String> {
     let r = descarga(cli, crudo, destino.with_extension("nuevo")).await?;
     let dura = externo::ficha(&r).await.map_or(0, |f| f.segundos);
     if let Some(c) = externo::miniatura_de_video(&r, 960).await {
         guarda_archivo(&destino.with_extension("jpg"), &c).await?;
     }
     tokio::fs::rename(&r, &destino).await.map_err(|e| format!("No se pudo guardar el archivo: {e}"))?;
-    Ok((destino, dura))
+    Ok(dura)
 }
 
 async fn trae(cli: &Client, d: &dyn Downloadable, tope: u64) -> Result<Vec<u8>, String> {
@@ -1266,8 +1265,6 @@ struct Nucleo {
     bajadas: Arc<Semaphore>,
     fotos: Arc<Semaphore>,
     en_curso: HashSet<String>,
-    /// Lo que WhatsApp acaba de rechazar.
-    rechazados: HashSet<String>,
     /// Las fotos de tarjetas que se están bajando, y qué mensajes las esperan.
     hojas: HashMap<String, Vec<(String, String)>>,
     /// Se borró algo: quizá sobra alguna de esas fotos.
@@ -1441,6 +1438,16 @@ impl Nucleo {
     fn manda_mensaje(&mut self, chat: &str, id: &str) -> Db {
         self.chats_sucios = true;
         if let Some(m) = self.h.as_ref().map(|h| h.mensaje(chat, id)).transpose()?.flatten() {
+            self.tx.manda(Evento::Mensaje(Box::new(m)));
+        }
+        Ok(())
+    }
+
+    /// Lo mismo, con los nombres de quienes salgan en lo nuevo.
+    fn manda_cambiado(&mut self, chat: &str, id: &str) -> Db {
+        self.chats_sucios = true;
+        if let Some(m) = self.h.as_ref().map(|h| h.mensaje(chat, id)).transpose()?.flatten() {
+            self.manda_nombres(std::slice::from_ref(&m))?;
             self.tx.manda(Evento::Mensaje(Box::new(m)));
         }
         Ok(())
@@ -2072,10 +2079,9 @@ impl Nucleo {
         let (cli, itx, turno) = (self.cli.clone(), self.itx.clone(), self.bajadas.clone());
         tokio::spawn(async move {
             let _t = turno.acquire().await;
-            let baja = async { if video { descarga_video(cli, crudo, destino).await } else { descarga(cli, crudo, destino).await.map(|a| (a, 0)) } };
-            let r = tokio::time::timeout(Duration::from_secs(120), baja).await.unwrap_or_else(|_| Err("tardó demasiado".into()));
-            let segundos = r.as_ref().map_or(0, |r| r.1);
-            let _ = itx.send(Interno::Hoja { clave, segundos, res: r.map(|r| r.0) });
+            let baja = async { if video { descarga_video(cli, crudo, destino).await } else { descarga(cli, crudo, destino).await.map(|_| 0) } };
+            let res = tokio::time::timeout(Duration::from_secs(120), baja).await.unwrap_or_else(|_| Err("tardó demasiado".into()));
+            let _ = itx.send(Interno::Hoja { clave, res });
         });
         Ok(())
     }
@@ -2981,7 +2987,7 @@ impl Nucleo {
         let Some(h) = &self.h else { return Ok(()) };
         let hora = m.info.timestamp.as_secs();
         let mut id = m.info.id.to_string();
-        let mut dice = decodifica(&m.message);
+        let mut suyo = None;
         if quien == META {
             use wacore::types::message::BotEditType as E;
             let cambia = m.info.bot_info.as_ref().filter(|b| matches!(b.edit_type, Some(E::Inner | E::Last))).and_then(|b| b.edit_target_id.as_ref()).map(|i| i.to_string());
@@ -2991,19 +2997,18 @@ impl Nucleo {
                         // Pasó de texto a una imagen: es otro mensaje.
                         h.quita(&chat, &cual)?;
                     } else {
-                        if h.va_diciendo(&chat, &cual, &c)? {
-                            let v: Vec<Mensaje> = h.mensaje(&chat, &cual)?.into_iter().collect();
-                            self.manda_nombres(&v)?;
-                            self.manda_mensaje(&chat, &cual)?;
+                        // Lo va escribiendo: que no se note que se editó.
+                        if h.rehace(&chat, &cual, &c, false)? {
+                            self.manda_cambiado(&chat, &cual)?;
                         }
                         return Ok(());
                     }
                 }
                 // Si el primer trozo se perdió, este hace de primero.
-                (id, dice) = (cual, Decodificado::Contenido(c));
+                (id, suyo) = (cual, Some(c));
             }
         }
-        match dice {
+        match suyo.map_or_else(|| decodifica(&m.message), Decodificado::Contenido) {
             Decodificado::Contenido(mut c) => {
                 c.expira = c.expira.max(m.ephemeral_expiration.unwrap_or(0));
                 let temporal = c.expira;
@@ -3048,19 +3053,15 @@ impl Nucleo {
                     && h.canonico(&x.autor)? == quien
                     && h.edita(&chat, &id, &texto, &nombra)?
                 {
-                    let v: Vec<Mensaje> = h.mensaje(&chat, &id)?.into_iter().collect();
-                    self.manda_nombres(&v)?;
-                    self.manda_mensaje(&chat, &id)?;
+                    self.manda_cambiado(&chat, &id)?;
                 }
             }
             Decodificado::Rehace { id, contenido } => {
                 if let Some(x) = h.mensaje(&chat, &id)?
                     && h.canonico(&x.autor)? == quien
-                    && h.rehace(&chat, &id, &contenido)?
+                    && h.rehace(&chat, &id, &contenido, true)?
                 {
-                    let v: Vec<Mensaje> = h.mensaje(&chat, &id)?.into_iter().collect();
-                    self.manda_nombres(&v)?;
-                    self.manda_mensaje(&chat, &id)?;
+                    self.manda_cambiado(&chat, &id)?;
                 }
             }
             Decodificado::Album { cita, .. } => {
@@ -3137,7 +3138,6 @@ impl Nucleo {
         let Some(h) = &self.h else { return Ok(()) };
         let chat = h.canonico(de)?;
         if h.rechazado(&chat, id)? {
-            self.rechazados.insert(id.to_owned());
             self.tx.manda(Evento::Aviso(format!("WhatsApp rechazó el mensaje (código {codigo})")));
             self.manda_mensaje(&chat, id)?;
         }
@@ -3241,9 +3241,8 @@ impl Nucleo {
                 match res {
                     Ok(crudo) => {
                         // El rechazo puede llegar antes que esto.
-                        if !self.rechazados.remove(&id) {
-                            h.entrega(&chat, &id, Entrega::Enviado)?;
-                        }
+                        // El rechazo pudo llegar antes: entonces ya no está pendiente.
+                        h.salio(&chat, &id)?;
                         if let Some(c) = crudo {
                             h.pon_crudo(&chat, &id, &c)?;
                             if let Ok(m) = protobuf_codec::message_decode(&c[..])
@@ -3280,13 +3279,16 @@ impl Nucleo {
                     Err(motivo) => self.tx.manda(Evento::DescargaFallida { chat, id, motivo }),
                 }
             }
-            Interno::Hoja { clave, segundos, res } => {
+            Interno::Hoja { clave, res } => {
                 let esperan = self.hojas.remove(&clave).unwrap_or_default();
                 let Some(h) = &self.h else { return Ok(()) };
-                if let Err(e) = res {
-                    log::warn!("foto de una tarjeta: {e}");
-                    return Ok(());
-                }
+                let segundos = match res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log::warn!("foto de una tarjeta: {e}");
+                        return Ok(());
+                    }
+                };
                 let mut hay = false;
                 for (chat, id) in esperan {
                     if let Some(mut m) = h.mensaje(&chat, &id)?.filter(|m| m.extra != Extra::Nada) {
@@ -3809,7 +3811,6 @@ mod pruebas {
             bajadas: Arc::new(Semaphore::new(1)),
             fotos: Arc::new(Semaphore::new(1)),
             en_curso: HashSet::new(),
-            rechazados: HashSet::new(),
             hojas: Default::default(),
             hojas_sucias: false,
             por_leer: VecDeque::new(),
@@ -3942,7 +3943,13 @@ mod pruebas {
             if !antes {
                 n.rechazado(ANA, &id, "479").unwrap();
             }
-            assert_eq!(n.h.as_ref().unwrap().mensaje(ANA, &id).unwrap().unwrap().entrega, Entrega::Fallo);
+            let entrega = |n: &Nucleo| n.h.as_ref().unwrap().mensaje(ANA, &id).unwrap().unwrap().entrega;
+            assert_eq!(entrega(&n), Entrega::Fallo);
+            // Mandarlo otra vez sí cuenta.
+            n.reintenta_uno(ANA, &id).unwrap();
+            assert_eq!((entrega(&n), erx.try_recv().unwrap().id), (Entrega::Pendiente, id.clone()));
+            n.interno(Interno::Enviado { chat: ANA.into(), id: id.clone(), res: Ok(None) }).unwrap();
+            assert_eq!(entrega(&n), Entrega::Enviado);
         }
     }
 
@@ -4799,7 +4806,7 @@ mod pruebas {
         std::fs::create_dir_all(a.parent().unwrap()).unwrap();
         std::fs::write(&a, b"foto").unwrap();
         while rx.try_recv().is_ok() {}
-        n.interno(Interno::Hoja { clave: clave.clone(), segundos: 7, res: Ok(a.clone()) }).unwrap();
+        n.interno(Interno::Hoja { clave: clave.clone(), res: Ok(7) }).unwrap();
         let con = rx.try_iter().filter(|e| matches!(e, Evento::Mensaje(m) if matches!(&m.extra, Extra::Botones(b) if b.hojas[0].archivo.as_ref() == Some(&a) && b.hojas[0].segundos == 7))).count();
         assert_eq!(con, 2, "los dos mensajes la reciben");
         // Mientras alguno la use, se queda.

@@ -40,7 +40,7 @@ pub(super) struct Hechura {
     vuelve: bool,
     sonido: Option<PathBuf>,
     /// Lo que hay en el chat; nada mientras llega.
-    pub(super) medios: Option<Vec<Mensaje>>,
+    pub(super) medios: Option<Vec<Arc<Mensaje>>>,
     pub(super) i: usize,
     mira: bool,
     /// Desde cuándo se ve lo que hay para elegir.
@@ -64,7 +64,7 @@ pub(super) struct Haciendo {
 #[derive(Clone)]
 enum Opcion {
     Propio,
-    De(Box<Mensaje>),
+    De(Arc<Mensaje>),
 }
 
 impl Ventana {
@@ -177,7 +177,7 @@ impl Ventana {
             m.archivo = m.archivo.take().filter(|a| a.is_file());
         }
         if let Some(h) = self.hechura.as_mut().filter(|h| h.chat == chat) {
-            h.medios = Some(v);
+            h.medios = Some(v.into_iter().map(Arc::new).collect());
         }
     }
     /// Se descargó algo: puede ser lo que se eligió.
@@ -197,6 +197,7 @@ impl Ventana {
             if m.archivo.is_none() {
                 self.imagenes.olvida(a);
             }
+            let m = Arc::make_mut(m);
             m.archivo = Some(a.clone());
             m.clone()
         });
@@ -205,13 +206,20 @@ impl Ventana {
             self.usa_medio(&m);
         }
     }
+    /// Fotos, stickers y GIF se bajan al verse, si no pesan mucho; lo demás, al
+    /// tocarlo.
+    pub(super) fn se_baja_solo(&self, m: &Mensaje) -> bool {
+        let k = (m.chat.clone(), m.id.clone());
+        let pesa = m.medio.as_ref().map_or(0, |x| x.bytes);
+        matches!(m.tipo, Tipo::Imagen | Tipo::Sticker | Tipo::Gif | Tipo::Voz) && m.archivo.is_none() && pesa < 16_000_000 && !self.bajando.contains(&k) && !self.fallos.contains_key(&k)
+    }
     /// Como en el chat, lo que se ve se baja solo. Los videos no: pesan, y ya
     /// traen su miniatura.
     fn trae_visual(&mut self, m: &Mensaje) {
-        let k = (m.chat.clone(), m.id.clone());
-        let pesa = m.medio.as_ref().map_or(0, |x| x.bytes);
-        if m.archivo.is_none() && matches!(m.tipo, Tipo::Imagen | Tipo::Sticker | Tipo::Gif) && pesa < 16_000_000 && self.bajando.len() < A_LA_VEZ && !self.fallos.contains_key(&k) && self.bajando.insert(k.clone()) {
-            self.motor.manda(Orden::Descargar { chat: k.0, id: k.1 });
+        if self.bajando.len() < A_LA_VEZ && self.se_baja_solo(m) {
+            let (chat, id) = (m.chat.clone(), m.id.clone());
+            self.bajando.insert((chat.clone(), id.clone()));
+            self.motor.manda(Orden::Descargar { chat, id });
         }
     }
     pub(super) fn sticker_hecho(&mut self, n: u64, r: Result<(), String>) {
@@ -236,7 +244,7 @@ impl Ventana {
     }
 
     fn opciones_hechura(h: &Hechura) -> Vec<Opcion> {
-        let de = |f: &dyn Fn(&Mensaje) -> bool| h.medios.iter().flatten().filter(|m| f(m)).map(|m| Opcion::De(Box::new(m.clone()))).collect::<Vec<_>>();
+        let de = |f: &dyn Fn(&Mensaje) -> bool| h.medios.iter().flatten().filter(|m| f(m)).map(|m| Opcion::De(m.clone())).collect::<Vec<_>>();
         match &h.imagen {
             // Sin sonido, un sticker que ya lo es no tiene nada que hacerle.
             None => de(&|m| es_dibujo(m.tipo) && (h.con_sonido || m.tipo != Tipo::Sticker)),
@@ -506,10 +514,7 @@ impl Ventana {
             triangulo(p, r.center() + vec2(1.0, 0.0), 7.0, Color32::WHITE);
         }
         if let Some(t) = t {
-            let g = p.layout_no_wrap(t, tema::fuerte(11.0), Color32::WHITE);
-            let c = Rect::from_min_size(r.left_bottom() + vec2(6.0, -23.0), g.size() + vec2(10.0, 4.0));
-            p.rect_filled(c, 4, Color32::from_black_alpha(175));
-            p.galley(c.min + vec2(5.0, 2.0), g, Color32::WHITE);
+            burbuja::pinta_nota(p, r, t);
         }
         if espera {
             p.rect_filled(r.shrink(1.0), 6, Color32::from_black_alpha(150));

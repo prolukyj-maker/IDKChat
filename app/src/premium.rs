@@ -3,11 +3,10 @@
 //! demasiado trabajo no se dibuja.
 
 use crate::imagenes::Cinta;
-use eframe::egui::Color32;
+use eframe::egui::{Color32, ColorImage};
 use idkchat_motor::was;
 use rasterlottie::{Animation, PreparedAnimation, RenderConfig, Renderer, Rgba8};
 use serde_json::Value;
-use std::collections::HashMap;
 
 /// Milisegundos de cada cuadro, si es corto; los largos van más despacio.
 const CADA: u32 = 33;
@@ -37,16 +36,19 @@ pub fn cinta(d: &[u8], lado: u32) -> Result<Cinta, String> {
         let cada = (ms / n).max(1);
         let lado = lado.min(f64::from(PESO / n).sqrt() as u32);
         let ya = std::time::Instant::now();
-        let mut cuadros = vec![];
-        for i in 0..n {
+        let dibuja = |i: u32| {
             if ya.elapsed() > PACIENCIA {
                 return Err("tarda demasiado en dibujarse".into());
             }
-            cuadros.push(x.cuadro(i as f32 * cada as f32 / 1000.0, lado)?);
+            x.cuadro(i as f32 * cada as f32 / 1000.0, lado)
+        };
+        let mut v = Cinta::default();
+        for i in 0..n {
+            let c = dibuja(i)?;
+            let puntos = c.pixels().map(|p| Color32::from_rgba_premultiplied(p.0[0], p.0[1], p.0[2], p.0[3])).collect();
+            v.pon(ColorImage::new([c.width() as usize, c.height() as usize], puntos), (i + 1) * cada);
         }
-        let tam = [cuadros[0].width() as usize, cuadros[0].height() as usize];
-        let (colores, puntos) = con_256(&cuadros);
-        Ok(Cinta::nueva(tam, colores, puntos, cada))
+        v.lista().ok_or_else(|| "no trae cuadros".into())
     })
 }
 
@@ -141,43 +143,6 @@ fn figuras(v: &Value, veces: i64, queda: &mut i64) -> bool {
         *queda = queda.saturating_sub(veces);
         *queda >= 0 && figuras(&f["it"], veces, queda)
     })
-}
-
-/// Los colores que más se ven quedan exactos; los demás, al más parecido. El
-/// último es el transparente.
-fn con_256(cuadros: &[image::RgbaImage]) -> (Vec<Color32>, Vec<u8>) {
-    const NADA: u8 = 255;
-    const EXACTOS: usize = 96;
-    let mut cuantos: HashMap<[u8; 4], u32> = HashMap::new();
-    for p in cuadros.iter().step_by(cuadros.len().div_ceil(8)).flat_map(|c| c.pixels()).filter(|p| p.0[3] > 0) {
-        *cuantos.entry(p.0).or_default() += 1;
-    }
-    let mut v: Vec<_> = cuantos.into_iter().collect();
-    v.sort_unstable_by_key(|(c, n)| (std::cmp::Reverse(*n), *c));
-    let mut colores: Vec<[u8; 4]> = v.iter().take(EXACTOS).map(|c| c.0).collect();
-    let resto: Vec<u8> = v.iter().skip(EXACTOS).flat_map(|c| c.0).collect();
-    // Con pocos puntos no puede aprender; entonces caben todos.
-    let quedan = usize::from(NADA) - EXACTOS;
-    let parecido = (resto.len() / 4 > quedan).then(|| color_quant::NeuQuant::new(3, quedan, &resto));
-    match &parecido {
-        Some(q) => colores.extend(q.color_map_rgba().as_chunks::<4>().0),
-        None => colores.extend(resto.as_chunks::<4>().0),
-    }
-    let mut cual: HashMap<[u8; 4], u8> = colores.iter().enumerate().rev().map(|(i, c)| (*c, i as u8)).collect();
-    let mut puntos = Vec::with_capacity(cuadros.iter().map(|c| c.as_raw().len() / 4).sum());
-    for p in cuadros.iter().flat_map(|c| c.pixels()) {
-        puntos.push(if p.0[3] == 0 {
-            NADA
-        } else {
-            *cual.entry(p.0).or_insert_with(|| match &parecido {
-                Some(q) => (EXACTOS + q.index_of(&p.0)) as u8,
-                None => (0..colores.len()).min_by_key(|i| (0..4).map(|k| (i32::from(colores[*i][k]) - i32::from(p.0[k])).pow(2)).sum::<i32>()).unwrap_or(0) as u8,
-            })
-        });
-    }
-    let mut paleta: Vec<Color32> = colores.iter().map(|c| Color32::from_rgba_premultiplied(c[0].min(c[3]), c[1].min(c[3]), c[2].min(c[3]), c[3])).collect();
-    paleta.resize(256, Color32::TRANSPARENT);
-    (paleta, puntos)
 }
 
 #[cfg(test)]
