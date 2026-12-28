@@ -1,6 +1,8 @@
 //! Cómo se ve la ventana, a gusto de cada quien: colores, letra, densidad,
 //! globos y fondo. También el archivo con que se lleva a otro equipo.
 
+use crate::sonido::{LADO_ADORNO, LADO_FIGURA, SEGUNDOS, Uso};
+use crate::imagenes::Clase;
 use crate::tema::{Modo, Paleta};
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Vec2, vec2};
 use serde_json::{Value, json};
@@ -31,7 +33,11 @@ elige! {
 }
 elige! {
     /// Lo que hay detrás de los mensajes.
-    Tapiz { Puntos "puntos" "Puntos", Rayas "rayas" "Rayas", Liso "liso" "Liso", Foto "foto" "Foto…" }
+    Tapiz { Puntos "puntos" "Puntos", Rayas "rayas" "Rayas", Liso "liso" "Liso", Foto "foto" "Foto o GIF…" }
+}
+elige! {
+    /// Quién saluda cuando no hay un chat abierto.
+    Personaje { Idk "idk" "IDK", Nadie "nadie" "Nadie", Propio "propio" "Otro…" }
 }
 
 /// Un tema propio son cuatro colores; los demás salen de estos.
@@ -199,6 +205,20 @@ impl Temas {
         self.actual = Some(n);
         Ok(())
     }
+    /// Uno nuevo: no pisa a otro que se llame igual.
+    pub fn crea(&mut self, nombre: &str, c: Colores) -> Result<(), &'static str> {
+        if limpio(nombre).is_some_and(|n| self.busca(&n).is_some()) {
+            return Err("ya hay otro con ese nombre");
+        }
+        self.pon(nombre, c)
+    }
+    /// Un nombre sin usar que recuerda de cuál salió: «Brasa 2», «Mío 3».
+    pub fn libre(&self, de: Option<&str>) -> String {
+        let usado = |n: &str| self.busca(n).is_some() || ["Tinta", "Papel"].contains(&n) || MUESTRAS.iter().any(|m| m.0 == n);
+        let raiz: String = de.unwrap_or_default().trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ').chars().take(20).collect();
+        let raiz = if raiz.is_empty() { "Mi tema".into() } else { raiz };
+        if usado(&raiz) { (2..).map(|k| format!("{raiz} {k}")).find(|n| !usado(n)).unwrap_or_default() } else { raiz }
+    }
     /// Le cambia el nombre al actual.
     pub fn llama(&mut self, nombre: &str) -> Result<(), &'static str> {
         let n = limpio(nombre).ok_or("ponle un nombre")?;
@@ -301,6 +321,14 @@ pub const LETRA: (f32, f32, f32) = (11.0, 22.0, 14.5);
 pub const ZOOM: (u16, u16, u16) = (80, 160, 100);
 /// Cuánto se nota la foto del fondo.
 pub const NOTA: (u8, u8, u8) = (10, 100, 35);
+/// Tamaño del personaje, en porcentaje del de IDK.
+pub const FIGURA: (u8, u8, u8) = (40, 150, 100);
+/// Lo que dice la bienvenida si no se cambia.
+pub const SALUDO: [&str; 2] = ["Elige un chat", "IDK no te va a decir cuál."];
+/// Lo más largo que puede ser.
+pub const TOPE_SALUDO: usize = 60;
+/// Lo más que puede pesar un fondo o un personaje.
+const TOPE_FOTO: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Aspecto {
@@ -313,8 +341,15 @@ pub struct Aspecto {
     pub globo: Globo,
     pub tapiz: Tapiz,
     pub nota: u8,
-    /// Archivo de la foto del fondo, dentro de la carpeta de datos.
+    /// Archivo de la foto del fondo, dentro de la carpeta de datos. También
+    /// puede ser un GIF o un video.
     pub foto: String,
+    pub personaje: Personaje,
+    /// Su archivo, si es propio. Vacío, no hay.
+    pub figura: String,
+    pub figura_tam: u8,
+    /// Título y frase de la bienvenida; vacíos, los de fábrica.
+    pub saludo: [String; 2],
 }
 impl Default for Aspecto {
     fn default() -> Self {
@@ -343,17 +378,67 @@ impl Fondo {
         Some(Fondo { tapiz: if tapiz == Tapiz::Foto && foto.is_empty() { Tapiz::Puntos } else { tapiz }, foto, nota })
     }
 }
+/// La imagen que va detrás de un chat en la lista.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Franja {
+    pub foto: String,
+    pub nota: u8,
+    /// Qué parte se ve, que la fila es muy baja: 0 arriba, 100 abajo.
+    pub alto: u8,
+}
+/// Cuánto se nota. Encima va el texto, sin globo que lo separe: menos que un
+/// fondo.
+pub const NOTA_FRANJA: (u8, u8, u8) = (10, 60, 40);
+
+/// Lo propio de un chat. Se guarda en un solo texto, el de su fondo; la imagen
+/// de la lista va después: «foto|fondo-1a2b.jpg|35|fondo-3c4d.gif|40|50».
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DelChat {
+    pub fondo: Option<Fondo>,
+    pub franja: Option<Franja>,
+}
+impl DelChat {
+    pub fn lee(t: Option<&str>) -> DelChat {
+        let Some(t) = t else { return Self::default() };
+        let mut p = t.split('|').skip(3);
+        let num = |x: Option<&str>, (a, b, de): (u8, u8, u8)| x.and_then(|n| n.parse().ok()).unwrap_or(de).clamp(a, b);
+        let franja = p.next().filter(|f| es_foto(f)).map(|f| Franja { foto: f.to_owned(), nota: num(p.next(), NOTA_FRANJA), alto: num(p.next(), (0, 100, 50)) });
+        DelChat { fondo: Fondo::lee(t), franja }
+    }
+    /// `None`: nada propio.
+    pub fn escribe(&self) -> Option<String> {
+        let fondo = self.fondo.as_ref().map(Fondo::escribe);
+        match &self.franja {
+            Some(f) => Some(format!("{}|{}|{}|{}", fondo.unwrap_or("||".into()), f.foto, f.nota, f.alto)),
+            None => fondo,
+        }
+    }
+    pub fn fotos(&self) -> impl Iterator<Item = &String> {
+        self.fondo.iter().map(|f| &f.foto).chain(self.franja.iter().map(|f| &f.foto)).filter(|f| !f.is_empty())
+    }
+}
+
 /// Solo nombres que ponemos nosotros: nada de rutas.
 fn es_foto(t: &str) -> bool {
-    t == FOTO || t.strip_prefix("fondo-").and_then(|t| t.strip_suffix(".jpg")).is_some_and(|t| t.len() == 16 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+    t == FOTO || t.strip_prefix("fondo-").and_then(|t| t.split_once('.')).is_some_and(|(t, e)| ["jpg", "png", "gif", "mp4", "webm"].contains(&e) && t.len() == 16 && t.bytes().all(|b| b.is_ascii_hexdigit()))
 }
-/// Guarda una foto de fondo y devuelve su nombre. Cada foto tiene el suyo:
-/// puede haber varias, y deshacer necesita la anterior.
+/// Se mueve: lo dibuja FFmpeg, cuadro por cuadro.
+pub fn se_mueve(foto: &str) -> bool {
+    [".gif", ".mp4", ".webm"].iter().any(|e| foto.ends_with(e))
+}
+/// Guarda una foto, un GIF o un video y devuelve su nombre. Cada uno tiene el
+/// suyo: puede haber varios, y deshacer necesita el anterior.
 pub fn guarda_foto(dir: &Path, d: &[u8]) -> Result<String, String> {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
     d.hash(&mut h);
-    let n = format!("fondo-{:016x}.jpg", h.finish());
+    let ext = match crate::imagenes::clase(d) {
+        Clase::Gif => "gif",
+        Clase::Video(e) => e,
+        _ if d.starts_with(b"\x89PNG") => "png",
+        _ => "jpg",
+    };
+    let n = format!("fondo-{:016x}.{ext}", h.finish());
     pon(&dir.join(&n), d).map_err(|e| e.to_string())?;
     Ok(n)
 }
@@ -410,6 +495,10 @@ impl Aspecto {
             tapiz: Tapiz::de(&v["fondo"]),
             nota: num(&v["fondo_nota"], (f32::from(NOTA.0), f32::from(NOTA.1), f32::from(NOTA.2))) as u8,
             foto: v["fondo_foto"].as_str().filter(|t| es_foto(t)).unwrap_or(FOTO).to_owned(),
+            personaje: Personaje::de(&v["personaje"]),
+            figura: v["figura"].as_str().filter(|t| es_foto(t)).unwrap_or_default().to_owned(),
+            figura_tam: num(&v["figura_tam"], (f32::from(FIGURA.0), f32::from(FIGURA.1), f32::from(FIGURA.2))) as u8,
+            saludo: [0, 1].map(|i| v["saludo"][i].as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).take(TOPE_SALUDO).collect()),
         }
     }
     pub fn guarda(&self) -> Value {
@@ -423,6 +512,10 @@ impl Aspecto {
             "fondo": self.tapiz.clave(),
             "fondo_nota": self.nota,
             "fondo_foto": self.foto,
+            "personaje": self.personaje.clave(),
+            "figura": self.figura,
+            "figura_tam": self.figura_tam,
+            "saludo": self.saludo,
         })
     }
     pub fn paleta(&self, m: Modo) -> Paleta {
@@ -436,6 +529,10 @@ impl Aspecto {
     }
     pub fn pon_fondo(&mut self, f: Fondo) {
         (self.tapiz, self.foto, self.nota) = (f.tapiz, f.foto, f.nota);
+    }
+    /// El título y la frase de la bienvenida.
+    pub fn dice(&self) -> [&str; 2] {
+        [0, 1].map(|i| if self.saludo[i].trim().is_empty() { SALUDO[i] } else { self.saludo[i].trim() })
     }
     /// `foto`: si el chat abierto tiene una detrás.
     pub fn estilo(&self, foto: bool) -> Estilo {
@@ -515,7 +612,7 @@ pub fn pon(r: &Path, d: &[u8]) -> std::io::Result<()> {
 fn lee(r: &Path, tope: u64) -> Result<Vec<u8>, String> {
     let m = std::fs::metadata(r).map_err(|e| e.to_string())?;
     if !m.is_file() || m.len() > tope {
-        return Err("el archivo es demasiado grande".into());
+        return Err(format!("el archivo pasa de {} MB", tope / 1024 / 1024));
     }
     std::fs::read(r).map_err(|e| e.to_string())
 }
@@ -550,16 +647,20 @@ fn sirve(d: &[u8]) -> Result<(), String> {
 
 // ── Llevarlo a otro equipo ───────────────────────────────────────────────
 
-/// Un aspecto en un archivo. No lleva la letra, que suele tener dueño, ni
-/// nada de la cuenta.
+/// Un aspecto en un archivo. No lleva la letra ni la música, que suelen tener
+/// dueño, ni nada de la cuenta.
 pub struct Paquete {
     pub modo: Modo,
     pub aspecto: Aspecto,
     pub atajos: Value,
     /// La foto del fondo, ya revisada.
     pub foto: Option<Vec<u8>>,
+    /// El personaje propio, igual.
+    pub figura: Option<Vec<u8>>,
 }
-const TOPE_PAQUETE: u64 = 16 * 1024 * 1024;
+/// Lo que pese más que esto no viaja: el archivo se haría enorme.
+pub const TOPE_VIAJE: u64 = 24 * 1024 * 1024;
+const TOPE_PAQUETE: u64 = 72 * 1024 * 1024;
 
 impl Paquete {
     pub fn escribe(&self) -> String {
@@ -571,6 +672,7 @@ impl Paquete {
             "aspecto": self.aspecto.guarda(),
             "atajos": self.atajos,
             "foto": self.foto.as_ref().map(|f| base64::engine::general_purpose::STANDARD.encode(f)),
+            "figura": self.figura.as_ref().map(|f| base64::engine::general_purpose::STANDARD.encode(f)),
         }))
         .unwrap_or_default()
     }
@@ -588,10 +690,13 @@ impl Paquete {
         }
         let mut aspecto = Aspecto::de(&v["aspecto"]);
         aspecto.foto = FOTO.into();
-        let foto = match v["foto"].as_str().filter(|_| aspecto.tapiz == Tapiz::Foto) {
-            Some(t) => Some(crate::imagenes::para_fondo(&base64::engine::general_purpose::STANDARD.decode(t).map_err(|_| "la foto viene dañada")?)?),
-            None => None,
-        };
+        aspecto.figura.clear();
+        let abre = |v: &Value| v.as_str().map(|t| base64::engine::general_purpose::STANDARD.decode(t).map_err(|_| "la foto viene dañada".to_owned())).transpose();
+        let foto = if aspecto.tapiz == Tapiz::Foto { abre(&v["foto"])?.map(|d| revisa(d, false)).transpose()? } else { None };
+        let figura = if aspecto.personaje == Personaje::Propio { abre(&v["figura"])?.map(|d| revisa(d, true)).transpose()? } else { None };
+        if figura.is_none() && aspecto.personaje == Personaje::Propio {
+            aspecto.personaje = Personaje::Idk;
+        }
         if foto.is_none() && aspecto.tapiz == Tapiz::Foto {
             aspecto.tapiz = Tapiz::Puntos;
         }
@@ -600,7 +705,7 @@ impl Paquete {
             modo = Modo::Tinta;
         }
         let atajos = if v["atajos"].is_object() { v["atajos"].clone() } else { json!({}) };
-        Ok(Paquete { modo, aspecto, atajos, foto })
+        Ok(Paquete { modo, aspecto, atajos, foto, figura })
     }
 }
 
@@ -608,6 +713,15 @@ impl Paquete {
 pub enum Traido {
     Nada,
     Foto(Result<Vec<u8>, String>),
+    /// Lo que va en el lugar de IDK.
+    Figura(Result<Vec<u8>, String>),
+    /// Lo que va detrás de ese chat en la lista.
+    Franja(String, Result<Vec<u8>, String>),
+    /// El fondo de la conversación con ese chat.
+    FondoDe(String, Result<Vec<u8>, String>),
+    Cancion(PathBuf),
+    /// Donde están los fondos.
+    Carpeta(PathBuf),
     Letra(Result<Letra, String>),
     /// Temas sacados de una imagen.
     Colores(Result<Vec<Colores>, String>),
@@ -618,10 +732,56 @@ pub enum Traido {
     Modelo(PathBuf),
 }
 pub fn lee_colores(r: &Path) -> Result<Vec<Colores>, String> {
-    de_imagen(&lee(r, 64 * 1024 * 1024)?)
+    let d = lee(r, TOPE_FOTO)?;
+    if matches!(crate::imagenes::clase(&d), Clase::Video(_)) {
+        return Ok(de_puntos(&crate::sonido::primer_cuadro(r, 128)?.pixels()));
+    }
+    de_imagen(&d)
 }
-pub fn lee_foto(r: &Path) -> Result<Vec<u8>, String> {
-    crate::imagenes::para_fondo(&lee(r, 64 * 1024 * 1024)?)
+/// Una foto, un GIF o un video, listo para guardarse: a la medida en que se ve
+/// y, si se mueve, de diez segundos como mucho.
+pub fn lee_foto(r: &Path, figura: bool) -> Result<Vec<u8>, String> {
+    let d = lee(r, TOPE_FOTO)?;
+    let (uso, lado) = if figura { (Uso::Figura, LADO_FIGURA) } else { (Uso::Fondo, LADO_ADORNO) };
+    let largo = |d: &[u8]| crate::imagenes::mide_gif(d).is_none_or(|(t, l)| t > SEGUNDOS * 1000 || l > lado);
+    match crate::imagenes::clase(&d) {
+        Clase::Video(_) => crate::sonido::chico(r, uso, false),
+        // De fondo pasa a video, que pesa menos; el personaje puede tener
+        // partes transparentes.
+        Clase::Gif if largo(&d) => crate::sonido::chico(r, uso, figura),
+        _ => revisa(d, figura),
+    }
+}
+/// Una imagen para detrás de un chat en la lista, guardada a la medida en que
+/// se ve ahí: así no se guardan megas de lo que ocupa un renglón.
+pub fn lee_franja(r: &Path) -> Result<Vec<u8>, String> {
+    let d = lee(r, TOPE_FOTO)?;
+    match crate::imagenes::clase(&d) {
+        Clase::Quieta => crate::imagenes::para_franja(&d),
+        Clase::WebpAnimado => crate::imagenes::webp_a_gif(&d, crate::imagenes::LADO_FRANJA),
+        c => {
+            let chico = crate::sonido::chico(r, Uso::Franja, c == Clase::Gif);
+            match chico {
+                Ok(x) if x.len() < d.len() => Ok(x),
+                // Ya era chico, o este FFmpeg no sabe hacerlo: va como está.
+                _ => revisa(d, false),
+            }
+        }
+    }
+}
+/// Las fotos se rehacen a su medida. Lo que se mueve va tal cual, si se puede
+/// ver aquí.
+fn revisa(d: Vec<u8>, figura: bool) -> Result<Vec<u8>, String> {
+    let d = match crate::imagenes::clase(&d) {
+        Clase::Quieta if figura => return crate::imagenes::para_figura(&d),
+        Clase::Quieta => return crate::imagenes::para_fondo(&d),
+        Clase::WebpAnimado => crate::imagenes::webp_a_gif(&d, if figura { LADO_FIGURA } else { LADO_ADORNO })?,
+        Clase::Gif | Clase::Video(_) => d,
+    };
+    if !crate::sonido::hay("ffmpeg") {
+        return Err("para lo que se mueve hace falta ffmpeg".into());
+    }
+    Ok(d)
 }
 
 #[cfg(test)]
@@ -715,6 +875,19 @@ mod pruebas {
         // Nada de salirse de la carpeta.
         assert_eq!(Fondo::lee("foto|../../otra.jpg|35").map(|f| (f.tapiz, f.foto)), Some((Tapiz::Puntos, String::new())));
         assert_eq!(Fondo::lee("no sé"), None);
+        // La imagen de la lista va en el mismo texto, con fondo propio o sin él.
+        let foto = guarda_foto(d.path(), b"una").unwrap();
+        let f = Franja { foto, nota: 55, alto: 20 };
+        for fondo in [None, Some(Fondo { tapiz: Tapiz::Rayas, foto: String::new(), nota: 35 })] {
+            let x = DelChat { fondo: fondo.clone(), franja: Some(f.clone()) };
+            let t = x.escribe().unwrap();
+            assert_eq!(DelChat::lee(Some(&t)), x);
+            assert_eq!(Fondo::lee(&t), fondo, "una versión de antes lee su parte");
+        }
+        assert_eq!(DelChat::lee(Some("rayas||35")).escribe().as_deref(), Some("rayas||35"));
+        assert_eq!((DelChat::default().escribe(), DelChat::lee(None)), (None, DelChat::default()));
+        assert_eq!(DelChat::lee(Some("|||../../x.gif|40|50")).franja, None);
+        assert_eq!(DelChat::lee(Some(&format!("|||{}|200|x", f.foto))).franja.map(|f| (f.nota, f.alto)), Some((60, 50)));
     }
 
     #[test]
@@ -732,12 +905,31 @@ mod pruebas {
 
     #[test]
     fn exportar_e_importar_da_lo_mismo() {
-        let a = Aspecto { propio: Some(MUESTRAS[4].1), letra: Some("Lora".into()), tam: 17.5, zoom: 120, densidad: Densidad::Compacta, globo: Globo::Recto, tapiz: Tapiz::Foto, nota: 60, foto: FOTO.into() };
-        let p = Paquete { modo: Modo::Propio, aspecto: a.clone(), atajos: json!({"tema": ["Ctrl+T"]}), foto: Some(jpg(400)) };
+        let a = Aspecto { propio: Some(MUESTRAS[4].1), letra: Some("Lora".into()), tam: 17.5, zoom: 120, densidad: Densidad::Compacta, globo: Globo::Recto, tapiz: Tapiz::Foto, nota: 60, saludo: ["Hola".into(), String::new()], ..Default::default() };
+        let p = Paquete { modo: Modo::Propio, aspecto: a.clone(), atajos: json!({"tema": ["Ctrl+T"]}), foto: Some(jpg(400)), figura: None };
         let q = Paquete::lee(p.escribe().as_bytes()).ok().expect("se entiende");
         assert_eq!((q.aspecto, q.modo, q.atajos), (a, Modo::Propio, p.atajos));
         let i = image::load_from_memory(&q.foto.unwrap()).unwrap();
         assert_eq!((i.width(), i.height()), (400, 200));
+    }
+
+    #[test]
+    fn un_gif_viaja_y_se_guarda_como_es() {
+        if !crate::sonido::hay("ffmpeg") {
+            return;
+        }
+        let g = crate::imagenes::pruebas::gif(3);
+        let a = Aspecto { tapiz: Tapiz::Foto, personaje: Personaje::Propio, figura_tam: 120, ..Default::default() };
+        let q = Paquete::lee(Paquete { modo: Modo::Tinta, aspecto: a, atajos: json!({}), foto: Some(g.clone()), figura: Some(g.clone()) }.escribe().as_bytes()).ok().unwrap();
+        assert!(q.foto == Some(g.clone()) && q.figura == Some(g.clone()));
+        assert_eq!((q.aspecto.personaje, q.aspecto.figura_tam), (Personaje::Propio, 120));
+        let d = tempfile::tempdir().unwrap();
+        let n = guarda_foto(d.path(), &g).unwrap();
+        assert!(n.ends_with(".gif") && se_mueve(&n) && es_foto(&n) && !se_mueve(FOTO));
+        assert!(!es_foto("fondo-0123456789abcdef.exe") && !es_foto("fondo-0123456789abcdef.gif/../x"));
+        // Sin su archivo, vuelve IDK.
+        let q = Paquete::lee(r#"{"idkchat":"aspecto","version":1,"aspecto":{"personaje":"propio","figura":"../../x.gif","saludo":["a\nb",7]}}"#.as_bytes()).ok().unwrap();
+        assert_eq!((q.aspecto.personaje, q.aspecto.figura.as_str(), q.aspecto.dice()), (Personaje::Idk, "", ["ab", SALUDO[1]]));
     }
 
     #[test]

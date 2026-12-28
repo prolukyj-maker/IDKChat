@@ -32,6 +32,9 @@ impl Mirando {
     pub(super) fn sonando(&self) -> bool {
         self.video.as_ref().is_some_and(|v| v.sonando())
     }
+    pub(super) fn se_oye(&self) -> bool {
+        self.video.as_ref().is_some_and(|v| v.se_oye())
+    }
 }
 
 fn es_nuevo(m: &Mensaje) -> bool {

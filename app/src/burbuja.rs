@@ -39,7 +39,100 @@ pub struct Fila {
     pub sitio: Sitio,
     /// La tarjeta a la vista de un carrusel.
     pub hoja: usize,
+    /// Si encabeza un álbum: en qué filas están sus fotos, en su orden.
+    pub album: Vec<usize>,
+    /// La fila que encabeza el álbum donde ya se ve esta, que no ocupa nada.
+    pub bajo: Option<usize>,
+    /// Lo que dice el álbum entero: textos, reacciones y si ya llegó.
+    junto: Option<Box<Mensaje>>,
     medida: Option<Medida>,
+}
+
+/// Una foto de un álbum, para pintarla.
+pub struct Pieza<'a> {
+    /// En qué fila está.
+    pub i: usize,
+    pub m: &'a Mensaje,
+    pub bajando: bool,
+    pub fallo: Option<&'a str>,
+    /// Elegida con el teclado, o a la que se acaba de saltar.
+    pub marcada: bool,
+}
+/// De un álbum se ven hasta cuatro; la última dice cuántas faltan.
+const A_LA_VISTA: usize = 4;
+const ENTRE_FOTOS: f32 = 3.0;
+
+/// Dónde va cada foto de un álbum, y lo que ocupan todas.
+fn casillas(n: usize, ancho: f32) -> (Vec<Rect>, Vec2) {
+    let l = (ancho - ENTRE_FOTOS) / 2.0;
+    let p = l + ENTRE_FOTOS;
+    let caja = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(x, y), vec2(w, h));
+    match n {
+        0..=2 => (vec![caja(0.0, 0.0, l, l * 1.25), caja(p, 0.0, l, l * 1.25)], vec2(ancho, l * 1.25)),
+        3 => (vec![caja(0.0, 0.0, l, ancho), caja(p, 0.0, l, l), caja(p, p, l, l)], vec2(ancho, ancho)),
+        _ => (vec![caja(0.0, 0.0, l, l), caja(p, 0.0, l, l), caja(0.0, p, l, l), caja(p, p, l, l)], vec2(ancho, ancho)),
+    }
+}
+
+/// Un solo mensaje con lo que dicen todos los de un álbum.
+fn junta<'a>(v: impl Iterator<Item = &'a Mensaje>) -> Option<Mensaje> {
+    let mut v = v;
+    let mut j = Mensaje { mini: vec![], archivo: None, ..v.next()?.clone() };
+    for m in v {
+        if !m.texto.is_empty() {
+            j.texto = if j.texto.is_empty() { m.texto.clone() } else { format!("{}\n{}", j.texto, m.texto) };
+        }
+        for n in &m.nombra {
+            if !j.nombra.contains(n) {
+                j.nombra.push(n.clone());
+            }
+        }
+        for (e, n) in &m.reacciones {
+            match j.reacciones.iter_mut().find(|x| x.0 == *e) {
+                Some(x) => x.1 += n,
+                None => j.reacciones.push((e.clone(), *n)),
+            }
+        }
+        // «No se envió» manda; si no, lo que le falte a la más atrasada.
+        j.entrega = j.entrega.min(m.entrega);
+        j.cita = j.cita.or_else(|| m.cita.clone());
+        (j.editado, j.destacado) = (j.editado || m.editado, j.destacado || m.destacado);
+    }
+    j.reacciones.sort_by(|a, b| b.1.cmp(&a.1));
+    Some(j)
+}
+
+/// Reúne en la primera las fotos que llegaron en un mismo álbum. No tienen que
+/// venir seguidas: en un grupo alguien puede escribir en medio.
+pub fn une_albumes(filas: &mut [Fila]) {
+    let mut v: Vec<Vec<usize>> = vec![];
+    let mut donde: HashMap<(&str, &str), usize> = HashMap::new();
+    for (i, f) in filas.iter().enumerate().filter(|(_, f)| !f.m.album.is_empty() && matches!(f.m.tipo, Tipo::Imagen | Tipo::Video)) {
+        // Con el autor: nadie mete fotos en el álbum de otro.
+        let k = *donde.entry((&f.m.album, &f.m.autor)).or_insert_with(|| {
+            v.push(vec![]);
+            v.len() - 1
+        });
+        v[k].push(i);
+    }
+    let mut es: HashMap<usize, (Vec<usize>, Option<usize>, Option<Box<Mensaje>>)> = HashMap::new();
+    for mut a in v.into_iter().filter(|a| a.len() > 1) {
+        let primera = a[0];
+        a.sort_by_key(|i| (filas[*i].m.lugar, *i));
+        for i in &a[..] {
+            if *i != primera {
+                es.insert(*i, (vec![], Some(primera), None));
+            }
+        }
+        let junto = junta(a.iter().map(|i| &filas[*i].m)).map(Box::new);
+        es.insert(primera, (a, None, junto));
+    }
+    for (i, f) in filas.iter_mut().enumerate() {
+        let (album, bajo, junto) = es.remove(&i).unwrap_or_default();
+        if (&album, bajo, &junto) != (&f.album, f.bajo, &f.junto) {
+            (f.album, f.bajo, f.junto, f.medida) = (album, bajo, junto, None);
+        }
+    }
 }
 
 struct Medida {
@@ -89,6 +182,9 @@ pub enum Accion {
     CopiarImagen(PathBuf),
     Editar,
     Reenviar,
+    ReenviarAlbum,
+    GuardarAlbum,
+    EliminarAlbum,
     GuardarSticker,
     /// Abrir todos los emojis para reaccionar.
     MasReacciones,
@@ -173,6 +269,10 @@ pub struct Contexto<'a> {
     pub elegido: bool,
     /// Había un menú abierto: el clic que lo cierra no hace nada más.
     pub menu: bool,
+    /// Las fotos, si es un álbum.
+    pub piezas: Vec<Pieza<'a>>,
+    /// De qué fila es lo que se pidió, si no es de la que se pinta.
+    pub toca: Option<usize>,
     pub audio: Option<Oyendo>,
     /// El cuadro actual de un GIF que se está reproduciendo.
     pub gif: Option<(egui::TextureId, Vec2)>,
@@ -269,7 +369,11 @@ fn solo_emojis(t: &str) -> bool {
 
 impl Fila {
     pub fn nueva(m: Mensaje) -> Fila {
-        Fila { m, sitio: Sitio::default(), hoja: 0, medida: None }
+        Fila { m, sitio: Sitio::default(), hoja: 0, album: vec![], bajo: None, junto: None, medida: None }
+    }
+    /// Lo que dice la burbuja: su mensaje, o el álbum entero.
+    fn visto(&self) -> &Mensaje {
+        self.junto.as_deref().unwrap_or(&self.m)
     }
     pub fn cambia(&mut self) {
         self.medida = None;
@@ -283,6 +387,9 @@ impl Fila {
 
     /// Alto total que ocupa en la conversación.
     pub fn alto(&mut self, ui: &Ui, ancho: f32, ahora: i64, nombres: &Nombres, e: &Estilo) -> f32 {
+        if self.bajo.is_some() {
+            return 0.0;
+        }
         if self.medida.as_ref().is_none_or(|x| (x.ancho_dado - ancho).abs() > 0.5) {
             self.medida = Some(self.mide(ui, ancho, ahora, nombres, e));
         }
@@ -290,7 +397,7 @@ impl Fila {
     }
 
     fn mide(&self, ui: &Ui, ancho: f32, ahora: i64, nombres: &Nombres, est: &Estilo) -> Medida {
-        let m = &self.m;
+        let m = self.visto();
         let (k, relleno) = (est.k, est.relleno());
         let max = ((ancho - 2.0 * MARGEN - if self.sitio.grupo { SANGRIA } else { 0.0 }) * 0.72).clamp(160.0, 520.0);
         let util = max - 2.0 * relleno.x;
@@ -310,6 +417,7 @@ impl Fila {
         let mut detalle = None;
         let datos = m.medio.clone().unwrap_or_default();
         match m.tipo {
+            _ if !self.album.is_empty() => medio = Some(casillas(self.album.len(), util.min(320.0)).1),
             Tipo::Imagen | Tipo::Video | Tipo::Gif => {
                 let (a, b) = if datos.ancho > 0 && datos.alto > 0 { (datos.ancho as f32, datos.alto as f32) } else { (4.0, 3.0) };
                 // Ni tiras delgadísimas ni fotos que tapen la conversación.
@@ -464,7 +572,16 @@ impl Fila {
     /// Pinta la fila dentro de `r` y devuelve lo que la persona pidió.
     pub fn pinta(&self, ui: &mut Ui, r: Rect, cx: &mut Contexto) -> Option<Accion> {
         let x = self.medida.as_ref()?;
-        let m = &self.m;
+        let m = self.visto();
+        let piezas = std::mem::take(&mut cx.piezas);
+        // Lo que se le hace a un álbum fuera de sus fotos va a la que lleva el
+        // texto, o a la primera; un reintento, a una que no salió.
+        let de_quien = |falla: bool| {
+            let p = if falla { piezas.iter().find(|p| p.m.entrega == Entrega::Fallo) } else { piezas.iter().find(|p| !p.m.texto.is_empty()) };
+            p.or(piezas.first())
+        };
+        let suyo = de_quien(false).map_or(m, |p| p.m);
+        cx.toca = de_quien(false).map(|p| p.i);
         let pal = cx.pal;
         let p = ui.painter().clone();
         let id = ui.scope_id().with((&m.chat, &m.id));
@@ -548,16 +665,24 @@ impl Fila {
         let corre = if sticker { (dentro.width() - 148.0) / 2.0 } else { 0.0 };
         if let Some(t) = x.medio {
             let caja = Rect::from_min_size(c + vec2(corre, 0.0), vec2(if x.detalle.is_some() { dentro.width() } else { t.x }, t.y));
-            let rm = ui.interact(caja, id.with("medio"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            if matches!(m.tipo, Tipo::Voz | Tipo::Audio) {
-                self.pinta_audio(ui, &p, caja, cx, tinta, suave, id, &rm, &mut acc);
-            } else {
-                self.pinta_medio(ui, &p, caja, x, cx, tinta, suave);
-                if rm.clicked() {
-                    acc = Some(al_tocar(m));
+            if piezas.is_empty() {
+                let rm = ui.interact(caja, id.with("medio"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if matches!(m.tipo, Tipo::Voz | Tipo::Audio) {
+                    self.pinta_audio(ui, &p, caja, cx, tinta, suave, id, &rm, &mut acc);
+                } else {
+                    pinta_medio(ui, &p, caja, m, &x.detalle, cx, tinta, suave);
+                    if m.suena() {
+                        let suena = cx.audio.is_some_and(|a| a.sonando);
+                        rm.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, if suena { "Callar el sticker" } else { "Oír el sticker" }));
+                    }
+                    if rm.clicked() {
+                        acc = Some(al_tocar(m));
+                    }
                 }
+                menu(&rm, m, &mut del_menu);
+            } else {
+                pinta_album(ui, &p, caja, &piezas, cx, (tinta, suave), id, &mut acc, &mut del_menu);
             }
-            menu(&rm, m, &mut del_menu);
             c.y += t.y;
         }
         if let Some(a) = &x.partes.arriba {
@@ -630,6 +755,7 @@ impl Fila {
             p.text(c, egui::Align2::CENTER_CENTER, "!", tema::fuerte(14.0), pal.texto);
             if rr.clicked() {
                 acc = Some(Accion::Reintentar);
+                cx.toca = de_quien(true).map(|p| p.i);
             }
         }
 
@@ -641,7 +767,11 @@ impl Fila {
             p.galley(caja.min + vec2(8.0, 3.0), t.clone(), pal.texto);
         }
 
-        menu(&resp, m, &mut del_menu);
+        let habia = del_menu.is_some();
+        menu(&resp, suyo, &mut del_menu);
+        if !habia && del_menu.is_some() {
+            cx.toca = de_quien(false).map(|p| p.i);
+        }
         if resp.double_clicked() && acc.is_none() && m.tipo != Tipo::Eliminado {
             acc = Some(Accion::Responder);
         }
@@ -715,83 +845,153 @@ impl Fila {
         }
     }
 
-    fn pinta_medio(&self, ui: &Ui, p: &Painter, r: Rect, x: &Medida, cx: &mut Contexto, tinta: Color32, suave: Color32) {
-        if !ui.is_rect_visible(r) {
-            return;
-        }
-        let m = &self.m;
-        let escala = ui.ctx().pixels_per_point();
-        if let Some((a, b)) = &x.detalle {
-            let c = pos2(r.left() + 18.0, r.center().y);
-            p.circle(c, 17.0, tinta, Stroke::NONE);
-            let dentro = if self.m.mio { cx.pal.realce } else { cx.pal.panel };
-            if cx.bajando {
-                espera(p, ui, c, 9.0, dentro);
-            } else if m.archivo.is_none() {
-                flecha(p, c, dentro);
-            } else {
-                let h = Rect::from_center_size(c, vec2(12.0, 15.0));
-                p.rect_stroke(h, 1, Stroke::new(1.6, dentro), StrokeKind::Middle);
-                for k in 0..3 {
-                    p.hline(h.left() + 3.0..=h.right() - 3.0, h.top() + 4.0 + k as f32 * 3.5, Stroke::new(1.2, dentro));
-                }
+}
+
+/// Las fotos de un álbum: cada una se abre, se reacciona y se cita por su
+/// cuenta. Lo que se le pida queda dicho en `cx.toca`.
+#[allow(clippy::too_many_arguments)]
+fn pinta_album<'a>(ui: &Ui, p: &Painter, r: Rect, piezas: &[Pieza<'a>], cx: &mut Contexto<'a>, tintas: (Color32, Color32), id: egui::Id, acc: &mut Option<Accion>, del_menu: &mut Option<Accion>) {
+    let n = piezas.len();
+    for (k, caja) in casillas(n, r.width()).0.into_iter().enumerate() {
+        let caja = caja.translate(r.min.to_vec2());
+        // En la última se ve también la elegida de las que no caben.
+        let oculta = if k + 1 == A_LA_VISTA { (A_LA_VISTA..n).find(|j| piezas[*j].marcada) } else { None };
+        let j = oculta.unwrap_or(k);
+        let x = &piezas[j];
+        let rm = ui.interact(caja, id.with(("foto", k)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        rm.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} {} de {n}", x.m.tipo.resumen(), j + 1)));
+        (cx.bajando, cx.fallo) = (x.bajando, x.fallo.filter(|_| x.m.archivo.is_none()));
+        pinta_medio(ui, p, caja, x.m, &None, cx, tintas.0, tintas.1);
+        let faltan = n.saturating_sub(A_LA_VISTA);
+        if k + 1 == A_LA_VISTA && faltan > 0 {
+            if oculta.is_none() {
+                p.rect_filled(caja, 3, Color32::from_black_alpha(150));
             }
-            p.galley(pos2(r.left() + 46.0, r.top() + 2.0), a.clone(), tinta);
-            let pos = pos2(r.left() + 46.0, r.top() + 22.0);
-            match cx.fallo {
-                Some(f) => {
-                    p.text(pos, egui::Align2::LEFT_TOP, f, tema::normal(11.5), suave);
-                }
-                None => {
-                    p.galley(pos, b.clone(), suave);
-                }
+            let (t, f) = if oculta.is_some() { (format!("{} de {n}", j + 1), 13.0) } else { (format!("+{faltan}"), 28.0) };
+            let g = p.layout_no_wrap(t, tema::fuerte(f), Color32::WHITE);
+            let c = if oculta.is_some() { caja.center_top() + vec2(0.0, 18.0) } else { caja.center() };
+            let debajo = Rect::from_center_size(c, g.size());
+            if oculta.is_some() {
+                p.rect_filled(debajo.expand2(vec2(8.0, 3.0)), 9, Color32::from_black_alpha(190));
             }
-            return;
+            p.galley(debajo.min, g, Color32::WHITE);
         }
-        let redondo = if m.tipo == Tipo::Sticker { 0 } else { 3 };
-        let lado = r.width().max(r.height()) * escala;
-        let foto = matches!(m.tipo, Tipo::Imagen | Tipo::Sticker).then_some(()).and(m.archivo.as_ref()).and_then(|a| cx.imagenes.archivo(a, lado)).map(|i| (i.cuadro(ui.ctx()), i.tam));
-        if let Some((t, tam)) = foto {
-            pinta_foto(p, r, t, tam, redondo, m.tipo == Tipo::Sticker);
-            return;
+        if x.marcada {
+            p.rect_stroke(caja, 3, Stroke::new(5.0, Color32::BLACK), StrokeKind::Inside);
+            p.rect_stroke(caja.shrink(1.0), 3, Stroke::new(2.5, Color32::WHITE), StrokeKind::Inside);
         }
-        if let Some((t, tam)) = cx.gif {
-            pinta_foto(p, r, t, tam, redondo, false);
-            return;
+        if rm.clicked() {
+            *acc = Some(al_tocar(x.m));
+            cx.toca = Some(x.i);
         }
-        if m.tipo == Tipo::Sticker {
-            if m.archivo.is_none() && cx.fallo.is_some() {
-                p.rect_stroke(r.shrink(20.0), 6, Stroke::new(1.0, cx.pal.linea), StrokeKind::Inside);
-                p.text(r.center(), egui::Align2::CENTER_CENTER, "Sticker", tema::normal(12.0), cx.pal.tenue);
-            }
-            return;
+        let habia = del_menu.is_some();
+        menu(&rm, x.m, del_menu);
+        if !habia && del_menu.is_some() {
+            cx.toca = Some(x.i);
         }
-        // Todavía sin la foto: la miniatura, o la trama si no hay.
-        p.rect_filled(r, redondo, Color32::from_gray(38));
-        let mini = (!m.mini.is_empty()).then(|| cx.imagenes.pide(Fuente::Dentro(format!("{}|{}", m.chat, m.id)), 96.0, || Some(m.mini.clone()))).flatten().map(|i| (i.cuadro(ui.ctx()), i.tam));
-        match mini {
-            Some((t, tam)) => pinta_foto(p, r, t, tam, redondo, false),
-            None => tema::pinta_trama(p, cx.trama, r, 14.0, Color32::from_white_alpha(40)),
-        }
-        let c = r.center();
-        p.circle(c, 23.0, Color32::from_black_alpha(190), Stroke::new(1.5, Color32::WHITE));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pinta_medio(ui: &Ui, p: &Painter, r: Rect, m: &Mensaje, detalle: &Option<(Arc<Galley>, Arc<Galley>)>, cx: &mut Contexto, tinta: Color32, suave: Color32) {
+    if !ui.is_rect_visible(r) {
+        return;
+    }
+    let escala = ui.ctx().pixels_per_point();
+    if let Some((a, b)) = detalle {
+        let c = pos2(r.left() + 18.0, r.center().y);
+        p.circle(c, 17.0, tinta, Stroke::NONE);
+        let dentro = if m.mio { cx.pal.realce } else { cx.pal.panel };
         if cx.bajando {
-            espera(p, ui, c, 11.0, Color32::WHITE);
-        } else if m.archivo.is_some() {
-            triangulo(p, c, 9.0, Color32::WHITE);
+            espera(p, ui, c, 9.0, dentro);
+        } else if m.archivo.is_none() {
+            flecha(p, c, dentro);
         } else {
-            flecha(p, c, Color32::WHITE);
+            let h = Rect::from_center_size(c, vec2(12.0, 15.0));
+            p.rect_stroke(h, 1, Stroke::new(1.6, dentro), StrokeKind::Middle);
+            for k in 0..3 {
+                p.hline(h.left() + 3.0..=h.right() - 3.0, h.top() + 4.0 + k as f32 * 3.5, Stroke::new(1.2, dentro));
+            }
         }
-        let d = m.medio.clone().unwrap_or_default();
-        let nota = cx.fallo.map(str::to_owned).unwrap_or_else(|| {
-            let t = if m.tipo == Tipo::Gif { "GIF".to_owned() } else if d.segundos > 0 { duracion(d.segundos) } else { String::new() };
-            [t, if m.archivo.is_none() { peso(d.bytes) } else { String::new() }].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ")
-        });
-        if !nota.is_empty() {
-            let g = ui.fonts_mut(|f| f.layout(nota, tema::normal(11.0), Color32::WHITE, r.width() - 24.0));
-            let caja = Rect::from_min_size(r.min + vec2(7.0, 7.0), g.size() + vec2(12.0, 6.0));
-            p.rect_filled(caja, 9, Color32::from_black_alpha(170));
-            p.galley(caja.min + vec2(6.0, 3.0), g, Color32::WHITE);
+        p.galley(pos2(r.left() + 46.0, r.top() + 2.0), a.clone(), tinta);
+        let pos = pos2(r.left() + 46.0, r.top() + 22.0);
+        match cx.fallo {
+            Some(f) => {
+                p.text(pos, egui::Align2::LEFT_TOP, f, tema::normal(11.5), suave);
+            }
+            None => {
+                p.galley(pos, b.clone(), suave);
+            }
+        }
+        return;
+    }
+    let redondo = if m.tipo == Tipo::Sticker { 0 } else { 3 };
+    let lado = r.width().max(r.height()) * escala;
+    let foto = matches!(m.tipo, Tipo::Imagen | Tipo::Sticker).then_some(()).and(m.archivo.as_ref()).and_then(|a| cx.imagenes.archivo(a, lado)).map(|i| (i.cuadro(ui.ctx()), i.tam));
+    if let Some((t, tam)) = foto {
+        pinta_foto(p, r, t, tam, redondo, m.tipo == Tipo::Sticker);
+        if m.suena() {
+            let c = r.right_top() + vec2(-15.0, 15.0);
+            let suena = cx.audio.is_some_and(|a| a.sonando);
+            let (fondo, tinta) = if suena { (cx.pal.realce, cx.pal.sobre_realce) } else { (cx.pal.fondo, cx.pal.texto) };
+            p.circle(c, 13.0, fondo, Stroke::new(1.5, cx.pal.texto));
+            if cx.bajando {
+                espera(p, ui, c, 7.0, tinta);
+            } else {
+                altavoz(p, c, 1.0, tinta, suena);
+            }
+        }
+        return;
+    }
+    if let Some((t, tam)) = cx.gif {
+        pinta_foto(p, r, t, tam, redondo, false);
+        return;
+    }
+    if m.tipo == Tipo::Sticker {
+        if m.archivo.is_none() && cx.fallo.is_some() {
+            p.rect_stroke(r.shrink(20.0), 6, Stroke::new(1.0, cx.pal.linea), StrokeKind::Inside);
+            p.text(r.center(), egui::Align2::CENTER_CENTER, "Sticker", tema::normal(12.0), cx.pal.tenue);
+        }
+        return;
+    }
+    // Todavía sin la foto: la miniatura, o la trama si no hay.
+    p.rect_filled(r, redondo, Color32::from_gray(38));
+    let mini = (!m.mini.is_empty()).then(|| cx.imagenes.pide(Fuente::Dentro(format!("{}|{}", m.chat, m.id)), 96.0, || Some(m.mini.clone()))).flatten().map(|i| (i.cuadro(ui.ctx()), i.tam));
+    match mini {
+        Some((t, tam)) => pinta_foto(p, r, t, tam, redondo, false),
+        None => tema::pinta_trama(p, cx.trama, r, 14.0, Color32::from_white_alpha(40)),
+    }
+    let c = r.center();
+    p.circle(c, 23.0, Color32::from_black_alpha(190), Stroke::new(1.5, Color32::WHITE));
+    if cx.bajando {
+        espera(p, ui, c, 11.0, Color32::WHITE);
+    } else if m.archivo.is_some() {
+        triangulo(p, c, 9.0, Color32::WHITE);
+    } else {
+        flecha(p, c, Color32::WHITE);
+    }
+    let d = m.medio.clone().unwrap_or_default();
+    let nota = cx.fallo.map(str::to_owned).unwrap_or_else(|| {
+        let t = if m.tipo == Tipo::Gif { "GIF".to_owned() } else if d.segundos > 0 { duracion(d.segundos) } else { String::new() };
+        [t, if m.archivo.is_none() { peso(d.bytes) } else { String::new() }].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ")
+    });
+    if !nota.is_empty() {
+        let g = ui.fonts_mut(|f| f.layout(nota, tema::normal(11.0), Color32::WHITE, r.width() - 24.0));
+        let caja = Rect::from_min_size(r.min + vec2(7.0, 7.0), g.size() + vec2(12.0, 6.0));
+        p.rect_filled(caja, 9, Color32::from_black_alpha(170));
+        p.galley(caja.min + vec2(6.0, 3.0), g, Color32::WHITE);
+    }
+}
+
+/// Un altavoz; con ondas, si está sonando.
+pub fn altavoz(p: &Painter, c: egui::Pos2, k: f32, color: Color32, suena: bool) {
+    let c = c - vec2(if suena { 2.5 } else { 0.0 } * k, 0.0);
+    p.rect_filled(Rect::from_min_max(c + vec2(-5.0, -2.5) * k, c + vec2(-1.0, 2.5) * k), 0, color);
+    p.add(egui::Shape::convex_polygon(vec![c + vec2(-2.5, -2.5) * k, c + vec2(3.0, -6.0) * k, c + vec2(3.0, 6.0) * k, c + vec2(-2.5, 2.5) * k], color, Stroke::NONE));
+    if suena {
+        for r in [3.5, 6.5] {
+            let arco = (-4..=4).map(|i| c + vec2(3.0, 0.0) * k + egui::Vec2::angled(i as f32 * 0.22) * r * k).collect();
+            p.add(egui::Shape::line(arco, Stroke::new(1.5 * k, color)));
         }
     }
 }
@@ -814,6 +1014,9 @@ pub fn opciones(m: &Mensaje) -> Vec<(String, Accion)> {
     let hace = chrono::Utc::now().timestamp() - m.hora;
     op(m.mio && m.tipo == Tipo::Texto && listo && hace < 14 * 60, "Editar", Accion::Editar);
     op((archivo || !m.texto.is_empty()) && m.caduca == 0 && !matches!(m.tipo, Tipo::Eliminado | Tipo::UnaVez) && (listo || !m.mio), "Reenviar", Accion::Reenviar);
+    let de_album = !m.album.is_empty();
+    op(de_album && m.caduca == 0 && (listo || !m.mio), "Reenviar el álbum", Accion::ReenviarAlbum);
+    op(m.suena() && m.archivo.is_some(), "Oír o callar", Accion::Oir);
     op(m.tipo == Tipo::Sticker && m.archivo.is_some(), "Guardar sticker", Accion::GuardarSticker);
     if let Some(a) = m.archivo.as_ref().filter(|_| matches!(m.tipo, Tipo::Imagen | Tipo::Sticker)) {
         op(true, "Copiar imagen", Accion::CopiarImagen(a.clone()));
@@ -823,6 +1026,7 @@ pub fn opciones(m: &Mensaje) -> Vec<(String, Accion)> {
     }
     op(archivo && m.archivo.is_some(), "Abrir con otra app", Accion::Abrir);
     op(archivo && m.archivo.is_some(), "Guardar en Descargas", Accion::GuardarComo);
+    op(de_album && m.archivo.is_some(), "Guardar todo el álbum", Accion::GuardarAlbum);
     op(archivo && m.archivo.is_none(), "Descargar", Accion::Descargar);
     op(m.tipo != Tipo::Eliminado, if m.destacado { "Quitar de destacados" } else { "Destacar" }, Accion::Destacar(!m.destacado));
     op(matches!(m.tipo, Tipo::Voz | Tipo::Audio) && m.archivo.is_some(), if m.transcrito.is_empty() { "Pasar a texto" } else { "Pasar a texto otra vez" }, Accion::Transcribir);
@@ -830,6 +1034,7 @@ pub fn opciones(m: &Mensaje) -> Vec<(String, Accion)> {
     op(!m.mi_reaccion.is_empty(), "Quitar mi reacción", Accion::Reaccionar(String::new()));
     op(m.mio && m.entrega == Entrega::Fallo, "Reintentar envío", Accion::Reintentar);
     op(m.mio && m.tipo != Tipo::Eliminado && m.entrega != Entrega::Pendiente, if m.entrega == Entrega::Fallo { "Descartar" } else { "Eliminar para todos" }, Accion::Eliminar);
+    op(de_album && m.mio && listo, "Eliminar todo el álbum", Accion::EliminarAlbum);
     v.extend(especial::opciones_adjuntas(m));
     v
 }
@@ -839,6 +1044,7 @@ pub fn al_tocar(m: &Mensaje) -> Accion {
     let listo = m.archivo.is_some();
     match m.tipo {
         Tipo::Imagen | Tipo::Video | Tipo::Gif if listo => Accion::Ver,
+        _ if listo && m.suena() => Accion::Oir,
         _ if listo => Accion::Abrir,
         _ => Accion::Descargar,
     }

@@ -2,12 +2,13 @@
 //! sistema: FFmpeg decodifica y PulseAudio o PipeWire suena. Así no hay que
 //! cargar con esas librerías y un archivo dañado no puede tumbar la app.
 
+use crate::imagenes::Cinta;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions, Vec2, vec2};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Solo archivos locales: un recibido no puede hacer que FFmpeg salga a
@@ -38,9 +39,13 @@ pub fn silencioso(c: &mut Command) -> &mut Command {
     c.stderr(Stdio::null())
 }
 
-fn suena(ruta: &Path, desde: f64, vel: f32) -> Result<Vec<Hijo>, String> {
-    if !hay("ffmpeg") {
-        return Err("Para oír audios instala ffmpeg".into());
+/// Lo que suena en este equipo: recibe el sonido crudo por la entrada.
+fn parlante() -> Result<Command, String> {
+    // En las pruebas «suena» sin que se oiga nada.
+    if cfg!(test) {
+        let mut c = Command::new("sleep");
+        silencioso(c.arg("60").stdout(Stdio::null()));
+        return Ok(c);
     }
     let salida: Option<(&str, &[&str])> = [
         ("pacat", &["--playback", "--raw", "--format=s16le", "--rate=48000", "--channels=2", "--latency-msec=60", "--client-name=IDKChat", "--stream-name=IDKChat"][..]),
@@ -50,6 +55,16 @@ fn suena(ruta: &Path, desde: f64, vel: f32) -> Result<Vec<Hijo>, String> {
     .into_iter()
     .find(|x| hay(x.0));
     let (prog, args) = salida.ok_or("Para oír audios falta pacat, pw-cat o ffplay")?;
+    let mut c = Command::new(prog);
+    silencioso(c.args(args).stdout(Stdio::null()));
+    Ok(c)
+}
+
+fn suena(ruta: &Path, desde: f64, vel: f32) -> Result<Vec<Hijo>, String> {
+    if !hay("ffmpeg") {
+        return Err("Para oír audios instala ffmpeg".into());
+    }
+    let mut parlante = parlante()?;
     let mut f = Command::new("ffmpeg");
     f.args(["-v", "quiet", "-nostdin", SEGURO[0], SEGURO[1], "-ss", &format!("{desde:.3}"), "-i"]).arg(ruta).arg("-vn");
     if (vel - 1.0).abs() > 0.01 {
@@ -58,7 +73,7 @@ fn suena(ruta: &Path, desde: f64, vel: f32) -> Result<Vec<Hijo>, String> {
     f.args(["-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"]).stdin(Stdio::null()).stdout(Stdio::piped());
     let mut f = Hijo(silencioso(&mut f).spawn().map_err(|e| format!("ffmpeg: {e}"))?);
     let tubo = f.0.stdout.take().ok_or("ffmpeg sin salida")?;
-    let s = silencioso(Command::new(prog).args(args).stdin(tubo).stdout(Stdio::null())).spawn().map_err(|e| format!("{prog}: {e}"))?;
+    let s = parlante.stdin(tubo).spawn().map_err(|e| format!("No se pudo oír: {e}"))?;
     // El que suena va de último: cuando él termina, terminó el audio.
     Ok(vec![f, Hijo(s)])
 }
@@ -122,6 +137,188 @@ impl Audio {
     }
 }
 
+// ── Música de fondo ──────────────────────────────────────────────────────
+
+/// Una canción que se repite mientras la ventana está abierta. Pasa por aquí
+/// para subirla y bajarla sin cortes; en pausa no queda nada sonando ni gasta.
+pub struct Musica {
+    mando: Arc<Mando>,
+}
+#[derive(Default)]
+struct Mando {
+    e: Mutex<Pedido>,
+    cambia: Condvar,
+}
+#[derive(Default)]
+struct Pedido {
+    volumen: f32,
+    pausa: bool,
+    fin: bool,
+    fallo: Option<String>,
+    /// El que lee la canción y el que suena.
+    lee: Option<Hijo>,
+    toca: Option<Hijo>,
+}
+impl Mando {
+    fn mira(&self) -> MutexGuard<'_, Pedido> {
+        self.e.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn duerme(&self, d: Duration) {
+        drop(self.cambia.wait_timeout_while(self.mira(), d, |e| !e.fin));
+    }
+}
+/// 20 milisegundos de sonido.
+const TROZO: usize = 3840;
+
+impl Musica {
+    /// `volumen`: de 0 a 100.
+    pub fn nueva(ruta: PathBuf, volumen: u8, ctx: egui::Context) -> Musica {
+        Self::con(ruta, volumen, ctx, parlante)
+    }
+    fn con(ruta: PathBuf, volumen: u8, ctx: egui::Context, parlante: impl Fn() -> Result<Command, String> + Send + 'static) -> Musica {
+        let m = Musica { mando: Arc::default() };
+        m.pon(volumen, false);
+        let mando = m.mando.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = toca(&mando, &ruta, parlante) {
+                mando.mira().fallo = Some(e);
+                ctx.request_repaint();
+            }
+        });
+        m
+    }
+    pub fn pon(&self, volumen: u8, pausa: bool) {
+        // El oído no es lineal: así la mitad suena a la mitad.
+        let volumen = (f32::from(volumen.min(100)) / 100.0).powi(2);
+        let mut e = self.mando.mira();
+        if (e.volumen, e.pausa) != (volumen, pausa) {
+            (e.volumen, e.pausa) = (volumen, pausa);
+            self.mando.cambia.notify_all();
+        }
+    }
+    /// Por qué dejó de sonar, si fue sola.
+    pub fn fallo(&self) -> Option<String> {
+        self.mando.mira().fallo.clone()
+    }
+}
+impl Drop for Musica {
+    fn drop(&mut self) {
+        let mut e = self.mando.mira();
+        e.fin = true;
+        // Sin ellos, el hilo sale de donde esté esperando.
+        (e.lee, e.toca) = (None, None);
+        self.mando.cambia.notify_all();
+    }
+}
+
+/// Llena `b` hasta donde alcance.
+fn llena(r: &mut impl Read, b: &mut [u8]) -> usize {
+    let mut n = 0;
+    while n < b.len() {
+        match r.read(&mut b[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    n
+}
+/// Cambia el volumen de un trozo, de `a` a `b` poco a poco: de golpe suena
+/// como un chasquido.
+fn gradua(d: &mut [u8], a: f32, b: f32) {
+    let n = (d.len() / 2).max(1) as f32;
+    for (i, x) in d.chunks_exact_mut(2).enumerate() {
+        let v = f32::from(i16::from_le_bytes([x[0], x[1]])) * (a + (b - a) * i as f32 / n);
+        x.copy_from_slice(&(v as i16).to_le_bytes());
+    }
+}
+
+fn toca(m: &Mando, ruta: &Path, parlante: impl Fn() -> Result<Command, String>) -> Result<(), String> {
+    if !hay("ffmpeg") {
+        return Err("Para la música de fondo instala ffmpeg".into());
+    }
+    if !ruta.is_file() {
+        return Err("La canción de fondo ya no está donde estaba".into());
+    }
+    let (mut volumen, mut cortes) = (0.0f32, 0);
+    let mut entra: Option<std::process::ChildStdin> = None;
+    loop {
+        let mut c = Command::new("ffmpeg");
+        c.args(["-v", "quiet", "-nostdin", SEGURO[0], SEGURO[1], "-stream_loop", "-1", "-i"]).arg(ruta).args(["-vn", "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"]);
+        let mut h = Hijo(silencioso(c.stdin(Stdio::null()).stdout(Stdio::piped())).spawn().map_err(|e| format!("ffmpeg: {e}"))?);
+        let mut sale = h.0.stdout.take().ok_or("ffmpeg sin salida")?;
+        {
+            let mut e = m.mira();
+            if e.fin {
+                return Ok(());
+            }
+            e.lee = Some(h);
+        }
+        let mut trozos = 0u32;
+        let mut b = [0u8; TROZO];
+        loop {
+            let meta = {
+                let mut e = m.mira();
+                if e.pausa && volumen == 0.0 && !e.fin {
+                    if entra.is_some() {
+                        // Que alcance a oírse cómo baja.
+                        drop(e);
+                        m.duerme(Duration::from_millis(120));
+                        e = m.mira();
+                    }
+                    (entra, e.toca) = (None, None);
+                    e = m.cambia.wait_while(e, |e| e.pausa && !e.fin).unwrap_or_else(|e| e.into_inner());
+                }
+                if e.fin {
+                    return Ok(());
+                }
+                if e.pausa { 0.0 } else { e.volumen }
+            };
+            let n = llena(&mut sale, &mut b);
+            if n == 0 {
+                break;
+            }
+            trozos = trozos.saturating_add(1);
+            if trozos.is_multiple_of(500) {
+                cortes = 0;
+            }
+            if entra.is_none() {
+                let mut h = Hijo(parlante()?.stdin(Stdio::piped()).spawn().map_err(|e| format!("No se pudo oír la música: {e}"))?);
+                entra = h.0.stdin.take();
+                // Poco por delante, o el volumen tardaría en notarse.
+                #[cfg(target_os = "linux")]
+                if let Some(t) = &entra {
+                    let _ = rustix::pipe::fcntl_setpipe_size(t, 2 * TROZO);
+                }
+                let mut e = m.mira();
+                if e.fin {
+                    return Ok(());
+                }
+                e.toca = Some(h);
+            }
+            // De nada a todo en un tercio de segundo.
+            let sigue = volumen + (meta - volumen).clamp(-0.06, 0.06);
+            gradua(&mut b[..n], volumen, sigue);
+            volumen = sigue;
+            if entra.as_mut().is_some_and(|t| t.write_all(&b[..n]).is_err()) {
+                // El sonido del equipo se reinició, o se quitó la canción.
+                (entra, m.mira().toca) = (None, None);
+                cortes += 1;
+                if cortes > 5 {
+                    return Err("El sonido del equipo no responde: la música se apagó".into());
+                }
+                m.duerme(Duration::from_millis(400));
+            }
+        }
+        // Hay formatos que no se dejan repetir: se empieza otra vez.
+        if m.mira().fin {
+            return Ok(());
+        }
+        if trozos == 0 {
+            return Err("No se pudo leer esa canción".into());
+        }
+    }
+}
+
 // ── Video ────────────────────────────────────────────────────────────────
 
 pub struct Video {
@@ -137,6 +334,8 @@ pub struct Video {
     audio: Option<Audio>,
     pub fin: bool,
     lado: u32,
+    /// Va de adorno: lo que importa es que gaste poco, no que llegue a tiempo.
+    adorno: bool,
     ctx: egui::Context,
     /// Última vez que se pintó: un GIF fuera de la vista se suelta.
     pub visto: Instant,
@@ -144,12 +343,20 @@ pub struct Video {
 }
 
 const FPS: f64 = 30.0;
+const FPS_ADORNO: f64 = 20.0;
 
 impl Video {
     /// `lado`: tamaño máximo en píxeles. Los GIF van en bucle y sin sonido.
     pub fn nuevo(ctx: &egui::Context, ruta: PathBuf, dura: f64, lado: u32, bucle: bool) -> Video {
+        Self::con(ctx, ruta, dura, lado, bucle, false)
+    }
+    /// Un fondo o un personaje que se mueve: en bucle y sin sonido.
+    pub fn adorno(ctx: &egui::Context, ruta: PathBuf, lado: u32) -> Video {
+        Self::con(ctx, ruta, 0.0, lado, true, true)
+    }
+    fn con(ctx: &egui::Context, ruta: PathBuf, dura: f64, lado: u32, bucle: bool, adorno: bool) -> Video {
         let audio = (!bucle).then(|| Audio { clave: String::new(), ruta: ruta.clone(), dura: 0.0, base: 0.0, desde: None, vel: 1.0, hijos: vec![] });
-        let mut v = Video { ruta, dura, bucle, base: 0.0, desde: None, cuadros: None, siguiente: None, tex: None, hijo: None, audio, fin: false, lado: lado.clamp(64, 1920), ctx: ctx.clone(), visto: Instant::now(), error: None };
+        let mut v = Video { ruta, dura, bucle, base: 0.0, desde: None, cuadros: None, siguiente: None, tex: None, hijo: None, audio, fin: false, lado: lado.clamp(64, 1920), adorno, ctx: ctx.clone(), visto: Instant::now(), error: None };
         v.sigue();
         v
     }
@@ -160,9 +367,22 @@ impl Video {
     pub fn sonando(&self) -> bool {
         self.cuadros.is_some() && !self.fin
     }
+    /// Se oye: los GIF andan callados.
+    pub fn se_oye(&self) -> bool {
+        self.sonando() && !self.bucle
+    }
+    fn fps(&self) -> f64 {
+        if self.adorno { FPS_ADORNO } else { FPS }
+    }
     pub fn pausa(&mut self) {
         self.base = self.posicion();
         self.para();
+    }
+    /// Lo pide otra vez a esa medida. Lo que se veía se queda hasta que llegue.
+    pub fn cambia_lado(&mut self, lado: u32) {
+        self.para();
+        (self.lado, self.base) = (lado.clamp(64, 1920), 0.0);
+        self.sigue();
     }
     fn para(&mut self) {
         self.desde = None;
@@ -193,27 +413,38 @@ impl Video {
         if !hay("ffmpeg") {
             return Err("Para ver videos aquí instala ffmpeg".into());
         }
-        let l = self.lado;
+        let (l, fps) = (self.lado, self.fps());
+        // Achicar bien cuesta el doble, y detrás de los mensajes no se nota.
+        let modo = if self.adorno { ":flags=fast_bilinear" } else { "" };
         let mut c = Command::new("ffmpeg");
         c.args(["-v", "quiet", "-nostdin", SEGURO[0], SEGURO[1]]);
+        if self.adorno {
+            // Repartido en hilos llega antes, pero gasta el doble.
+            c.args(["-threads", "1", "-filter_threads", "1"]);
+        }
         if self.bucle {
             c.args(["-stream_loop", "-1"]);
         }
         c.args(["-ss", &format!("{:.3}", self.base), "-i"]).arg(&self.ruta);
         // La medida va en cada cuadro (PAM lleva cabecera): así no hay que
         // averiguarla antes ni preocuparse por videos girados.
-        c.args(["-an", "-vf", &format!("fps={FPS},scale='min({l},iw)':'min({l},ih)':force_original_aspect_ratio=decrease,format=rgba"), "-c:v", "pam", "-f", "image2pipe", "pipe:1"]);
+        c.args(["-an", "-vf", &format!("fps={fps},scale='min({l},iw)':'min({l},ih)':force_original_aspect_ratio=decrease{modo},format=rgba"), "-c:v", "pam", "-f", "image2pipe", "pipe:1"]);
         let mut h = silencioso(c.stdin(Stdio::null()).stdout(Stdio::piped())).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
         let salida = h.stdout.take().ok_or("ffmpeg sin salida")?;
+        // Un cuadro pesa megas: de a 64 KB, FFmpeg y la app se despiertan
+        // decenas de veces por cada uno.
+        #[cfg(target_os = "linux")]
+        let _ = rustix::pipe::fcntl_setpipe_size(&salida, 1 << 20);
         self.hijo = Some(Arc::new(Mutex::new(Hijo(h))));
         // Pocos cuadros por delante: si no se piden, FFmpeg espera.
-        let (tx, rx) = sync_channel(4);
+        // De adorno, uno: cada cuadro son varios megas.
+        let (tx, rx) = sync_channel(if self.adorno { 1 } else { 4 });
         let (base, ctx) = (self.base, self.ctx.clone());
         std::thread::spawn(move || {
             let mut r = std::io::BufReader::with_capacity(1 << 20, salida);
             let mut n = 0u64;
             while let Some(i) = lee_pam(&mut r) {
-                if tx.send((base + n as f64 / FPS, i)).is_err() {
+                if tx.send((base + n as f64 / fps, i)).is_err() {
                     return;
                 }
                 if n == 0 {
@@ -228,6 +459,22 @@ impl Video {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn tiene_cuadro(&self) -> bool {
+        self.tex.is_some()
+    }
+    /// En qué segundo va lo que sigue.
+    #[cfg(test)]
+    pub fn va(&self) -> Option<f64> {
+        self.siguiente.as_ref().map(|x| x.0)
+    }
+    /// El último que se vio, sin avanzar. FFmpeg espera sin gastar.
+    pub fn quieto(&mut self) -> Option<(egui::TextureId, Vec2)> {
+        if self.tex.is_none() {
+            return self.cuadro();
+        }
+        self.tex.as_ref().map(|t| (t.id(), vec2(t.resolution()[0] as f32, t.resolution()[1] as f32)))
+    }
     /// El cuadro que toca y su tamaño.
     pub fn cuadro(&mut self) -> Option<(egui::TextureId, Vec2)> {
         self.visto = Instant::now();
@@ -258,6 +505,13 @@ impl Video {
                     }
                 }
                 let t = self.base + self.desde.map(|d| (d.elapsed().as_secs_f64() - RETRASO).max(0.0)).unwrap_or(0.0);
+                if let (Some((h, _)), Some(d)) = (&self.siguiente, &mut self.desde)
+                    && self.adorno
+                    && t - h > 0.5
+                {
+                    // Estuvo quieto: sigue donde iba, sin correr a alcanzarse.
+                    *d += Duration::from_secs_f64(t - h);
+                }
                 match &self.siguiente {
                     Some((h, _)) if *h <= t => nuevo = self.siguiente.take().map(|x| x.1),
                     Some((h, _)) => {
@@ -281,11 +535,95 @@ impl Video {
             self.fin = true;
             self.para();
             self.base = self.dura;
-        } else if self.cuadros.is_some() {
+        } else if self.cuadros.is_some() && (self.siguiente.is_none() || !self.adorno) {
             self.ctx.request_repaint_after(Duration::from_millis(30));
         }
         self.tex.as_ref().map(|t| (t.id(), vec2(t.resolution()[0] as f32, t.resolution()[1] as f32)))
     }
+}
+
+/// Un solo cuadro de un video, o el motivo por el que no se puede ver.
+pub fn primer_cuadro(ruta: &Path, lado: u32) -> Result<ColorImage, String> {
+    if !hay("ffmpeg") {
+        return Err("para los videos hace falta ffmpeg".into());
+    }
+    let mut c = Command::new("ffmpeg");
+    c.args(["-v", "quiet", "-nostdin", SEGURO[0], SEGURO[1], "-i"]).arg(ruta);
+    c.args(["-an", "-frames:v", "1", "-vf", &format!("scale='min({lado},iw)':'min({lado},ih)':force_original_aspect_ratio=decrease,format=rgba"), "-c:v", "pam", "-f", "image2pipe", "pipe:1"]);
+    let mut h = Hijo(silencioso(c.stdin(Stdio::null()).stdout(Stdio::piped())).spawn().map_err(|e| format!("ffmpeg: {e}"))?);
+    let sale = h.0.stdout.take().ok_or("ffmpeg sin salida")?;
+    lee_pam(&mut std::io::BufReader::new(sale)).ok_or_else(|| "ese video no se puede leer".into())
+}
+
+/// Lo más que dura algo que se mueve de adorno; de ahí vuelve a empezar.
+pub const SEGUNDOS: u32 = 10;
+/// Y lo más que mide. Un video de 4K se lee entero cada vez, aunque se vea
+/// chico: FFmpeg pide el doble de memoria y seis veces más procesador.
+pub const LADO_ADORNO: u32 = 1280;
+pub const LADO_FIGURA: u32 = 640;
+const FPS_FRANJA: u32 = 10;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Uso {
+    Franja,
+    Fondo,
+    Figura,
+}
+
+/// Una copia corta, sin sonido y a la medida en que se va a ver. `gif`: que
+/// siga siéndolo, para guardar lo transparente.
+pub fn chico(ruta: &Path, uso: Uso, gif: bool) -> Result<Vec<u8>, String> {
+    if !hay("ffmpeg") {
+        return Err("para lo que se mueve hace falta ffmpeg".into());
+    }
+    let (l, fps) = match uso {
+        Uso::Franja => (crate::imagenes::LADO_FRANJA, FPS_FRANJA),
+        Uso::Fondo => (LADO_ADORNO, FPS_ADORNO as u32),
+        Uso::Figura => (LADO_FIGURA, FPS_ADORNO as u32),
+    };
+    // La de la lista guarda todo su alto: después se elige qué parte se ve.
+    let medida = match (uso, gif) {
+        (Uso::Franja, true) => format!("scale='min({l},iw)':-1:flags=area"),
+        (Uso::Franja, false) => format!("scale='trunc(min({l},iw)/2)*2':-2:flags=area"),
+        _ => format!("scale='min({l},iw)':'min({l},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=area"),
+    };
+    // Con una sola paleta para todo hay que tener todos los cuadros a la vez:
+    // solo si son chicos.
+    let paleta = if uso == Uso::Franja { "[a]palettegen[p];[b][p]paletteuse" } else { "[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1" };
+    let intentos: &[&[&str]] = if gif {
+        &[&["-f", "gif"]]
+    } else {
+        &[
+            // Sin depender de otros cuadros se lee con menos memoria.
+            &["-c:v", "libx264", "-preset", "veryfast", "-tune", "fastdecode", "-refs", "1", "-bf", "0", "-crf", "20", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4"],
+            // Hay FFmpeg que vienen sin libx264.
+            &["-c:v", "mpeg4", "-q:v", "3", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4"],
+        ]
+    };
+    for args in intentos {
+        let mut c = Command::new("ffmpeg");
+        c.args(["-v", "quiet", "-nostdin", SEGURO[0], SEGURO[1], "-threads", "4", "-t", &SEGUNDOS.to_string(), "-i"]).arg(ruta).args(["-an", "-sn", "-dn", "-map_metadata", "-1"]);
+        c.args(["-vf", &if gif { format!("fps={fps},{medida},split[a][b];{paleta}") } else { format!("fps={fps},{medida},format=yuv420p") }]);
+        let o = silencioso(c.args(*args).arg("pipe:1").stdin(Stdio::null())).output().map_err(|e| format!("ffmpeg: {e}"))?;
+        if o.status.success() && !o.stdout.is_empty() {
+            return Ok(o.stdout);
+        }
+    }
+    Err("ese video no se puede leer".into())
+}
+
+/// Algo que se mueve, recortado a lo largo y chico, para tenerlo entero en
+/// memoria. Los cuadros van a décimas justas, para que varios cambien a la vez
+/// y la ventana se redibuje una sola vez por todos.
+pub fn bucle(ruta: &Path, ancho: u32, forma: f64, alto: f64) -> Result<Cinta, String> {
+    let mut c = Command::new("ffmpeg");
+    c.args(["-v", "quiet", "-nostdin", SEGURO[0], SEGURO[1], "-threads", "1", "-t", &SEGUNDOS.to_string(), "-i"]).arg(ruta);
+    let corta = format!("crop=w='min(iw,ih/{forma})':h='min(ih,iw*{forma})':x='(iw-ow)/2':y='(ih-oh)*{alto}'");
+    // En GIF cada punto es un byte y no cuatro. Sin sus atajos, para que cada
+    // cuadro venga entero.
+    c.args(["-an", "-vf", &format!("fps={FPS_FRANJA},{corta},scale='min({ancho},iw)':-1:flags=area,split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=bayer:bayer_scale=4"), "-gifflags", "-offsetting-transdiff", "-f", "gif", "pipe:1"]);
+    let mut h = Hijo(silencioso(c.stdin(Stdio::null()).stdout(Stdio::piped())).spawn().map_err(|e| format!("ffmpeg: {e}"))?);
+    Cinta::de_gif(h.0.stdout.take().ok_or("ffmpeg sin salida")?, 1000 / FPS_FRANJA, (SEGUNDOS * FPS_FRANJA) as usize).ok_or_else(|| "no se puede leer".into())
 }
 
 fn lee_pam(r: &mut impl std::io::BufRead) -> Option<ColorImage> {
@@ -431,6 +769,69 @@ mod pruebas {
         let s = |a: i16| a.to_le_bytes().repeat(100);
         assert_eq!(nivel(&s(0)), 0);
         assert!(nivel(&s(300)) < nivel(&s(5000)) && nivel(&s(32000)) == 100);
+    }
+
+    #[test]
+    fn el_volumen_cambia_poco_a_poco() {
+        let mut d = 10000i16.to_le_bytes().repeat(100);
+        gradua(&mut d, 0.0, 1.0);
+        let v: Vec<i16> = d.chunks(2).map(|x| i16::from_le_bytes([x[0], x[1]])).collect();
+        assert!(v[0] == 0 && v[99] == 9900 && v.windows(2).all(|w| w[1] - w[0] <= 101));
+    }
+
+    /// Con un parlante de mentira que lo guarda en un archivo.
+    #[cfg(unix)]
+    #[test]
+    fn la_musica_se_repite_se_calla_y_sigue() {
+        if !hay("ffmpeg") {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let (cancion, oido) = (d.path().join("tono.wav"), d.path().join("oido"));
+        let bien = Command::new("ffmpeg").args(["-v", "quiet", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4"]).arg(&cancion).status().unwrap().success();
+        assert!(bien);
+        let pone = |c: PathBuf| {
+            let o = oido.clone();
+            Musica::con(c, 100, Default::default(), move || {
+                let mut c = Command::new("sh");
+                // Despacio, como uno de verdad.
+                c.args(["-c", "while head -c 19200 >> \"$0\" && [ -e \"$0.ya\" ]; do sleep 0.02; done"]).arg(&o);
+                Ok(c)
+            })
+        };
+        std::fs::write(d.path().join("oido.ya"), "").unwrap();
+        let pesa = || std::fs::metadata(&oido).map_or(0, |m| m.len());
+        let espera = |que: &str, f: &dyn Fn() -> bool| {
+            for _ in 0..500 {
+                if f() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("nunca pasó: {que}");
+        };
+        let m = pone(cancion.clone());
+        // Más de lo que dura: 0,4 s son 76 800.
+        espera("suena más de una vuelta", &|| pesa() > 200_000);
+        m.pon(100, true);
+        espera("en pausa no queda nadie sonando", &|| m.mando.mira().toca.is_none());
+        let n = pesa();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(pesa(), n);
+        m.pon(100, false);
+        espera("vuelve", &|| pesa() > n + 50_000);
+        assert_eq!(m.fallo(), None);
+        let mando = m.mando.clone();
+        drop(m);
+        espera("al soltarla termina todo", &|| Arc::strong_count(&mando) == 1);
+        assert!(mando.mira().lee.is_none() && mando.mira().toca.is_none());
+        // Lo que no se puede oír lo dice, y no insiste.
+        let malo = d.path().join("malo.mp3");
+        std::fs::write(&malo, "no soy música").unwrap();
+        for (r, que) in [(malo, "leer"), (d.path().join("no está"), "donde estaba")] {
+            let m = pone(r);
+            espera("lo dice", &|| m.fallo().is_some_and(|f| f.contains(que)));
+        }
     }
 
     #[test]

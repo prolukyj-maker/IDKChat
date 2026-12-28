@@ -1,7 +1,9 @@
 //! Lo que la persona elige, guardado en `ventana.json`.
 
+use crate::actualiza::Version;
 use crate::aspecto::{Aspecto, Letra, Temas};
 use crate::atajos::Atajos;
+use crate::nebula::Sitio;
 use crate::reglas::{Ahora, Gustos};
 use crate::tema::{Modo, Paleta};
 use serde_json::{Value, json};
@@ -67,6 +69,77 @@ pub fn dice_horario((a, b): (u16, u16)) -> String {
     format!("de {}:{:02} a {}:{:02}", a / 60, a % 60, b / 60, b % 60)
 }
 
+/// La canción que suena de fondo. Se guarda dónde está, no una copia, y no
+/// viaja al exportar el aspecto.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Cancion {
+    pub ruta: Option<PathBuf>,
+    pub si: bool,
+    /// De 0 a 100.
+    pub volumen: u8,
+    /// Solo suena con la ventana delante.
+    pub delante: bool,
+}
+impl Cancion {
+    fn de(v: &Value) -> Self {
+        Cancion {
+            ruta: v["ruta"].as_str().filter(|r| !r.is_empty()).map(PathBuf::from),
+            si: v["si"].as_bool().unwrap_or(false),
+            volumen: v["volumen"].as_u64().map_or(40, |v| v.min(100) as u8),
+            delante: v["delante"].as_bool().unwrap_or(false),
+        }
+    }
+    fn guarda(&self) -> Value {
+        json!({ "ruta": self.ruta.as_ref().and_then(|r| r.to_str()), "si": self.si, "volumen": self.volumen, "delante": self.delante })
+    }
+}
+
+/// De dónde se sacan los fondos. No viaja al exportar el aspecto.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Fondos {
+    /// La que eligió la persona, donde también queda lo que baja.
+    pub carpeta: Option<PathBuf>,
+    /// El último sitio donde buscó.
+    pub sitio: Sitio,
+    /// Su clave de Pixabay.
+    pub llave: String,
+}
+impl Fondos {
+    fn de(v: &Value) -> Self {
+        Fondos {
+            carpeta: v["carpeta"].as_str().filter(|r| !r.is_empty()).map(PathBuf::from),
+            sitio: v["sitio"].as_str().and_then(Sitio::de).unwrap_or_default(),
+            llave: v["pixabay"].as_str().unwrap_or_default().to_owned(),
+        }
+    }
+    fn guarda(&self) -> Value {
+        json!({ "carpeta": self.carpeta.as_ref().and_then(|r| r.to_str()), "sitio": self.sitio.clave(), "pixabay": self.llave })
+    }
+}
+
+/// Lo que se sabe de versiones nuevas.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Nuevas {
+    /// Mirar de vez en cuando y avisar.
+    pub si: bool,
+    /// Cuándo se miró, en hora Unix.
+    pub mirado: i64,
+    /// La última publicada que se vio. Puede ser esta misma.
+    pub hay: Option<Version>,
+    /// La que no quiere que se le ofrezca.
+    pub omite: Option<Version>,
+}
+impl Nuevas {
+    fn de(v: &Value) -> Self {
+        let version = |x: &Value| x.as_str().and_then(Version::lee);
+        Nuevas { si: v["si"].as_bool().unwrap_or(true), mirado: v["mirado"].as_i64().unwrap_or(0), hay: version(&v["hay"]), omite: version(&v["omite"]) }
+    }
+    fn guarda(&self) -> Value {
+        let t = |v: Option<Version>| v.map(|v| v.to_string());
+        json!({ "si": self.si, "mirado": self.mirado, "hay": t(self.hay), "omite": t(self.omite) })
+    }
+}
+
 pub struct Ajustes {
     /// Dónde se guardan; la demostración no guarda nada.
     pub archivo: Option<PathBuf>,
@@ -86,6 +159,8 @@ pub struct Ajustes {
     pub callado_hasta: i64,
     /// Velocidad de las notas de voz.
     pub vel: f32,
+    pub musica: Cancion,
+    pub fondos: Fondos,
     /// Emojis usados hace poco.
     pub emojis: Vec<String>,
     pub atajos: Atajos,
@@ -98,6 +173,11 @@ pub struct Ajustes {
     pub modelo: Option<PathBuf>,
     /// Ya se explicó que sigue abierto.
     pub explicado: bool,
+    /// Ya vio el recorrido de bienvenida, o se lo saltó.
+    pub tutorial: bool,
+    /// Chats donde los comandos con punto son para un bot.
+    pub sin_puntos: Vec<String>,
+    pub nuevas: Nuevas,
 }
 
 impl Default for Ajustes {
@@ -131,6 +211,8 @@ impl Ajustes {
             horario: horario(&v["aviso_horario"]),
             callado_hasta: v["aviso_callado"].as_i64().unwrap_or(0),
             vel: v["velocidad"].as_f64().map(|v| v as f32).filter(|v| [1.0, 1.5, 2.0].contains(v)).unwrap_or(1.0),
+            musica: Cancion::de(&v["musica"]),
+            fondos: Fondos::de(&v["fondos"]),
             emojis: v["emojis"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
             atajos: Atajos::de(&v["atajos"]),
             segundo_plano: v["segundo_plano"].as_bool().unwrap_or(true),
@@ -138,6 +220,9 @@ impl Ajustes {
             whisper: v["whisper"].as_str().map(PathBuf::from),
             modelo: v["whisper_modelo"].as_str().map(PathBuf::from),
             explicado: v["explicado"].as_bool().unwrap_or(false),
+            tutorial: v["tutorial"].as_bool().unwrap_or(false),
+            sin_puntos: v["sin_puntos"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
+            nuevas: Nuevas::de(&v["versiones"]),
         }
     }
 
@@ -152,6 +237,8 @@ impl Ajustes {
             "aviso_horario": self.horario,
             "aviso_callado": self.callado_hasta,
             "velocidad": self.vel,
+            "musica": self.musica.guarda(),
+            "fondos": self.fondos.guarda(),
             "emojis": self.emojis,
             "atajos": self.atajos.guarda(),
             "segundo_plano": self.segundo_plano,
@@ -159,6 +246,9 @@ impl Ajustes {
             "whisper": self.whisper,
             "whisper_modelo": self.modelo,
             "explicado": self.explicado,
+            "tutorial": self.tutorial,
+            "sin_puntos": self.sin_puntos,
+            "versiones": self.nuevas.guarda(),
         })
     }
 
@@ -228,6 +318,9 @@ mod pruebas {
         let r = d.path().join("ventana.json");
         let mut a = Ajustes::abre(Some(r.clone()));
         assert!(a.avisar && a.segundo_plano && !a.explicado);
+        assert_eq!(a.nuevas, Nuevas { si: true, mirado: 0, hay: None, omite: None });
+        a.nuevas = Nuevas { si: false, mirado: 7, hay: Version::lee("v1.2.3"), omite: Version::lee("1.1.0") };
+        assert_eq!(Nuevas::de(&a.nuevas.guarda()), a.nuevas);
         (a.avisar, a.segundo_plano, a.vel, a.modo) = (false, false, 1.5, Modo::Papel);
         assert_eq!(a.siguiente_modo(), Modo::Tinta);
         a.aspecto.propio = Some(crate::aspecto::MUESTRAS[3].1);
@@ -242,10 +335,14 @@ mod pruebas {
         assert!(a.callado().is_some());
         a.respuestas = vec![("gracias".into(), "Mil\ngracias".into())];
         a.modelo = Some("/m.bin".into());
+        assert_eq!(a.musica, Cancion { ruta: None, si: false, volumen: 40, delante: false });
+        a.musica = Cancion { ruta: Some("/canción.mp3".into()), si: true, volumen: 75, delante: true };
         a.atajos.pon(Cosa::Tema, Combo::lee("Ctrl+T").unwrap()).unwrap();
         a.guarda();
         let b = Ajustes::abre(Some(r.clone()));
         assert_eq!(b.json(), a.json());
+        assert_eq!(b.musica, a.musica);
+        assert_eq!(Cancion::de(&json!({ "volumen": 900 })).volumen, 100);
         // Un archivo dañado no impide abrir.
         std::fs::write(&r, "{mal").unwrap();
         assert!(Ajustes::abre(Some(r)).avisar);

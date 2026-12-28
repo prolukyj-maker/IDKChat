@@ -9,9 +9,13 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "wayl
 # Emojis a color, con la fuente que tenga el sistema.
 epaint = { version = "0.38", features = ["color_fonts"] }
 egui = { version = "0.38", features = ["default_fonts", "monochrome_emoji_fonts"] }
+# La que ya usa `image`: aquí, para leer un GIF sin pasarlo a color completo.
+gif = { version = "0.14", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif"] }
 webp-animation = "0.9"
 serde_json = "1"
+# La misma que ya usa el motor: preguntar si salió otra versión.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 qrcode = { version = "0.14", default-features = false }
@@ -40,7 +44,7 @@ windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "Foundat
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 raw-window-handle = "0.6"
-rustix = { version = "1", features = ["event", "std", "time"] }
+rustix = { version = "1", features = ["event", "pipe", "std", "time"] }
 notify-rust = "4"
 # La misma que ya usa notify-rust, para quitar un aviso que se leyó.
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

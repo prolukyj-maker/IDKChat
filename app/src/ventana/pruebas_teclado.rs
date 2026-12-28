@@ -2,6 +2,7 @@
 //! solo con teclas. Con `IDKCHAT_CAPTURAS=carpeta` guarda además imágenes.
 
 use super::*;
+use super::teclado::suelta_foco;
 use crate::atajos::Cosa;
 use egui_kittest::Harness;
 
@@ -61,6 +62,12 @@ pub(crate) fn captura_de<T: eframe::App>(h: &mut Harness<'static, T>, nombre: &s
         // De a una: el cargador de Vulkan se cae si varias lo abren a la vez.
         static TURNO: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _turno = TURNO.lock().unwrap_or_else(|e| e.into_inner());
+        h.render().expect("se pudo dibujar").save(PathBuf::from(d).join(format!("{nombre}.png"))).expect("se pudo guardar");
+    }
+}
+/// Sin esperar a que termine lo que se mueve.
+fn captura_ya(h: &mut Banco, nombre: &str) {
+    if let Some(d) = std::env::var_os("IDKCHAT_CAPTURAS") {
         h.render().expect("se pudo dibujar").save(PathBuf::from(d).join(format!("{nombre}.png"))).expect("se pudo guardar");
     }
 }
@@ -573,14 +580,20 @@ fn quien_puede_que_en_un_grupo() {
     // Quienes esperan: uno entra y el otro no.
     busca(&mut h, "quieren entrar");
     captura(&mut h, "grupo-esperan");
-    busca(&mut h, "elena");
-    busca(&mut h, "dejar que");
+    assert!(h.state().solicitudes.is_some() && h.state().comandos.is_none());
+    h.get_by_label("Aceptar a Elena").click();
+    h.run_steps(2);
+    captura_ya(&mut h, "solicitudes-se-va");
     hasta(&mut h, "entra Elena", |v| v.grupos[GRUPO].gente.iter().any(|p| p.nombre == "Elena") && v.grupos[GRUPO].esperan.len() == 1);
-    t(&mut h, Key::Enter);
-    busca(&mut h, "no dejar");
+    h.get_by_label("Rechazar a Contacto sin número").click();
     hasta(&mut h, "no queda nadie", |v| v.grupos[GRUPO].esperan.is_empty());
+    std::thread::sleep(Duration::from_millis(220));
+    h.run_steps(3);
+    assert!(h.query_by_label("Aceptar a Contacto sin número").is_none());
+    captura(&mut h, "solicitudes-nadie");
     t(&mut h, Key::Escape);
-    assert_eq!(h.state().comandos.as_ref().unwrap().pagina, super::teclado::Pagina::Grupo(GRUPO.into()), "Esc vuelve al grupo");
+    assert!(h.state().solicitudes.is_none() && !h.state().charla.jid.is_empty(), "Esc solo cierra la ventana");
+    tecla(&mut h, CTRL, Key::I);
     // Los ajustes se cambian sin salir de ahí.
     busca(&mut h, "quien puede");
     busca(&mut h, "quien escribe");
@@ -836,7 +849,7 @@ fn lugares_personas_y_paginas() {
 }
 
 // ── Personalizar ─────────────────────────────────────────────────────────
-use crate::aspecto::{Aspecto, Densidad, Globo, MUESTRAS, Paquete, Tapiz, Traido};
+use crate::aspecto::{Aspecto, Densidad, Globo, MUESTRAS, Paquete, Personaje, Tapiz, Traido};
 use egui_kittest::kittest::Queryable;
 
 fn toca(h: &mut Banco, t: &str) {
@@ -870,28 +883,34 @@ fn personalizar_a_la_vista_y_guardado() {
     let d = tempfile::tempdir().unwrap();
     let mut h = personaliza(d.path(), Modo::Tinta);
     captura(&mut h, "gusto-tinta");
-    // Un tema se ve puesto antes de aceptarlo, y no se guarda.
+    // Un tema se pone al tocarlo, como todo lo demás, y se deshace igual.
     toca(&mut h, "Papel");
-    assert!(h.state().pal() == Modo::Papel.paleta() && h.state().aj.modo == Modo::Tinta);
-    captura(&mut h, "gusto-probando");
-    t(&mut h, Key::Escape);
-    assert!(h.state().gusto.is_some() && h.state().pal() == Modo::Tinta.paleta(), "Esc deja de probarlo, sin cerrar");
-    toca(&mut h, "Papel");
-    toca(&mut h, "Usarlo");
     assert_eq!((h.state().aj.modo, guardado(d.path()).modo), (Modo::Papel, Modo::Papel));
-    // Tinta y Papel no se editan: se parte de ellos.
-    toca(&mut h, "Colores");
-    toca(&mut h, "Hacer mi tema");
-    assert_eq!(h.state().aj.aspecto.propio.map(|c| c.fondo), Some(Modo::Papel.paleta().fondo), "empieza con lo que se veía");
+    toca(&mut h, "Deshacer");
+    assert!(h.state().aj.modo == Modo::Tinta && h.state().pal() == Modo::Tinta.paleta());
+    toca(&mut h, "Papel");
+    // Lo avanzado está plegado. Tinta y Papel no se editan: al mover un color
+    // nace uno propio con lo que se veía.
+    assert!(h.query_by_label("Resalte").is_none());
+    toca(&mut h, "Cambiar los colores");
+    h.run_steps(8);
     captura(&mut h, "gusto-colores");
-    toca(&mut h, "Temas");
-    toca(&mut h, "Cianotipo");
-    // Otra vez el mismo también es aceptarlo.
+    // El último es el resalte.
+    h.get_all_by(|x| x.role() == egui::Role::TextInput && x.value().as_deref() == Some(crate::aspecto::hex(Modo::Papel.paleta().realce).as_str())).last().unwrap().focus();
+    h.run_steps(2);
+    tecla(&mut h, CTRL, Key::A);
+    escribe(&mut h, "#2040C0");
+    assert_eq!((h.state().aj.modo, h.state().aj.aspecto.propio.map(|c| c.fondo)), (Modo::Propio, Some(Modo::Papel.paleta().fondo)));
+    suelta_foco(&h.ctx);
+    toca(&mut h, "Cambiar los colores");
+    h.run_steps(8);
     toca(&mut h, "Cianotipo");
     toca(&mut h, "Mensajes");
+    captura(&mut h, "gusto-mensajes");
     toca(&mut h, "Compacta");
     toca(&mut h, "Rectos");
-    toca(&mut h, "Fondo");
+    toca(&mut h, "Fondos");
+    captura(&mut h, "gusto-fondos");
     toca(&mut h, "Rayas");
     let a = h.state().aj.aspecto.clone();
     assert_eq!((a.propio, a.densidad, a.globo, a.tapiz), (Some(MUESTRAS[4].1), Densidad::Compacta, Globo::Recto, Tapiz::Rayas));
@@ -941,48 +960,84 @@ fn temas_propios_solo_con_teclas() {
     };
     hasta_foco(&mut h, "Riso");
     t(&mut h, Key::Enter);
-    assert!(h.state().prueba.is_some() && h.state().aj.modo == Modo::Tinta);
-    t(&mut h, Key::Enter);
     assert_eq!((h.state().aj.modo, h.state().aj.aspecto.propio), (Modo::Propio, Some(MUESTRAS[5].1)));
     // Guardarlo con nombre, cambiarlo y volver a guardarlo.
-    toca(&mut h, "Temas");
-    let guarda = |h: &mut Banco, n: &str| {
-        h.get_by(|x| x.placeholder().is_some_and(|p| p == "Nombre" || p == "Mío")).focus();
+    toca(&mut h, "Tema");
+    toca(&mut h, "Cambiar los colores");
+    h.run_steps(8);
+    let pinta = |h: &mut Banco, de: &str, a: &str| {
+        h.get_by(|x| x.role() == egui::Role::TextInput && x.value().as_deref() == Some(de)).focus();
+        h.run_steps(2);
+        tecla(h, CTRL, Key::A);
+        escribe(h, a);
+        h.run_steps(3);
+    };
+    let nombra = |h: &mut Banco, pista: &str, n: &str| {
+        h.get_by(|x| x.placeholder().as_deref() == Some(pista)).focus();
         h.run_steps(2);
         escribe(h, n);
         t(h, Key::Enter);
         h.run_steps(3);
     };
-    guarda(&mut h, "Mío");
+    // Sin cambios no hay nada que guardar. De uno de fábrica sale uno propio,
+    // que ya trae un nombre sugerido.
+    assert!(h.query_by_label("Guardar").is_none());
+    pinta(&mut h, "#C4203A", "#208040");
+    assert!(h.query_by_label("Sin guardar").is_none() && h.query_by_label("Guardar como otro…").is_none());
+    captura(&mut h, "gusto-de-fabrica");
+    toca(&mut h, "Descartar");
+    assert!(h.state().aj.aspecto.propio == Some(MUESTRAS[5].1) && h.query_by_label("Guardar").is_none());
+    pinta(&mut h, "#C4203A", "#208040");
+    toca(&mut h, "Guardar");
+    assert_eq!(h.state().aj.temas.actual.as_deref(), Some("Riso 2"));
+    // Uno nuevo nace con lo que se ve, y ya es de la persona.
+    toca(&mut h, "Riso");
+    toca(&mut h, "Nuevo");
+    h.run_steps(8);
+    assert_eq!((h.state().aj.temas.actual.as_deref(), h.state().aj.aspecto.propio), (Some("Mi tema"), Some(MUESTRAS[5].1)));
+    captura(&mut h, "gusto-nuevo");
+    h.get_by_label("Cambiarle el nombre o borrarlo").focus();
+    h.run_steps(8);
+    t(&mut h, Key::Enter);
+    h.run_steps(8);
+    nombra(&mut h, "Mi tema", "Mío");
     assert_eq!(h.state().aj.temas.busca("Mío"), Some(MUESTRAS[5].1));
-    toca(&mut h, "Colores");
-    h.get_by(|x| x.role() == egui::Role::TextInput && x.value().as_deref() == Some("#C4203A")).focus();
-    h.run_steps(2);
-    tecla(&mut h, CTRL, Key::A);
-    escribe(&mut h, "#2040C0");
+    pinta(&mut h, "#C4203A", "#2040C0");
     assert_eq!(h.state().aj.aspecto.propio.map(|c| c.realce), Some(Color32::from_rgb(0x20, 0x40, 0xC0)));
     assert_eq!(h.state().aj.temas.busca("Mío"), Some(MUESTRAS[5].1), "el guardado no cambia solo");
-    toca(&mut h, "Temas");
     captura(&mut h, "gusto-mios");
     toca(&mut h, "Guardar");
     assert_eq!(h.state().aj.temas.busca("Mío"), h.state().aj.aspecto.propio);
-    guarda(&mut h, "Otro");
-    assert_eq!((h.state().aj.temas.lista.len(), h.state().aj.temas.actual.as_deref()), (2, Some("Otro")));
+    // O aparte: el de antes se queda como estaba, y ninguno se pisa.
+    pinta(&mut h, "#2040C0", "#208040");
+    toca(&mut h, "Guardar como otro…");
+    captura(&mut h, "gusto-otro");
+    escribe(&mut h, "Mío");
+    toca(&mut h, "Guardar");
+    assert_eq!(h.state().aj.temas.actual.as_deref(), Some("Mío"));
+    assert_eq!(h.state().aj.temas.busca("Mío").map(|c| c.realce), Some(Color32::from_rgb(0x20, 0x40, 0xC0)));
+    h.get_by(|x| x.role() == egui::Role::TextInput && x.value().as_deref() == Some("Mío")).focus();
+    h.run_steps(2);
+    tecla(&mut h, CTRL, Key::A);
+    escribe(&mut h, "Otro");
+    t(&mut h, Key::Enter);
+    h.run_steps(3);
+    assert_eq!((h.state().aj.temas.lista.len(), h.state().aj.temas.actual.as_deref()), (3, Some("Otro")));
+    assert_eq!(h.state().aj.temas.busca("Mío").map(|c| c.realce), Some(Color32::from_rgb(0x20, 0x40, 0xC0)));
+    assert!(h.query_by_label("Guardar").is_none());
     // Borrar no pregunta porque se deshace.
     h.get_by_label("Borrar «Otro»").focus();
     h.run_steps(3);
     captura(&mut h, "gusto-borrar");
     t(&mut h, Key::Enter);
-    assert_eq!(h.state().aj.temas.lista.len(), 1);
-    tecla(&mut h, CTRL, Key::Z);
     assert_eq!(h.state().aj.temas.lista.len(), 2);
+    tecla(&mut h, CTRL, Key::Z);
+    assert_eq!(h.state().aj.temas.lista.len(), 3);
     // Elegir otro y volver al suyo.
     toca(&mut h, "Tinta");
-    toca(&mut h, "Usarlo");
     toca(&mut h, "Mío");
-    toca(&mut h, "Usarlo");
     let a = guardado(d.path());
-    assert_eq!((a.modo, a.temas.actual.as_deref(), a.temas.lista.len()), (Modo::Propio, Some("Mío"), 2));
+    assert_eq!((a.modo, a.temas.actual.as_deref(), a.temas.lista.len()), (Modo::Propio, Some("Mío"), 3));
     // Una búsqueda sin nada lo dice.
     tecla(&mut h, CTRL, Key::Comma);
     tecla(&mut h, CTRL, Key::Comma);
@@ -995,7 +1050,7 @@ fn cada_chat_con_su_fondo() {
     let d = tempfile::tempdir().unwrap();
     let mut h = personaliza(d.path(), Modo::Papel);
     let c = h.ctx.clone();
-    toca(&mut h, "Fondo");
+    toca(&mut h, "Fondos");
     toca(&mut h, "Solo Proyecto final 🎬");
     toca(&mut h, "Rayas");
     hasta(&mut h, "queda en la base", |v| v.chats.iter().any(|c| c.jid == GRUPO && c.fondo.as_deref().is_some_and(|f| f.starts_with("rayas"))));
@@ -1006,13 +1061,13 @@ fn cada_chat_con_su_fondo() {
     let foto = h.state().fondo_ya().foto;
     assert!(d.path().join(&foto).is_file() && h.state().aj.aspecto.tapiz == Tapiz::Puntos);
     captura(&mut h, "gusto-fondo-chat");
-    // Sus colores, puestos a prueba.
+    // Sus colores, puestos.
     let v = crate::aspecto::de_imagen(&foto_prueba()).unwrap();
     h.state_mut().recibe_traido(&c, Traido::Colores(Ok(v.clone())));
     h.run_steps(4);
-    assert!(h.state().pal() == v[0].paleta() && h.state().aj.modo == Modo::Papel);
+    assert!(h.state().pal() == v[0].paleta() && h.state().aj.modo == Modo::Propio);
     captura(&mut h, "gusto-sacados");
-    toca(&mut h, "Volver");
+    toca(&mut h, "Deshacer");
     t(&mut h, Key::Escape);
     assert!(h.state().gusto.is_none() && h.state().pal() == Modo::Papel.paleta());
     assert!(d.path().join(&foto).is_file(), "la usa un chat: no se borra");
@@ -1021,13 +1076,18 @@ fn cada_chat_con_su_fondo() {
     assert_eq!(h.state().fondo_ya().tapiz, Tapiz::Puntos);
     con_chat(&mut h, GRUPO);
     assert_eq!(h.state().fondo_ya().foto, foto);
-    // Desde la paleta se llega directo; «Como los demás» lo quita y se deshace.
+    // Desde la paleta se va directo a elegir, y de ahí a los ajustes. «Como los
+    // demás» lo quita y se deshace.
     h.state_mut().pide(&c, Cosa::FondoChat);
     h.run_steps(4);
+    assert!(h.state().gusto.is_none() && h.state().galeria.is_some());
+    toca(&mut h, "Ajustar…");
+    assert!(h.state().gusto.as_ref().is_some_and(|g| g.solo_chat) && h.state().galeria.is_none());
     toca(&mut h, "Como los demás");
     assert_eq!(h.state().fondo_ya().tapiz, Tapiz::Puntos);
     tecla(&mut h, CTRL, Key::Z);
-    assert_eq!(h.state().fondo_ya().foto, foto);
+    // La lista de antes puede llegar todavía después de deshacer.
+    hasta(&mut h, "vuelve la foto", |v| v.fondo_ya().foto == foto);
     tecla(&mut h, CTRL | Modifiers::SHIFT, Key::Z);
     // Al cerrar, la foto que ya nadie usa se va.
     t(&mut h, Key::Escape);
@@ -1049,14 +1109,14 @@ fn foto_de_fondo_letra_y_tamanos() {
     assert_eq!(h.state().aj.aspecto.letra.as_deref(), Some("Shippori-ExtraBold"));
     let foto = d.path().join(&h.state().aj.aspecto.foto);
     assert!(foto.is_file() && d.path().join("letra.ttf").exists());
-    toca(&mut h, "Letra");
+    toca(&mut h, "Mensajes");
     captura(&mut h, "gusto-foto-letra");
     // Un archivo que no sirve no cambia nada y lo dice.
     h.state_mut().recibe_traido(&c, Traido::Foto(Err("no es una imagen".into())));
     assert_eq!(h.state().aj.aspecto.tapiz, Tapiz::Foto);
     // Agrandar todo, con su atajo y a la medida siguiente.
     let antes = h.ctx.content_rect().width();
-    h.state_mut().cierra_gusto(&c);
+    h.state_mut().cierra_gusto();
     h.state_mut().aj.aspecto = Aspecto { tam: 20.0, globo: Globo::Redondo, densidad: Densidad::Amplia, ..h.state().aj.aspecto.clone() };
     tecla(&mut h, CTRL, Key::Plus);
     assert_eq!(h.state().aj.aspecto.zoom, 110);
@@ -1068,11 +1128,11 @@ fn foto_de_fondo_letra_y_tamanos() {
     h.state_mut().abre_gusto();
     h.run_steps(3);
     toca(&mut h, "Más");
-    toca(&mut h, "Como venía…");
+    toca(&mut h, "Dejar todo como venía…");
     captura(&mut h, "gusto-fabrica");
     t(&mut h, Key::Escape);
     assert!(h.state().gusto.is_some() && h.state().aj.aspecto.tam == 20.0, "Esc solo cancela la pregunta");
-    toca(&mut h, "Como venía…");
+    toca(&mut h, "Dejar todo como venía…");
     toca(&mut h, "Dejar como venía");
     assert_eq!(h.state().aj.aspecto, Aspecto::default());
     assert!(!d.path().join("letra.ttf").exists());
@@ -1083,6 +1143,439 @@ fn foto_de_fondo_letra_y_tamanos() {
     tecla(&mut h, CTRL | Modifiers::SHIFT, Key::Z);
     t(&mut h, Key::Escape);
     assert!(!foto.exists() && !d.path().join("letra.ttf").exists(), "al cerrar no quedan copias");
+}
+
+#[test]
+fn idk_se_cambia_por_un_gif() {
+    if !crate::sonido::hay("ffmpeg") {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let mut h = personaliza(d.path(), Modo::Tinta);
+    let c = h.ctx.clone();
+    let dice = |h: &Banco, q: &str| h.output().shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(q)));
+    assert!(!dice(&h, "Elige un chat"));
+    // Con un chat abierto, la bienvenida se enseña mientras se cambia.
+    toca(&mut h, "Bienvenida");
+    assert!(dice(&h, "Elige un chat") && !h.state().charla.jid.is_empty());
+    captura(&mut h, "personaje-idk");
+    let gif = crate::imagenes::pruebas::gif(6);
+    h.state_mut().recibe_traido(&c, Traido::Figura(Ok(gif.clone())));
+    hasta(&mut h, "se ve el GIF", |v| v.adornos.len() == 1 && v.adornos.values().all(|a| a.se_ve()));
+    let a = guardado(d.path()).aspecto;
+    let figura = d.path().join(&a.figura);
+    assert!(a.personaje == Personaje::Propio && figura.is_file() && a.figura.ends_with(".gif"));
+    captura(&mut h, "personaje-gif");
+    // El saludo se ve mientras se escribe, y es un solo paso.
+    h.get_by(|x| x.placeholder() == Some("Elige un chat")).focus();
+    h.run_steps(2);
+    for l in ["¿Con ", "quién ", "hoy?"] {
+        escribe(&mut h, l);
+    }
+    assert!(dice(&h, "¿Con quién hoy?"));
+    toca(&mut h, "Fondos");
+    assert_eq!(guardado(d.path()).aspecto.saludo[0], "¿Con quién hoy?");
+    assert!(h.state().adornos.is_empty(), "sin verse, no gasta");
+    // El mismo GIF detrás de los mensajes y de la bienvenida.
+    h.state_mut().recibe_traido(&c, Traido::Foto(Ok(gif)));
+    hasta(&mut h, "se mueve detrás del chat", |v| v.adornos.len() == 1 && v.adornos.values().all(|a| a.se_ve()));
+    captura(&mut h, "gif-fondo-chat");
+    for _ in 0..3 {
+        h.state_mut().deshace(&c, false);
+    }
+    h.run_steps(3);
+    assert_eq!(h.state().aj.aspecto, Aspecto::default());
+    for _ in 0..3 {
+        h.state_mut().deshace(&c, true);
+    }
+    t(&mut h, Key::Escape);
+    h.state_mut().cierra_chat();
+    hasta(&mut h, "la bienvenida con todo", |v| v.adornos.len() == 1 && v.adornos.values().all(|a| a.se_ve()));
+    captura(&mut h, "bienvenida-propia");
+    assert!(figura.is_file(), "la usan el fondo y el personaje");
+    // Con otra ventana delante se queda quieto, y al volver sigue.
+    let delante = |h: &mut Banco, si: bool| {
+        let i = h.input_mut();
+        i.focused = si;
+        i.viewports.values_mut().for_each(|v| v.focused = Some(si));
+        h.run_steps(2);
+    };
+    let va = |v: &Ventana| v.adornos.values().next().and_then(|a| a.va());
+    hasta(&mut h, "avanza", |v| va(v).is_some_and(|t| t > 0.2));
+    delante(&mut h, false);
+    assert!(!h.state().foco);
+    let antes = va(h.state());
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(40));
+        h.step();
+    }
+    assert_eq!(va(h.state()), antes);
+    delante(&mut h, true);
+    hasta(&mut h, "sigue", |v| va(v) > antes);
+    // Bloqueada no se ve nada suyo, tampoco el GIF.
+    h.state_mut().cerrojo.pon("1234", Default::default(), Momento::ya()).unwrap();
+    h.state_mut().cerrojo.cierra();
+    h.run_steps(4);
+    assert!(h.state().cerrada() && h.state().adornos.is_empty() && !dice(&h, "hoy?"));
+}
+
+/// Como quien abre el programa de verdad, con dónde guardar.
+fn primera_vez(d: &std::path::Path, tam: [f32; 2], modo: Modo) -> Banco {
+    let archivo = d.join("ventana.json");
+    let mut h = tema::banco().with_size(tam).with_step_dt(0.05).build_eframe(move |cc| {
+        let mut aj = crate::ajustes::Ajustes::abre(Some(archivo));
+        (aj.modo, aj.avisar) = (modo, false);
+        Ventana::nueva(cc, Memoria::nueva(Motor::demo(), aj), Default::default())
+    });
+    hasta(&mut h, "llegan los chats", |v| !v.chats.is_empty());
+    h
+}
+
+#[test]
+fn una_version_nueva_se_ofrece_sin_insistir() {
+    use super::novedades::{Llega, Que};
+    use crate::actualiza::Version;
+    let d = tempfile::tempdir().unwrap();
+    let mut h = personaliza(d.path(), Modo::Tinta);
+    t(&mut h, Key::Escape);
+    let c = h.ctx.clone();
+    let nueva = Version::lee("9.8.7").unwrap();
+    let franja = |h: &Banco| h.query_by_label("Salió IDKChat 9.8.7").is_some();
+    // Lo que falla sin que nadie lo pidiera no molesta, y se intenta luego.
+    h.state_mut().recibe_novedad(&c, Llega::Mirada(Err("sin internet".into())));
+    h.run_steps(3);
+    assert!(h.state().novedades.que == Que::Nada && !h.state().tapado());
+    let falta = ahora() - h.state().aj.nuevas.mirado;
+    assert!((crate::actualiza::CADA - crate::actualiza::OTRA_VEZ..crate::actualiza::CADA).contains(&falta));
+    // Esta misma no es una novedad.
+    h.state_mut().recibe_novedad(&c, Llega::Mirada(Ok(Version::propia())));
+    h.run_steps(3);
+    assert!(h.state().version_nueva().is_none());
+    h.state_mut().pide(&c, Cosa::Actualizar);
+    h.run_steps(3);
+    assert!(h.state().novedades.que == Que::Buscando && h.query_by_label("Buscando…").is_some());
+    h.state_mut().recibe_novedad(&c, Llega::Mirada(Ok(Version::propia())));
+    h.run_steps(3);
+    assert!(h.query_by_label("Estás al día").is_some());
+    captura(&mut h, "version-al-dia");
+    // Pedido a mano, el fallo sí se dice.
+    t(&mut h, Key::Escape);
+    h.state_mut().pide(&c, Cosa::Actualizar);
+    h.state_mut().recibe_novedad(&c, Llega::Mirada(Err("sin internet".into())));
+    h.run_steps(3);
+    assert!(h.query_by_label("sin internet").is_some());
+    t(&mut h, Key::Escape);
+    assert!(!h.state().novedades.abierta);
+    // Una de verdad: una franja en la lista, y nada encima de la ventana.
+    h.state_mut().recibe_novedad(&c, Llega::Mirada(Ok(nueva)));
+    h.run_steps(3);
+    assert!(franja(&h) && !h.state().tapado() && guardado(d.path()).nuevas.hay == Some(nueva));
+    captura(&mut h, "version-franja");
+    toca(&mut h, "Salió IDKChat 9.8.7");
+    assert!(h.get_by_label("Abrir la página").is_focused(), "aunque se abrió con el ratón");
+    // Este programa no lo puso el instalador: no se ofrece cambiarlo.
+    assert!(h.query_by_label("Abrir la página").is_some() && h.query_by_label("Actualizar").is_none());
+    captura(&mut h, "version-pagina");
+    toca(&mut h, "Omitir esta");
+    assert!(!franja(&h) && !h.state().novedades.abierta && guardado(d.path()).nuevas.omite == Some(nueva));
+    // La siguiente sí se ofrece.
+    h.state_mut().recibe_novedad(&c, Llega::Mirada(Ok(Version::lee("9.9.0").unwrap())));
+    h.run_steps(3);
+    assert!(h.query_by_label("Salió IDKChat 9.9.0").is_some());
+    // Mientras se instala se puede seguir en lo suyo; al acabar no se cierra sola.
+    h.state_mut().novedades.que = Que::Poniendo(nueva);
+    h.state_mut().novedades.abierta = true;
+    h.run_steps(3);
+    captura(&mut h, "version-poniendo");
+    t(&mut h, Key::Escape);
+    h.state_mut().recibe_novedad(&c, Llega::Puesta(nueva, Ok(())));
+    h.run_steps(3);
+    assert!(!h.state().reabrir && h.query_by_label("IDKChat 9.8.7 está lista").is_some());
+    captura(&mut h, "version-lista");
+    toca(&mut h, "IDKChat 9.8.7 está lista");
+    assert!(h.state().reabrir && h.state().salir);
+    // Con el recuadro abierto, sí; y si falla, lo dice y sigue todo igual.
+    (h.state_mut().reabrir, h.state_mut().salir) = (false, false);
+    h.state_mut().recibe_novedad(&c, Llega::Puesta(nueva, Err("La descarga llegó dañada: no se instaló nada.".into())));
+    h.run_steps(3);
+    assert!(!h.state().salir && h.query_by_label("Probar otra vez").is_some());
+    captura(&mut h, "version-fallo");
+    h.state_mut().recibe_novedad(&c, Llega::Puesta(nueva, Ok(())));
+    assert!(h.state().reabrir && h.state().salir);
+}
+
+#[test]
+fn el_tutorial_sale_una_vez_y_se_repite_desde_la_paleta() {
+    let d = tempfile::tempdir().unwrap();
+    let mut h = primera_vez(d.path(), [1080.0, 720.0], Modo::Tinta);
+    assert_eq!(h.state().tutorial, Some(0));
+    // Lo que se escribe no se cuela a lo de abajo, ni hacer clic.
+    escribe(&mut h, "hola");
+    let pos = egui::pos2(150.0, 180.0);
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+    assert!(h.state().buscar.is_empty() && h.state().charla.jid.is_empty() && h.state().tutorial == Some(0));
+    t(&mut h, Key::Enter);
+    assert_eq!(h.state().tutorial, Some(1), "aunque el botón perdió el foco");
+    t(&mut h, Key::ArrowLeft);
+    // Enter lo recorre entero; las flechas van y vienen.
+    for i in 0..super::tutorial::PASOS {
+        assert_eq!(h.state().tutorial, Some(i));
+        captura(&mut h, &format!("tutorial-{i}"));
+        t(&mut h, Key::ArrowRight);
+        if i + 1 < super::tutorial::PASOS {
+            t(&mut h, Key::ArrowLeft);
+            assert_eq!(h.state().tutorial, Some(i));
+            t(&mut h, Key::Enter);
+        }
+    }
+    assert!(h.state().tutorial.is_none() && guardado(d.path()).tutorial);
+    // Las teclas vuelven a ser de la ventana.
+    tecla(&mut h, CTRL, Key::K);
+    assert!(h.state().comandos.is_some());
+    escribe(&mut h, "tutorial");
+    t(&mut h, Key::Enter);
+    assert!(h.state().tutorial == Some(0) && h.state().comandos.is_none());
+    // El tema se cambia ahí mismo.
+    for _ in 0..4 {
+        t(&mut h, Key::ArrowRight);
+    }
+    toca(&mut h, "Papel");
+    assert!(h.state().aj.modo == Modo::Papel && h.state().tutorial == Some(4));
+    captura(&mut h, "tutorial-papel");
+    t(&mut h, Key::Escape);
+    assert!(h.state().tutorial.is_none());
+    drop(h);
+    let h = primera_vez(d.path(), [1080.0, 720.0], Modo::Tinta);
+    assert!(h.state().tutorial.is_none(), "ya lo vio");
+}
+
+#[test]
+fn el_tutorial_en_una_ventana_angosta_y_saltado() {
+    let d = tempfile::tempdir().unwrap();
+    let mut h = primera_vez(d.path(), [420.0, 480.0], Modo::Papel);
+    for i in 0..4 {
+        captura(&mut h, &format!("tutorial-angosta-{i}"));
+        for b in ["Saltar", if i == 0 { "Empezar" } else { "Siguiente" }] {
+            let r = h.get_by_label(b).rect();
+            assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 480.0)).contains_rect(r), "{b} a la vista en el paso {i}: {r:?}");
+        }
+        toca(&mut h, if i == 0 { "Empezar" } else { "Siguiente" });
+    }
+    toca(&mut h, "Saltar");
+    assert!(h.state().tutorial.is_none() && guardado(d.path()).tutorial);
+}
+
+#[test]
+fn la_imagen_de_la_lista_se_guarda_chica() {
+    use crate::imagenes::{Clase, clase, entera};
+    let d = tempfile::tempdir().unwrap();
+    let r = |n: &str| d.path().join(n);
+    // Una vertical de 4K: 640 de ancho y todo su alto, para elegir qué se ve.
+    let mut v = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_fn(2160, 3840, |x, y| image::Rgb([(x / 9) as u8, (y / 16) as u8, 90])).write_to(&mut v, image::ImageFormat::Png).unwrap();
+    std::fs::write(r("alta.png"), v.into_inner()).unwrap();
+    let x = crate::aspecto::lee_franja(&r("alta.png")).unwrap();
+    assert_eq!(entera(&x).unwrap().dimensions(), (640, 1137));
+    assert!(x.len() < 150_000, "{}", x.len());
+    std::fs::write(r("nada.png"), b"nada").unwrap();
+    assert!(crate::aspecto::lee_franja(&r("nada.png")).is_err());
+    if !crate::sonido::hay("ffmpeg") {
+        return;
+    }
+    for (n, tipo) in [("largo.mp4", Clase::Video("mp4")), ("largo.gif", Clase::Gif)] {
+        let bien = std::process::Command::new("ffmpeg").args(["-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=s=960x541:r=25:d=13"]).arg(r(n)).status().unwrap();
+        assert!(bien.success());
+        let x = crate::aspecto::lee_franja(&r(n)).unwrap();
+        assert!(clase(&x) == tipo && x.len() * 3 < std::fs::metadata(r(n)).unwrap().len() as usize, "{n}: {}", x.len());
+        // Diez segundos, sin perder cuadros.
+        std::fs::write(r("chico"), &x).unwrap();
+        let v = crate::sonido::bucle(&r("chico"), 256, crate::imagenes::FRANJA, 0.5).unwrap();
+        assert!((98..=100).contains(&v.len()) && v.cuadro(0).width() == 256 && v.cuadro(0) != v.cuadro(50), "{n}: {}", v.len());
+        // De fondo o de personaje, lo mismo a su medida; y se repite.
+        for (figura, lado) in [(false, 960), (true, 640)] {
+            let x = crate::aspecto::lee_foto(&r(n), figura).unwrap();
+            assert_eq!(matches!(clase(&x), Clase::Gif), figura && tipo == Clase::Gif, "{n}");
+            std::fs::write(r("corto"), &x).unwrap();
+            let o = std::process::Command::new("ffmpeg").args(["-v", "error", "-nostdin", "-stream_loop", "1", "-i"]).arg(r("corto")).args(["-f", "framecrc", "-"]).output().unwrap();
+            let t = String::from_utf8_lossy(&o.stdout).into_owned();
+            let k = t.lines().filter(|l| !l.starts_with('#')).count();
+            assert!((396..=402).contains(&k) && t.contains(&format!("dimensions 0: {lado}x")), "{n} {figura}: {k}");
+        }
+    }
+    // Un GIF corto y chico se queda como está.
+    let g = crate::imagenes::pruebas::gif(6);
+    assert_eq!(crate::imagenes::mide_gif(&g), Some((600, 240)));
+    std::fs::write(r("ya.gif"), &g).unwrap();
+    assert_eq!(crate::aspecto::lee_foto(&r("ya.gif"), true).unwrap(), g);
+    // Lo transparente sigue siéndolo en la lista.
+    let v = crate::sonido::bucle(&r("ya.gif"), 256, crate::imagenes::FRANJA, 0.0).unwrap();
+    assert_eq!((v.len(), v.cuadro(0).pixels()[0].a()), (6, 0));
+}
+
+#[test]
+fn cada_chat_con_su_imagen_en_la_lista() {
+    if !crate::sonido::hay("ffmpeg") {
+        return;
+    }
+    for modo in [Modo::Tinta, Modo::Papel] {
+        let d = tempfile::tempdir().unwrap();
+        let mut h = personaliza(d.path(), modo);
+        let c = h.ctx.clone();
+        let bruno = "573000000001@s.whatsapp.net";
+        let de = |v: &Ventana, j: &str| crate::aspecto::DelChat::lee(v.chats.iter().find(|c| c.jid == j).and_then(|c| c.fondo.as_deref()));
+        // El grupo abierto ya tiene su propio fondo: uno no pisa al otro.
+        toca(&mut h, "Fondos");
+        toca(&mut h, "Solo Proyecto final 🎬");
+        toca(&mut h, "Rayas");
+        let rayas = de(h.state(), GRUPO).fondo;
+        assert!(rayas.is_some());
+        t(&mut h, Key::Escape);
+        // A otro, desde su menú y sin abrirlo.
+        let haz = h.state().entradas_chat(bruno).into_iter().find(|e| e.titulo == "Imagen en la lista…").expect("está en el menú").haz;
+        h.state_mut().haz_entrada(&c, haz);
+        h.run_steps(4);
+        // Va directo a elegir: sin panel, y sin abrir ese chat.
+        assert!(h.state().gusto.is_none() && h.state().galeria.is_some() && h.state().charla.jid == GRUPO);
+        assert!(h.query_by_label("Quitar la que tiene").is_none(), "todavía no tiene");
+        t(&mut h, Key::Escape);
+        h.state_mut().abre_franja(bruno.into());
+        h.run_steps(4);
+        let gif = crate::imagenes::pruebas::gif(6);
+        h.state_mut().recibe_traido(&c, Traido::Franja(bruno.into(), Ok(gif)));
+        hasta(&mut h, "queda en la base", |v| de(v, bruno).franja.is_some());
+        let f = de(h.state(), bruno).franja.unwrap();
+        assert!(f.foto.ends_with(".gif") && d.path().join(&f.foto).is_file() && de(h.state(), bruno).fondo.is_none());
+        hasta(&mut h, "se mueve", |v| v.imagenes.franjas().contains(&6));
+        assert!(h.state().adornos.is_empty(), "sin un proceso por cada una");
+        captura(&mut h, &format!("lista-gif-{modo:?}"));
+        h.get_all_by_label("+").last().unwrap().click();
+        h.run_steps(4);
+        hasta(&mut h, "se corre", |v| de(v, bruno).franja.is_some_and(|f| f.alto == 60));
+        // Y al abierto, con una foto.
+        h.state_mut().abre_franja(GRUPO.into());
+        h.state_mut().recibe_traido(&c, Traido::Franja(GRUPO.into(), Ok(foto_prueba())));
+        hasta(&mut h, "las dos", |v| de(v, GRUPO).franja.is_some() && v.imagenes.franjas().contains(&1));
+        assert_eq!(de(h.state(), GRUPO).fondo, rayas);
+        // Lo más difícil de leer: blanco en el oscuro, negro en el claro.
+        let liso = image::DynamicImage::from(image::RgbImage::from_pixel(600, 300, image::Rgb([if modo == Modo::Tinta { 255 } else { 0 }; 3])));
+        let mut png = std::io::Cursor::new(vec![]);
+        liso.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let otros: Vec<String> = h.state().chats.iter().filter(|c| c.jid != bruno && c.jid != GRUPO && !c.archivado).map(|c| c.jid.clone()).take(2).collect();
+        h.state_mut().recibe_traido(&c, Traido::Franja(otros[0].clone(), Ok(crate::imagenes::para_fondo(png.get_ref()).unwrap())));
+        h.state_mut().recibe_traido(&c, Traido::Franja(otros[1].clone(), Ok(foto_prueba())));
+        hasta(&mut h, "todas", |v| v.imagenes.franjas().len() >= 4);
+        captura(&mut h, &format!("lista-varias-{modo:?}"));
+        // Quitarla no toca el fondo, y se puede deshacer.
+        toca(&mut h, "Quitar");
+        assert!(de(h.state(), GRUPO) == crate::aspecto::DelChat { fondo: rayas.clone(), franja: None });
+        h.state_mut().deshace(&c, false);
+        hasta(&mut h, "vuelve", |v| de(v, GRUPO).franja.is_some());
+        // Cerrar el panel no borra lo que un chat usa.
+        t(&mut h, Key::Escape);
+        assert!(h.state().gusto.is_none() && d.path().join(&f.foto).is_file());
+    }
+}
+
+#[test]
+fn del_menu_del_chat_a_la_imagen_puesta() {
+    let d = tempfile::tempdir().unwrap();
+    let fondos = d.path().join("fondos");
+    std::fs::create_dir(&fondos).unwrap();
+    std::fs::write(fondos.join("Cielo.jpg"), foto_prueba()).unwrap();
+    let mut h = personaliza(d.path(), Modo::Papel);
+    t(&mut h, Key::Escape);
+    h.state_mut().aj.fondos.carpeta = Some(fondos.clone());
+    let c = h.ctx.clone();
+    let bruno = "573000000001@s.whatsapp.net";
+    let de = |v: &Ventana| crate::aspecto::DelChat::lee(v.chats.iter().find(|c| c.jid == bruno).and_then(|c| c.fondo.as_deref()));
+    let menu = |h: &mut Banco, que: &str| {
+        let haz = h.state().entradas_chat(bruno).into_iter().find(|e| e.titulo == que).expect("está en el menú").haz;
+        h.state_mut().haz_entrada(&c, haz);
+        hasta(h, "la carpeta", |v| v.galeria.is_some());
+        for _ in 0..200 {
+            if h.query_by_label("Cielo").is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            h.run_steps(1);
+        }
+        panic!("no salen las fotos de la carpeta");
+    };
+    // Un toque y queda, sin panel ni confirmar. Las dos no se pisan.
+    menu(&mut h, "Imagen en la lista…");
+    captura(&mut h, "directo-lista");
+    toca(&mut h, "Cielo");
+    hasta(&mut h, "en la lista", |v| de(v).franja.is_some() && v.galeria.is_none());
+    menu(&mut h, "Fondo del chat…");
+    toca(&mut h, "Cielo");
+    hasta(&mut h, "de fondo", |v| de(v).fondo.is_some() && v.galeria.is_none());
+    let x = de(h.state());
+    assert!(x.franja.is_some() && h.state().gusto.is_none() && h.state().charla.jid == GRUPO);
+    let (franja, fondo) = (d.path().join(x.franja.unwrap().foto), d.path().join(x.fondo.unwrap().foto));
+    assert!(franja.is_file() && fondo.is_file());
+    // Quitar una borra solo su copia; la de la carpeta ni se toca.
+    menu(&mut h, "Imagen en la lista…");
+    captura(&mut h, "directo-puesta");
+    toca(&mut h, "Quitar la que tiene");
+    hasta(&mut h, "sin ella", |v| de(v).franja.is_none() && v.galeria.is_none());
+    assert!(!franja.exists() && fondo.is_file() && fondos.join("Cielo.jpg").is_file() && de(h.state()).fondo.is_some());
+    // Ajustar el de otro chat lo abre, para verlo mientras tanto.
+    menu(&mut h, "Fondo del chat…");
+    toca(&mut h, "Ajustar…");
+    h.run_steps(4);
+    assert!(h.state().charla.jid == bruno && h.state().gusto.as_ref().is_some_and(|g| g.solo_chat));
+    captura(&mut h, "directo-ajustar");
+}
+
+#[test]
+fn nadie_en_la_bienvenida_y_ventana_baja() {
+    let mut h = abre([760.0, 430.0], Modo::Papel);
+    h.state_mut().aj.aspecto.figura_tam = 150;
+    h.state_mut().aj.aspecto.saludo = ["Un título bastante largo que no cabe en una sola línea".into(), String::new()];
+    captura(&mut h, "bienvenida-baja");
+    h.state_mut().aj.aspecto.personaje = Personaje::Nadie;
+    h.run_steps(3);
+    captura(&mut h, "bienvenida-nadie");
+}
+
+#[test]
+fn la_musica_se_pone_y_se_calla_sola() {
+    let d = tempfile::tempdir().unwrap();
+    let mut h = personaliza(d.path(), Modo::Papel);
+    let c = h.ctx.clone();
+    // Sin canción, el atajo lleva a elegirla.
+    h.state_mut().pide(&c, Cosa::Musica);
+    h.run_steps(4);
+    h.get_by_label("Elegir una canción…");
+    captura(&mut h, "musica-sin");
+    h.state_mut().recibe_traido(&c, Traido::Cancion("/música/Mi canción favorita.mp3".into()));
+    h.run_steps(4);
+    captura(&mut h, "musica-con");
+    let m = guardado(d.path()).musica;
+    assert!(m.si && m.volumen == 40 && h.state().toca_musica());
+    toca(&mut h, "Solo con la ventana delante");
+    let v = h.state_mut();
+    v.foco = false;
+    assert!(!v.toca_musica());
+    v.aj.musica.delante = false;
+    assert!(v.toca_musica());
+    v.foco = true;
+    // El aspecto que se lleva a otro equipo no dice qué se oye ni dónde está.
+    assert!(!v.paquete().escribe().contains("favorita"));
+    toca(&mut h, "Pausar");
+    assert!(!h.state().toca_musica() && !guardado(d.path()).musica.si);
+    h.state_mut().pide(&c, Cosa::Musica);
+    assert!(h.state().toca_musica());
+    h.state_mut().cerrojo.pon("1234", Default::default(), Momento::ya()).unwrap();
+    h.state_mut().cerrojo.cierra();
+    assert!(!h.state().toca_musica(), "bloqueada, en silencio");
+    // Quitarla no la borra del equipo, solo la olvida.
+    h.state_mut().aj.musica.ruta = None;
+    assert!(!h.state().toca_musica());
 }
 
 #[test]
@@ -1447,4 +1940,671 @@ fn recibos_invitaciones_y_vistas_de_enlaces() {
         t(&mut h, Key::Enter);
         hasta(&mut h, "se abre el grupo", |v| v.charla.jid == "1200000000000014@g.us");
     }
+}
+
+/// Un video corto pero que pesa más de lo que se puede enviar.
+fn pesado(d: &std::path::Path, n: &str) -> Option<PathBuf> {
+    let r = d.join(n);
+    let args = ["-v", "quiet", "-nostdin", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"];
+    std::process::Command::new("ffmpeg").args(args).arg(&r).status().is_ok_and(|s| s.success()).then_some(())?;
+    // Relleno sin escribir de verdad: en disco no ocupa.
+    std::fs::OpenOptions::new().write(true).open(&r).unwrap().set_len(idkchat_motor::TOPE_ARCHIVO + 1).unwrap();
+    Some(r)
+}
+
+#[test]
+fn lo_que_pesa_demasiado_se_comprime() {
+    let d = tempfile::tempdir().unwrap();
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, MORA);
+    // Un .zip no se puede achicar, pero tampoco se pierde lo escrito.
+    let zip = d.path().join("todo.zip");
+    std::fs::File::create(&zip).unwrap().set_len(idkchat_motor::TOPE_ARCHIVO + 1).unwrap();
+    h.state_mut().adjunta(vec![zip]);
+    escribe(&mut h, "mira");
+    captura(&mut h, "pesado-zip");
+    t(&mut h, Key::Enter);
+    assert!(h.state().adjuntos.len() == 1 && h.state().texto == "mira");
+    t(&mut h, Key::Escape);
+
+    let Some(a) = pesado(d.path(), "clase.mp4") else { return };
+    let b = pesado(d.path(), "fiesta.mp4").unwrap();
+    h.state_mut().adjunta(vec![a.clone()]);
+    h.run_steps(2);
+    captura(&mut h, "pesado-uno");
+    t(&mut h, Key::Enter);
+    assert_eq!(h.state().adjuntos, [a.clone()], "no se envía así");
+    toca(&mut h, "Comprimir a 64 MB");
+    hasta(&mut h, "se comprime", |v| v.comprimiendo.is_empty());
+    let liviano = h.state().adjuntos[0].clone();
+    assert!(liviano != a && a.exists() && std::fs::metadata(&liviano).unwrap().len() < idkchat_motor::TOPE_ARCHIVO);
+    captura(&mut h, "pesado-listo");
+    // Quitarlo borra el comprimido, nunca el original.
+    h.state_mut().adjuntos.clear();
+    h.run_steps(2);
+    assert!(!liviano.exists() && a.exists());
+
+    // Varios, con el teclado; el que se quita deja de comprimirse.
+    h.state_mut().adjunta(vec![a.clone(), b.clone()]);
+    h.run_steps(2);
+    captura(&mut h, "pesado-varios");
+    tecla(&mut h, CTRL | Modifiers::SHIFT, Key::O);
+    h.state_mut().adjuntos.retain(|r| *r != b);
+    hasta(&mut h, "queda uno", |v| v.comprimiendo.is_empty());
+    let liviano = h.state().adjuntos[0].clone();
+    assert!(h.state().adjuntos.len() == 1 && liviano != a);
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "se envía", |v| v.adjuntos.is_empty() && v.charla.filas.iter().any(|f| f.m.texto == "mira"));
+    h.run_steps(2);
+    assert!(liviano.exists(), "enviado, es del mensaje");
+}
+
+/// Contesta esa imagen a quien pregunte, en este equipo.
+fn sitio_de_mentira() -> String {
+    use std::io::{Read, Write};
+    let oye = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = format!("http://{}", oye.local_addr().unwrap());
+    let d = foto_prueba();
+    std::thread::spawn(move || {
+        for s in oye.incoming().flatten() {
+            let mut s = s;
+            let _ = s.read(&mut [0; 4096]);
+            let _ = s.write_all(&[format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", d.len()).as_bytes(), &d].concat());
+        }
+    });
+    a
+}
+
+#[test]
+fn la_galeria_de_una_carpeta() {
+    let d = tempfile::tempdir().unwrap();
+    let mias = d.path().join("Mis fondos");
+    std::fs::create_dir(&mias).unwrap();
+    for i in 0..40 {
+        std::fs::write(mias.join(format!("Playa {i}.jpg")), foto_prueba()).unwrap();
+    }
+    std::fs::write(mias.join("Lluvia.gif"), crate::imagenes::pruebas::gif(6)).unwrap();
+    std::fs::write(mias.join("Dañada.png"), b"nada").unwrap();
+    std::fs::write(mias.join("cuentas.txt"), b"nada").unwrap();
+    for modo in [Modo::Tinta, Modo::Papel] {
+        let mut h = personaliza(d.path(), modo);
+        let c = h.ctx.clone();
+        toca(&mut h, "Fondos");
+        toca(&mut h, "Elegir una imagen…");
+        hasta(&mut h, "sin carpeta todavía", |v| v.galeria.is_some());
+        h.run_steps(4);
+        captura(&mut h, &format!("galeria-vacia-{modo:?}"));
+        // La que se elige se recuerda.
+        h.state_mut().recibe_traido(&c, Traido::Carpeta(mias.clone()));
+        assert_eq!(guardado(d.path()).fondos.carpeta.as_ref(), Some(&mias));
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(10));
+            h.step();
+            if h.query_by_label("Dañada").is_some() {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        h.run_steps(4);
+        captura(&mut h, &format!("galeria-carpeta-{modo:?}"));
+        assert!(h.query_by_label("cuentas").is_none());
+        // Por nombre, sin importar tildes, y por si se mueven.
+        escribe(&mut h, "danada");
+        h.run_steps(3);
+        assert!(h.query_by_label("Dañada").is_some() && h.query_by_label("Lluvia").is_none());
+        // Lo que no se puede leer lo dice, y la galería sigue ahí.
+        toca(&mut h, "Dañada");
+        toca(&mut h, "Usar");
+        hasta(&mut h, "se sabe que no", |v| v.trayendo.is_none());
+        h.run_steps(3);
+        assert!(h.state().galeria.is_some() && h.state().aj.aspecto.tapiz == Tapiz::Puntos);
+        captura(&mut h, &format!("galeria-danada-{modo:?}"));
+        h.get_by(|x| x.role() == egui::Role::TextInput && x.value().as_deref() == Some("danada")).focus();
+        h.run_steps(2);
+        tecla(&mut h, CTRL, Key::A);
+        t(&mut h, Key::Backspace);
+        // Tocarlo dos veces es ponerlo, y la galería se cierra sola.
+        toca(&mut h, "Fotos");
+        assert!(h.query_by_label("Lluvia").is_none());
+        let una = (0..40).map(|i| format!("Playa {i}")).filter_map(|n| Some((h.query_by_label(&n)?.rect().top() as i32, n))).min().unwrap().1;
+        toca(&mut h, &una);
+        captura(&mut h, &format!("galeria-elegida-{modo:?}"));
+        // Su nombre también sale abajo.
+        h.get_all_by_label(&una).next().unwrap().click();
+        hasta(&mut h, "queda puesta", |v| v.galeria.is_none());
+        let a = guardado(d.path()).aspecto;
+        assert!(a.tapiz == Tapiz::Foto && d.path().join(&a.foto).is_file() && h.state().gusto.is_some());
+        assert!(mias.join(format!("{una}.jpg")).is_file(), "la suya no se mueve");
+        // Esc cierra la galería y no el panel.
+        toca(&mut h, "Elegir otro…");
+        assert!(h.state().galeria.is_some());
+        t(&mut h, Key::Escape);
+        assert!(h.state().galeria.is_none() && h.state().gusto.is_some());
+        // Bloquear se lleva también la galería.
+        h.state_mut().pide(&c, Cosa::Galeria);
+        h.run_steps(2);
+        assert!(h.state().galeria.is_some());
+        h.state_mut().cierra_gusto();
+        assert!(h.state().galeria.is_none());
+        let _ = std::fs::remove_file(d.path().join("ventana.json"));
+    }
+}
+
+#[test]
+fn la_galeria_de_internet() {
+    use super::galeria::Llega;
+    use crate::nebula::{Hallado, Sitio};
+    let d = tempfile::tempdir().unwrap();
+    let sitio = sitio_de_mentira();
+    let uno = |i: usize| Hallado {
+        sitio: Sitio::Wallhaven,
+        id: format!("whx{i}"),
+        titulo: format!("bosque {i}"),
+        autor: String::new(),
+        medida: (2560, 1440),
+        mini: format!("{sitio}/{i}.jpg"),
+        url: format!("{sitio}/{i}.jpg"),
+        pagina: "https://wallhaven.cc/w/x".into(),
+        se_mueve: false,
+    };
+    for (k, tam) in [[1080.0, 860.0], [560.0, 640.0]].into_iter().enumerate() {
+        let mut h = abre(tam, if k == 0 { Modo::Tinta } else { Modo::Papel });
+        h.state_mut().aj.carpeta = Some(d.path().into());
+        h.state_mut().aj.fondos.carpeta = Some(d.path().join("fondos"));
+        let c = h.ctx.clone();
+        h.state_mut().pide(&c, Cosa::Galeria);
+        h.run_steps(4);
+        assert!(!h.state().galeria.as_ref().unwrap().buscando, "sin pedirlo no se sale a internet");
+        toca(&mut h, "Buscar en internet");
+        assert!(h.state().galeria.as_ref().unwrap().buscando);
+        // Lo de una búsqueda anterior ya no cuenta.
+        let turno = h.state().galeria.as_ref().unwrap().turno;
+        h.state_mut().recibe_fondos(&c, Llega::Hallados(turno - 1, Ok((vec![uno(99)], false))));
+        h.run_steps(2);
+        assert!(h.query_by_label("bosque 99").is_none());
+        h.state_mut().recibe_fondos(&c, Llega::Hallados(turno, Ok(((0..24).map(uno).collect(), true))));
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(15));
+            h.step();
+        }
+        captura(&mut h, &format!("galeria-internet-{k}"));
+        toca(&mut h, "bosque 1");
+        toca(&mut h, "Usar");
+        h.run_steps(2);
+        captura(&mut h, &format!("galeria-bajando-{k}"));
+        assert!(h.query_by_label("Bajando… 0 %").is_some());
+        // Un fallo se dice y deja probar otra vez.
+        h.state_mut().recibe_fondos(&c, Llega::Bajado(uno(1), true, Err("la descarga se cortó".into())));
+        h.run_steps(2);
+        assert!(h.query_by_label_contains("la descarga se cortó").is_some());
+        // Bajado de verdad, de este mismo equipo: queda en la carpeta y puesto.
+        let r = crate::nebula::baja(&uno(1), &d.path().join("fondos"), &Default::default(), || {}).unwrap();
+        h.state_mut().recibe_fondos(&c, Llega::Bajado(uno(1), true, Ok(r.clone())));
+        hasta(&mut h, "queda puesto", |v| v.galeria.is_none());
+        assert!(r.is_file() && h.state().aj.aspecto.tapiz == Tapiz::Foto);
+        // Los videos piden una clave, y sin ella no se pregunta nada.
+        h.state_mut().pide(&c, Cosa::Galeria);
+        h.run_steps(3);
+        toca(&mut h, "Buscar en internet");
+        toca(&mut h, "Videos");
+        assert!(h.query_by_label("Usar esta clave").is_some() && !h.state().galeria.as_ref().unwrap().buscando);
+        captura(&mut h, &format!("galeria-clave-{k}"));
+    }
+}
+
+#[test]
+fn el_menu_agrupado() {
+    for (k, tam) in [[1080.0, 720.0], [420.0, 600.0]].into_iter().enumerate() {
+        let mut h = abre(tam, if k == 0 { Modo::Tinta } else { Modo::Papel });
+        let boton = |h: &Banco| h.state().partes.menu.unwrap().center();
+        let clic = |h: &mut Banco, p: egui::Pos2| {
+            for si in [true, false] {
+                h.input_mut().events.push(egui::Event::PointerMoved(p));
+                h.input_mut().events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: si, modifiers: Modifiers::NONE });
+                h.step();
+            }
+            h.run_steps(4);
+        };
+        for g in ["Mensajes", "Notificaciones", "Seguridad y arranque", "Ayuda"] {
+            if egui::Popup::is_any_open(&h.ctx) {
+                // En una ventana angosta un grupo tapa a los demás.
+                t(&mut h, Key::Escape);
+                h.run_steps(3);
+            }
+            let p = boton(&h);
+            clic(&mut h, p);
+            captura(&mut h, &format!("menu-{k}"));
+            let p = h.get_all_by_label_contains(g).last().unwrap().rect().center();
+            clic(&mut h, p);
+            captura(&mut h, &format!("menu-{k}-{}", &g[..5]));
+        }
+        let p = h.get_by_label("Tutorial").rect().center();
+        clic(&mut h, p);
+        assert!(h.state().tutorial == Some(0) && !egui::Popup::is_any_open(&h.ctx), "elegir cierra todo el menú");
+    }
+}
+
+#[test]
+fn un_sticker_con_sonido_se_oye_se_guarda_y_se_manda() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, MORA);
+    if !h.state().charla.filas.iter().any(|f| f.m.suena()) {
+        return; // Sin FFmpeg la demostración no lo trae.
+    }
+    elige(&mut h, |m| m.suena());
+    let suena = |h: &Banco| h.state().audio.as_ref().is_some_and(|a| a.sonando());
+    assert!(!suena(&h), "no suena solo");
+    captura(&mut h, "sticker-callado");
+    // Con el ratón: un toque suena y otro lo calla.
+    h.get_by_label("Oír el sticker").click();
+    h.run_steps(3);
+    assert!(suena(&h));
+    captura(&mut h, "sticker-suena");
+    h.get_by_label("Callar el sticker").click();
+    h.run_steps(3);
+    assert!(h.state().audio.is_none());
+    // Con el teclado, igual.
+    elige(&mut h, |m| m.suena());
+    t(&mut h, Key::Enter);
+    assert!(suena(&h));
+    t(&mut h, Key::Enter);
+    assert!(h.state().audio.is_none());
+    // Guardado y mandado sigue sonando.
+    let m = h.state().charla.filas.iter().find(|f| f.m.suena()).unwrap().m.clone();
+    let ruta = m.archivo.clone().unwrap();
+    h.state().motor.manda(Orden::GuardarSticker { chat: m.chat.clone(), id: m.id.clone() });
+    hasta(&mut h, "se guarda", |v| v.selector.stickers.contains(&ruta));
+    h.state_mut().charla.elegido = None;
+    tecla(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::E);
+    captura(&mut h, "sticker-panel");
+    t(&mut h, Key::Escape);
+    h.state().motor.manda(Orden::Sticker { chat: m.chat.clone(), ruta: ruta.clone(), cita: None });
+    hasta(&mut h, "sale con su sonido", |v| v.charla.filas.iter().any(|f| f.m.mio && f.m.suena() && f.m.que_suena().is_some()));
+    // Si el sonido falta, se pide otra vez y se dice que no llegó.
+    let sonido = idkchat_motor::sonido_de(&ruta);
+    std::fs::remove_file(&sonido).unwrap();
+    h.state_mut().oye(&m);
+    hasta(&mut h, "se dice que no llegó", |v| v.bajando.is_empty() && v.audio.is_none() && v.abrir_luego.is_empty());
+}
+
+#[test]
+fn los_grupos_de_la_comunidad_salen_por_la_derecha() {
+    use egui_kittest::kittest::Queryable;
+    const MASCOTAS: &str = "1200000000000012@g.us";
+    for modo in [Modo::Tinta, Modo::Papel] {
+        let d = tempfile::tempdir().unwrap();
+        let mut h = personaliza(d.path(), modo);
+        let c = h.ctx.clone();
+        t(&mut h, Key::Escape);
+        // Un chat cualquiera no lleva el botón.
+        con_chat(&mut h, MORA);
+        assert!(h.query_by_label("Grupos de la comunidad").is_none());
+        tecla(&mut h, CTRL, Key::G);
+        assert!(h.state().comunidad.is_none());
+        h.state_mut().avisos.clear();
+        // En «Grupos» se ve también en la lista.
+        tecla(&mut h, CTRL, Key::Num3);
+        con_chat(&mut h, MASCOTAS);
+        // La imagen que tiene en la lista es la misma en el panel.
+        h.state_mut().recibe_traido(&c, Traido::Franja(MASCOTAS.into(), Ok(foto_prueba())));
+        hasta(&mut h, "carga la imagen", |v| v.imagenes.franjas().len() == 1);
+        captura(&mut h, &format!("comunidad-boton-{modo:?}").to_lowercase());
+        h.get_by_label("Grupos de la comunidad").click();
+        hasta(&mut h, "se abre", |v| v.comunidad.is_some());
+        std::thread::sleep(Duration::from_millis(200));
+        h.run_steps(4);
+        captura(&mut h, &format!("comunidad-abierta-{modo:?}").to_lowercase());
+        let v = h.state();
+        let nombres: Vec<&str> = v.grupos_de("1200000000000010@g.us").iter().map(|i| v.chats[*i].nombre.as_str()).collect();
+        assert_eq!(nombres, ["Avisos de Vecinos del 14", "Mascotas del edificio", "Parqueaderos"]);
+        assert_eq!(v.imagenes.franjas().len(), 1, "no se carga dos veces");
+        // Esc lo guarda y el chat sigue abierto.
+        t(&mut h, Key::Escape);
+        hasta(&mut h, "se guarda", |v| v.comunidad.is_none());
+        assert_eq!(h.state().charla.jid, MASCOTAS);
+        // Con el teclado se va a otro.
+        tecla(&mut h, CTRL, Key::G);
+        assert!(h.state().comunidad.is_some());
+        t(&mut h, Key::ArrowDown);
+        t(&mut h, Key::Enter);
+        assert!(h.state().charla.jid == "1200000000000013@g.us" && h.state().comunidad.is_none());
+        // Y tocando lo de atrás también se cierra.
+        hasta(&mut h, "carga el otro", |v| !v.charla.filas.is_empty());
+        tecla(&mut h, CTRL, Key::G);
+        std::thread::sleep(Duration::from_millis(200));
+        h.run_steps(3);
+        let pos = pos2(480.0, 400.0);
+        h.event(egui::Event::PointerMoved(pos));
+        h.run_steps(2);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.run_steps(2);
+        }
+        hasta(&mut h, "se cierra", |v| v.comunidad.is_none());
+    }
+    // Donde solo cabe una cosa, ocupa lo que necesita.
+    let mut h = abre([420.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, MASCOTAS);
+    tecla(&mut h, CTRL, Key::G);
+    std::thread::sleep(Duration::from_millis(200));
+    h.run_steps(4);
+    captura(&mut h, "comunidad-angosta");
+    assert!(h.state().comunidad.is_some());
+}
+
+#[test]
+fn todo_entra_suave_y_luego_se_queda_quieto() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    // Uno sin GIF: esos sí se mueven siempre.
+    con_chat(&mut h, GRUPO);
+    h.state_mut().avisos.clear();
+    let quieta = |h: &mut Banco, que: &str| {
+        // Medio segundo basta para que todo termine.
+        h.run_steps(12);
+        // Un aviso suelto del motor también pide un cuadro, y puede caer justo
+        // aquí. Lo que se anima sin parar no se calma por más que se espere.
+        let mut pide = Duration::ZERO;
+        for _ in 0..30 {
+            h.step();
+            pide = h.output().viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
+            if pide > Duration::from_millis(50) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pide > Duration::from_millis(50), "sigue dibujando sin motivo: {que}, {pide:?}, {:?}", h.ctx.repaint_causes());
+        assert_eq!(crate::suave::cuantas_se_van(&h.ctx), 0, "{que}");
+    };
+    quieta(&mut h, "el chat abierto");
+    // La paleta entra, se queda, y al cerrarla se desvanece.
+    h.key_press_modifiers(CTRL, Key::K);
+    h.run_steps(2);
+    captura_ya(&mut h, "suave-entra");
+    quieta(&mut h, "la paleta");
+    // En un solo cuadro, para mirar el siguiente: ahí ya no está, pero se ve irse.
+    h.input_mut().events.push(egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+    assert!(h.state().comandos.is_none());
+    h.run_steps(2);
+    assert_eq!(crate::suave::cuantas_se_van(&h.ctx), 1);
+    captura_ya(&mut h, "suave-sale");
+    quieta(&mut h, "la paleta cerrada");
+    // Lo que llega abajo empuja, y termina en su sitio.
+    let n = h.state().charla.filas.len();
+    h.state_mut().foco = true;
+    let m = Mensaje { chat: GRUPO.into(), id: "NUEVO".into(), autor: MORA.into(), hora: super::ahora(), texto: "Ya salí para allá".into(), ..Default::default() };
+    h.state_mut().mensaje(m);
+    assert_eq!(h.state().charla.filas.len(), n + 1);
+    assert_eq!(h.state().charla.llega.as_deref(), Some("NUEVO"));
+    h.step();
+    captura_ya(&mut h, "suave-llega");
+    assert!(h.state().charla.empuja.is_some_and(|e| e.1 > 20.0));
+    quieta(&mut h, "un mensaje nuevo");
+    assert!(h.state().charla.empuja.is_none() && h.state().charla.abajo);
+    // Al bloquear no queda nada de lo que se veía.
+    h.key_press_modifiers(CTRL, Key::K);
+    h.run_steps(4);
+    crate::suave::olvida(&h.ctx);
+    h.state_mut().comandos = None;
+    h.step();
+    assert_eq!(crate::suave::cuantas_se_van(&h.ctx), 0);
+}
+
+fn ultimo(v: &Ventana) -> &Mensaje {
+    &v.charla.filas.iter().rev().find(|f| f.m.mio).unwrap().m
+}
+fn manda(h: &mut Banco, c: &str) {
+    escribe(h, c);
+    t(h, Key::Enter);
+}
+
+#[test]
+fn los_comandos_con_punto_los_hace_la_ventana() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, GRUPO);
+    hasta(&mut h, "se sabe quién está", |v| v.grupos.contains_key(GRUPO) && v.miembros.contains_key(GRUPO));
+    h.state_mut().avisos.clear();
+    escribe(&mut h, ".");
+    captura(&mut h, "puntos-lista");
+    t(&mut h, Key::ArrowDown);
+    t(&mut h, Key::Enter);
+    assert_eq!(h.state().texto, ".todos ", "le falta el texto: se completa");
+    manda(&mut h, "hola a todos");
+    hasta(&mut h, "avisa a todos", |v| ultimo(v).texto == "hola a todos");
+    assert!(ultimo(h.state()).a_todos && ultimo(h.state()).nombra.is_empty() && h.state().texto.is_empty());
+    manda(&mut h, "@todos vengan");
+    hasta(&mut h, "también con arroba", |v| ultimo(v).texto == "vengan" && ultimo(v).a_todos);
+    // Sin nada que decir, no se envía y no se borra.
+    let n = h.state().charla.filas.iter().filter(|f| f.m.mio).count();
+    manda(&mut h, ".todos");
+    assert!(h.state().texto == ".todos" && h.state().avisos.last().unwrap().0.starts_with("Escribe qué"));
+    // Respondiendo, repite lo que se responde.
+    let m = h.state().charla.filas.iter().find(|f| f.m.texto.starts_with("Dale")).unwrap().m.clone();
+    h.state_mut().cita = Some(m.clone());
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "lo repite", |v| ultimo(v).texto == m.texto && ultimo(v).a_todos);
+    assert!(h.state().cita.is_none() && h.state().charla.filas.iter().filter(|f| f.m.mio).count() == n + 1);
+    // Para el bot: con dos puntos, o apagándolos en ese chat.
+    manda(&mut h, "..todos hey");
+    hasta(&mut h, "sale tal cual", |v| ultimo(v).texto == ".todos hey" && !ultimo(v).a_todos);
+    h.state_mut().alterna_puntos(GRUPO.into());
+    manda(&mut h, ".link");
+    hasta(&mut h, "apagados, se envían", |v| ultimo(v).texto == ".link");
+    h.state_mut().alterna_puntos(GRUPO.into());
+    // Uno que no es de aquí se envía como siempre.
+    manda(&mut h, ".play algo");
+    hasta(&mut h, "no es de aquí", |v| ultimo(v).texto == ".play algo");
+    // Lo del grupo.
+    manda(&mut h, ".close");
+    hasta(&mut h, "se cierra", |v| v.grupos[GRUPO].solo_admins);
+    manda(&mut h, ".open");
+    hasta(&mut h, "se abre", |v| !v.grupos[GRUPO].solo_admins);
+    h.state_mut().cita = Some(m.clone());
+    manda(&mut h, ".promote");
+    let admin = |v: &Ventana| v.grupos[GRUPO].gente.iter().find(|p| p.jid == m.autor).map(|p| p.admin);
+    hasta(&mut h, "administra", |v| admin(v) == Some(true));
+    h.state_mut().cita = Some(m.clone());
+    manda(&mut h, ".demote");
+    hasta(&mut h, "deja de administrar", |v| admin(v) == Some(false));
+    // Aunque aquí se crea que ya administra, se pide igual.
+    // El nombre de mentira solo se va cuando el motor contesta.
+    let p = h.state_mut().grupos.get_mut(GRUPO).unwrap().gente.iter_mut().find(|p| p.jid == m.autor).unwrap();
+    (p.admin, p.nombre) = (true, "sin contestar".into());
+    h.state_mut().cita = Some(m.clone());
+    manda(&mut h, ".promote");
+    hasta(&mut h, "vuelve a administrar", |v| admin(v) == Some(true) && v.grupos[GRUPO].gente.iter().all(|p| p.nombre != "sin contestar"));
+    h.state_mut().cita = Some(m.clone());
+    manda(&mut h, ".kick");
+    assert!(h.state().pregunta.as_ref().is_some_and(|p| p.titulo.contains("Sacar")), "sacar siempre pregunta");
+    t(&mut h, Key::Escape);
+    assert!(admin(h.state()).is_some());
+    h.state_mut().cita = Some(m.clone());
+    manda(&mut h, ".del");
+    hasta(&mut h, "se elimina", |v| v.charla.filas.iter().any(|f| f.m.id == m.id && f.m.tipo == Tipo::Eliminado));
+    manda(&mut h, ".aceptar");
+    assert!(h.state().solicitudes.is_some());
+    captura(&mut h, "solicitudes");
+    t(&mut h, Key::Escape);
+    escribe(&mut h, "oigan @to");
+    captura(&mut h, "arroba-todos");
+    t(&mut h, Key::Enter);
+    assert!(h.state().texto == "oigan @todos " && h.state().menciones.is_empty());
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "en medio se queda", |v| ultimo(v).texto == "oigan @todos" && ultimo(v).a_todos);
+    // Entre dos no hay a quién avisar.
+    con_chat(&mut h, MORA);
+    manda(&mut h, "@todos bien?");
+    hasta(&mut h, "es solo una palabra", |v| ultimo(v).texto == "@todos bien?" && !ultimo(v).a_todos);
+}
+
+#[test]
+fn con_mucha_gente_pregunta_antes() {
+    let mut h = abre([1080.0, 720.0], Modo::Papel);
+    con_chat(&mut h, GRUPO);
+    hasta(&mut h, "se sabe quién está", |v| v.miembros.contains_key(GRUPO));
+    h.state_mut().miembros.insert(GRUPO.into(), (0..80).map(|i| (format!("57300{i:07}@s.whatsapp.net"), format!("P{i}"))).collect());
+    manda(&mut h, ".todos hola");
+    assert!(h.state().pregunta.is_some() && h.state().texto == ".todos hola");
+    t(&mut h, Key::Escape);
+    assert!(h.state().pregunta.is_none() && h.state().texto == ".todos hola", "decir que no deja lo escrito");
+    h.run_steps(3);
+    t(&mut h, Key::Enter);
+    tecla(&mut h, Modifiers::SHIFT, Key::Tab);
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "ahora sí", |v| ultimo(v).texto == "hola" && ultimo(v).a_todos);
+    assert!(!h.state().seguro, "la próxima vuelve a preguntar");
+}
+
+#[test]
+fn un_sticker_con_sonido_sin_salir_del_chat() {
+    if !crate::sonido::hay("ffmpeg") {
+        return;
+    }
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, MORA);
+    h.state_mut().avisos.clear();
+    manda(&mut h, ".sa");
+    assert!(h.state().hechura.is_some() && h.state().texto.is_empty());
+    hasta(&mut h, "llega lo del chat", |v| v.hechura.as_ref().is_some_and(|x| x.medios.is_some()));
+    for i in 0..3 {
+        captura_ya(&mut h, &format!("hechura-baja-{i}"));
+        h.run_steps(2);
+    }
+    captura(&mut h, "hechura-que");
+    assert!(h.state().gifs.is_empty(), "lo que no se ve no se mueve");
+    // Mientras se decide solo se mueven los stickers animados.
+    h.run_steps(10);
+    let causas = h.ctx.repaint_causes();
+    assert!(causas.iter().all(|c| c.file.ends_with("imagenes.rs")), "{causas:?}");
+    h.get_by_label_contains("Video · ").click();
+    hasta(&mut h, "pregunta el sonido", |v| v.hechura.as_ref().is_some_and(|x| x.imagen.is_some()));
+    captura(&mut h, "hechura-sonido");
+    // Esc vuelve al video, y otro lo deja.
+    t(&mut h, Key::Escape);
+    assert!(h.state().hechura.as_ref().is_some_and(|x| x.imagen.is_none() && !x.cierra));
+    h.run_steps(8);
+    h.get_by_label_contains("Video · ").click();
+    hasta(&mut h, "otra vez", |v| v.hechura.as_ref().is_some_and(|x| x.imagen.is_some()));
+    h.run_steps(8);
+    t(&mut h, Key::ArrowDown);
+    t(&mut h, Key::Enter);
+    assert_eq!(h.state().haciendo.len(), 1);
+    // Los mensajes vuelven y la barra queda sobre el cuadro de texto.
+    let desde = Instant::now();
+    while desde.elapsed() < Duration::from_millis(420) {
+        h.run_steps(1);
+    }
+    captura_ya(&mut h, "hechura-barra");
+    hasta(&mut h, "se envía solo", |v| ultimo(v).suena());
+    hasta(&mut h, "la barra se va", |v| v.haciendo.is_empty() && v.hechura.is_none());
+    let a = ultimo(h.state()).archivo.clone().unwrap();
+    assert!(a.is_file() && idkchat_motor::sonido_de(&a).is_file());
+    captura(&mut h, "hechura-hecho");
+    // Sin sonido y respondiendo a una foto, no hay nada que preguntar.
+    let m = h.state().charla.filas.iter().find(|f| f.m.tipo == Tipo::Imagen && f.m.archivo.is_some()).unwrap().m.clone();
+    h.state_mut().cita = Some(m);
+    manda(&mut h, ".s");
+    assert!(h.state().hechura.as_ref().is_none_or(|x| x.cierra));
+    hasta(&mut h, "sale el otro", |v| ultimo(v).tipo == Tipo::Sticker && !ultimo(v).suena());
+    // Al bloquear o cambiar de chat no se queda nada abierto.
+    h.run_steps(10);
+    manda(&mut h, ".s");
+    h.run_steps(8);
+    t(&mut h, Key::Escape);
+    assert!(h.state().hechura.as_ref().is_none_or(|x| x.cierra) && h.state().charla.jid == MORA, "Esc solo cancela");
+    h.run_steps(8);
+    manda(&mut h, ".s");
+    h.state_mut().abre_chat(GRUPO);
+    assert!(h.state().hechura.is_none());
+}
+
+#[test]
+fn un_album_se_ve_en_una_burbuja() {
+    let mut h = abre([1080.0, 860.0], Modo::Tinta);
+    con_chat(&mut h, GRUPO);
+    let album = |v: &Ventana, id: &str| -> Vec<usize> { v.charla.filas.iter().find(|f| !f.album.is_empty() && f.m.album == id).map(|f| f.album.clone()).unwrap_or_default() };
+    let v = album(h.state(), "TOMAS");
+    assert_eq!(v.len(), 6);
+    assert_eq!(h.state().charla.filas.iter().filter(|f| f.bajo == Some(v[0])).count(), 5, "las demás no ocupan sitio");
+    let id = |h: &Banco, k: usize| h.state().charla.filas[v[k]].m.id.clone();
+    h.state_mut().charla.ir_a = Some("TOMAS".into());
+    h.run_steps(4);
+    assert_eq!(h.state().charla.resaltado.as_ref().map(|x| x.0.clone()), Some(id(&h, 0)), "ir al álbum es ir a la primera");
+    h.state_mut().charla.resaltado = None;
+    captura(&mut h, "album");
+    // Cada foto se abre por su cuenta, y con las flechas se pasa a la otra.
+    let ruta = |h: &Banco, k: usize| h.state().charla.filas[v[k]].m.archivo.clone();
+    h.get_by_label("Foto 2 de 6").click();
+    h.run_steps(3);
+    assert_eq!(h.state().visor.as_ref().map(|x| x.ruta.clone()), ruta(&h, 1));
+    t(&mut h, Key::ArrowRight);
+    assert_eq!(h.state().visor.as_ref().map(|x| x.ruta.clone()), ruta(&h, 2));
+    t(&mut h, Key::Escape);
+    h.run_steps(10);
+    // El clic derecho es de esa foto, y también ofrece el álbum entero.
+    h.get_by_label("Foto 3 de 6").click_secondary();
+    h.run_steps(4);
+    captura(&mut h, "album-menu");
+    h.get_by_label("Reenviar el álbum").click();
+    h.run_steps(4);
+    assert!(h.state().reenvio.is_some());
+    t(&mut h, Key::Escape);
+    h.run_steps(10);
+    h.get_by_label("Foto 3 de 6").click_secondary();
+    h.run_steps(4);
+    h.get_by_label("🔥").click();
+    let tercera = id(&h, 2);
+    hasta(&mut h, "reacciona a la tercera", |v| v.charla.filas.iter().any(|f| f.m.id == tercera && f.m.mi_reaccion == "🔥"));
+    // Con el teclado se recorren todas, también las que no caben.
+    let quinta = id(&h, 4);
+    elige(&mut h, |m| m.id == quinta);
+    captura(&mut h, "album-teclado");
+    h.get_by_label("Foto 5 de 6");
+    t(&mut h, Key::ArrowUp);
+    assert_eq!(h.state().charla.elegido, Some(id(&h, 3)));
+    // Mandar dos fotos y un documento: las fotos juntas, lo demás suelto.
+    let d = tempfile::tempdir().unwrap();
+    let pon = |n: &str| {
+        let r = d.path().join(n);
+        if n.ends_with("png") { image::RgbImage::from_pixel(60, 40, image::Rgb([90, 90, 90])).save(&r).unwrap() } else { std::fs::write(&r, b"hola").unwrap() }
+        r
+    };
+    let v = vec![pon("a.png"), pon("notas.txt"), pon("b.png")];
+    let hay = h.state().charla.filas.len();
+    h.state_mut().adjunta(v);
+    h.state_mut().texto = "van las dos".into();
+    h.state_mut().envia();
+    hasta(&mut h, "salen las tres", |v| v.charla.filas.len() == hay + 3);
+    let f = &h.state().charla.filas;
+    let mias: Vec<&Fila> = f[hay..].iter().filter(|f| !f.m.album.is_empty()).collect();
+    assert!(mias.len() == 2 && mias.iter().any(|f| f.album.len() == 2), "las fotos van juntas");
+    assert_eq!(f[hay..].iter().filter(|f| f.m.texto == "van las dos").count(), 1);
+    h.run_steps(20);
+    captura(&mut h, "album-mio");
+    // Se elimina entero, y pregunta antes.
+    h.get_by_label("Foto 1 de 2").click_secondary();
+    h.run_steps(4);
+    h.get_by_label("Eliminar todo el álbum").click();
+    h.run_steps(4);
+    let p = h.state_mut().pregunta.take().unwrap();
+    assert!(p.texto.contains("Se eliminan 2"));
+    let o = p.orden.unwrap();
+    h.state().motor.manda(o);
+    hasta(&mut h, "se eliminan las dos", |v| v.charla.filas.iter().filter(|f| f.m.tipo == Tipo::Eliminado).count() == 2);
+}
+
+#[test]
+fn nadie_mete_fotos_en_el_album_de_otro() {
+    let foto = |id: &str, de: &str, lugar: u32, e: idkchat_motor::Entrega| Fila::nueva(Mensaje { id: id.into(), autor: de.into(), tipo: Tipo::Imagen, album: "P".into(), lugar, entrega: e, ..Default::default() });
+    use idkchat_motor::Entrega as E;
+    let mut c = Charla { filas: vec![foto("a", "x", 1, E::Leido), foto("b", "y", 0, E::Enviado), foto("c", "x", 0, E::Fallo)], ..Default::default() };
+    c.ordena();
+    assert_eq!((c.filas[0].album.clone(), c.filas[2].bajo), (vec![2, 0], Some(0)));
+    assert!(c.filas[1].album.is_empty() && c.filas[1].bajo.is_none());
+    assert_eq!(c.a_la_vista(), [2, 0, 1]);
+    // Si se va una, la otra vuelve a ser una foto suelta.
+    c.filas.pop();
+    c.ordena();
+    assert!(c.filas[0].album.is_empty() && c.a_la_vista() == [0, 1]);
 }

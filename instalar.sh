@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Instala o actualiza IDKChat para tu usuario, sin sudo.
+# Instala o actualiza IDKChat para tu usuario, sin sudo. Si falta FFmpeg o algo
+# así, pregunta antes de instalarlo: eso sí pide tu contraseña.
 #
 #   curl -fsSL https://raw.githubusercontent.com/prolukyj-maker/IDKChat/main/instalar.sh | bash
 #
@@ -73,6 +74,8 @@ dibuja() {
 # ── Pantalla ─────────────────────────────────────────────────────────────
 
 ALTO=13 ANCHO=19
+# La viñeta: de borde a borde, y las filas de más que ocupa.
+VINETA=74 MARCO=3
 VISUAL='' ABAJO='' CUADRO=0
 PASOS=() ESTADO=() DETALLE=()
 ACTUAL=-1 CIEN=-1 DICE='' HIJO=''
@@ -84,7 +87,7 @@ se_puede() {
   [[ "${COLORTERM:-}" == truecolor || "${COLORTERM:-}" == 24bit || "${TERM:-}" == *256color* || "${TERM:-}" == xterm-kitty ]] || return 1
   # La entrada es la tubería de curl: se le pregunta a la terminal.
   medidas=$(stty size 2>/dev/null </dev/tty) || return 1
-  [[ "${medidas% *}" -ge $((ALTO + 3)) && "${medidas#* }" -ge 72 ]]
+  [[ "${medidas% *}" -ge $((ALTO + MARCO + 2)) && "${medidas#* }" -ge $((VINETA + 1)) ]]
 }
 empieza() {
   PASOS=("$@")
@@ -107,40 +110,74 @@ recoge() {
   if [[ -n "$HIJO" ]]; then kill "$HIJO" 2>/dev/null || true; fi
   if [[ -n "$VISUAL" ]]; then printf '\e[0m\e[?7h\e[?25h'; fi
   if [[ -n "${TEMPORAL:-}" ]]; then rm -rf -- "$TEMPORAL"; fi
+  if [[ -n "${NUEVO:-}" ]]; then rm -f -- "$NUEVO"; fi
 }
 trap recoge EXIT
 trap 'exit 130' INT TERM HUP
 
-# pinta DIBUJO: IDK a la izquierda y lo demás a la derecha, en el mismo sitio.
+# repite TEXTO VECES: lo deja en R.
+repite() { printf -v R '%*s' "$2" ''; R=${R// /$1}; }
+
+# pinta DIBUJO: una viñeta con IDK a la izquierda y lo demás a la derecha,
+# siempre en el mismo sitio.
 pinta() {
   [[ -n "$VISUAL" ]] || return 0
-  local n=$'\e[0m' tenue=$'\e[38;5;245m' fuerte=$'\e[1m' i m t lleno hoja
-  local -a d=()
+  local n=$'\e[0m' tenue=$'\e[38;5;245m' fuerte=$'\e[1m' i m t R borde suelo
+  local -a d=() brillo=()
   local giro=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
-  d+=('' "${fuerte}█ █▀▄ █▄▀   █▀▀ █ █ ▄▀█ ▀█▀$n" "${fuerte}█ █▄▀ █ █   █▄▄ █▀█ █▀█  █ $n" "${tenue}WhatsApp de escritorio, en tinta y papel$n" '')
+  if [[ "$1" == feliz* ]]; then
+    brillo=('*   ·    +' '  ·   *   ')
+    [[ "$1" == feliz1 ]] || brillo=('  ·   *   ' '+   ·    *')
+    d+=("$fuerte█   █ █▀ ▀█▀ █▀█  █$n      $tenue${brillo[0]}$n" "$fuerte█▄▄ █ ▄█  █  █▄█  ▄$n      $tenue${brillo[1]}$n")
+  else
+    d+=("$fuerte█ █▀▄ █▄▀   █▀▀ █ █ ▄▀█ ▀█▀$n" "$fuerte█ █▄▀ █ █   █▄▄ █▀█ █▀█  █ $n")
+  fi
+  d+=("${tenue}WhatsApp de escritorio, en tinta y papel$n")
+  # Lo que dice IDK, en su globo.
+  if [[ -n "$DICE" ]]; then
+    repite ─ $((${#DICE} + 2))
+    d+=("╭$R╮" "┤ $fuerte$DICE$n │" "╰$R╯")
+  else
+    d+=('' '' '')
+  fi
+  d+=('')
   for i in "${!PASOS[@]}"; do
     case "${ESTADO[i]}" in
       espera) d+=("$tenue·  ${PASOS[i]}$n") ;;
       hecho) d+=("✓  ${PASOS[i]}  $tenue${DETALLE[i]}$n") ;;
       falla) d+=("$fuerte✗  ${PASOS[i]}$n") ;;
-      *)
-        t=${DETALLE[i]}
-        if [[ $CIEN -ge 0 ]]; then
-          m=$((CIEN * 18 / 100))
-          printf -v lleno '%*s' "$m" ''
-          printf -v hoja '%*s' $((18 - m)) ''
-          t="$n${lleno// /━}$tenue${hoja// /━}  $t"
-        fi
-        d+=("$fuerte${giro[CUADRO % 10]}  ${PASOS[i]}$n  $tenue$t$n")
-        ;;
+      *) d+=("$fuerte${giro[CUADRO % 10]}  ${PASOS[i]}$n  $tenue${DETALLE[i]}$n") ;;
     esac
   done
-  while [[ ${#d[@]} -lt $((ALTO - 2)) ]]; do d+=(''); done
-  d+=("${DICE:+«$DICE»}" '')
-  local todo=$ABAJO
-  for ((i = 0; i < ALTO; i++)); do todo+=$'\e[2K  '"${DIBUJO[$1,$i]}   ${d[i]}$n"$'\n'; done
+  # La barra: tinta sobre trama. Si no se sabe cuánto falta, la tinta pasea.
+  if [[ "$1" == corre* ]]; then
+    if [[ $CIEN -ge 0 ]]; then
+      m=$((CIEN * 38 / 100))
+      repite █ "$m"; t=$R
+      repite ░ $((38 - m)); t+="$tenue$R$n  $fuerte$CIEN%$n"
+    else
+      m=$((CUADRO % 64))
+      [[ $m -le 32 ]] || m=$((64 - m))
+      repite ░ "$m"; t="$tenue$R$n██████"
+      repite ░ $((32 - m)); t+="$tenue$R$n"
+    fi
+    d+=('' "$t")
+  fi
+  while [[ ${#d[@]} -lt $ALTO ]]; do d+=(''); done
+  # El suelo solo se mueve cuando IDK corre.
+  suelo='▁▁▁▁▁▁ ▁▁▁▁▁▁▁▁▁▁ ▁▁▁ ▁▁▁▁▁▁▁▁▁▁▁▁▁▁ ▁ '
+  suelo+=$suelo$suelo
+  m=0
+  if [[ "$1" == corre* ]]; then m=$((CUADRO * 2 % 40)); fi
+  suelo=${suelo:m:VINETA-2}
+  repite ━ $((VINETA - 2)); borde=$R
+  # Los saltos llevan retorno, y el borde derecho va por columna: así nada se
+  # tuerce aunque un texto mida otra cosa.
+  local fin=$'\e['"${VINETA}G" todo="$ABAJO"$'\e[2K'"┏$borde┓"$'\r\n'
+  for ((i = 0; i < ALTO; i++)); do todo+=$'\e[2K┃ '"${DIBUJO[$1,$i]}  ${d[i]}$n$fin┃"$'\r\n'; done
+  todo+=$'\e[2K┃'"$tenue$suelo$n$fin┃"$'\r\n\e[2K'"┗$borde┛"$'\r\n'
   printf '%s' "$todo"
-  ABAJO=$'\e['"${ALTO}A"
+  ABAJO=$'\e['"$((ALTO + MARCO))A"
   CUADRO=$((CUADRO + 1))
 }
 paso() {
@@ -172,13 +209,16 @@ celebra() {
   DICE=$1
   [[ -n "$VISUAL" ]] || return 0
   local i
-  for i in 1 0 1 0 1; do pinta "feliz$i"; sleep 0.16; done
+  for i in 1 0 1 0 1 0 1; do pinta "feliz$i"; sleep 0.16; done
+  # Se acabó el dibujo: lo que sigue es texto normal.
+  printf '\e[?7h\e[?25h\n'
 }
 falla() {
   if [[ -n "$VISUAL" ]]; then
     if [[ $ACTUAL -ge 0 ]]; then ESTADO[ACTUAL]=falla; fi
     DICE='idk qué pasó. Abajo te digo lo que sé.'
     pinta falla
+    printf '\e[?7h'
   fi
   printf '%s\n' "$*" | sed 's/^/  /' >&2
   exit 1
@@ -198,7 +238,7 @@ mira_descarga() {
   # Las redirecciones también traen medida, pero de unos pocos bytes.
   if [[ $total -gt 100000 && $hay -le $total ]]; then
     CIEN=$((hay * 100 / total))
-    megas "$total"; DETALLE[ACTUAL]="$CIEN%  ${DETALLE[ACTUAL]% MB} de $M MB"
+    megas "$total"; DETALLE[ACTUAL]="${DETALLE[ACTUAL]% MB} de $M MB"
   fi
 }
 mira_compilacion() {
@@ -208,13 +248,97 @@ mira_compilacion() {
   DETALLE[ACTUAL]=${l:0:26}
 }
 
-# Con qué se instala lo que falte: depende de la distribución.
-con_que() {
-  if command -v pacman >/dev/null; then echo "sudo pacman -S --needed ffmpeg libpulse libxkbcommon-x11"
-  elif command -v apt-get >/dev/null; then echo "sudo apt install ffmpeg pulseaudio-utils libxkbcommon-x11-0"
-  elif command -v dnf >/dev/null; then echo "sudo dnf install ffmpeg-free pulseaudio-utils libxkbcommon-x11"
-  elif command -v zypper >/dev/null; then echo "sudo zypper install ffmpeg pulseaudio-utils libxkbcommon-x11-0"
-  else echo "instala ffmpeg y las herramientas de PulseAudio (pacat y parec)"
+# ── Lo que le hace falta al sistema ──────────────────────────────────────
+
+# Deja en FALTA para qué sirve cada cosa que no está, y en PAQUETES cómo se
+# llama en esta distribución.
+que_falta() {
+  local nombres i
+  FALTA=() PAQUETES=() GESTOR=''
+  for i in pacman apt-get dnf zypper; do
+    if command -v "$i" >/dev/null; then GESTOR=$i; break; fi
+  done
+  case "$GESTOR" in
+    pacman) nombres=(ffmpeg libpulse libxkbcommon-x11) ;;
+    dnf) nombres=(ffmpeg-free pulseaudio-utils libxkbcommon-x11) ;;
+    *) nombres=(ffmpeg pulseaudio-utils libxkbcommon-x11-0) ;;
+  esac
+  if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+    FALTA+=("FFmpeg: oír audios, ver videos y hacer stickers") PAQUETES+=("${nombres[0]}")
+  fi
+  if ! command -v pw-cat >/dev/null && ! { command -v pacat >/dev/null && command -v parec >/dev/null; }; then
+    FALTA+=("pacat y parec: el sonido y las notas de voz") PAQUETES+=("${nombres[1]}")
+  fi
+  # Sin ldconfig no hay cómo saberlo, y entonces no se dice nada.
+  i=$(PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null) || i=''
+  if [[ -n "$i" && "$i" != *libxkbcommon-x11.so.0* ]]; then
+    FALTA+=("libxkbcommon-x11: abrir la ventana en X11") PAQUETES+=("${nombres[2]}")
+  fi
+}
+# Deja en ORDEN lo que se va a correr. Nunca quita paquetes para poner otros.
+arma_orden() {
+  ORDEN=()
+  case "$GESTOR" in
+    pacman) ORDEN=(pacman -S --needed --noconfirm) ;;
+    apt-get) ORDEN=(apt-get install -y --no-remove) ;;
+    dnf) ORDEN=(dnf install -y) ;;
+    zypper) ORDEN=(zypper --non-interactive install) ;;
+    *) return 1 ;;
+  esac
+  ORDEN+=("${PAQUETES[@]}")
+  if [[ $EUID -ne 0 ]]; then
+    if command -v sudo >/dev/null; then ORDEN=(sudo "${ORDEN[@]}")
+    elif command -v doas >/dev/null; then ORDEN=(doas "${ORDEN[@]}")
+    else return 1
+    fi
+  fi
+}
+# La entrada es la tubería de curl: se le pregunta a la terminal. Si la
+# actualización la hace el programa no hay a quién, y no se pregunta.
+pregunta() {
+  local r=''
+  [[ -t 1 ]] && { : </dev/tty; } 2>/dev/null || return 1
+  printf '%s [S/n] ' "$1"
+  read -r r </dev/tty || { echo; return 1; }
+  [[ "$r" =~ ^([sSyY].*)?$ ]]
+}
+completa() {
+  local f i
+  que_falta
+  if [[ ${#FALTA[@]} -gt 0 ]]; then
+    echo
+    echo "  IDKChat ya funciona, pero a tu equipo le falta:"
+    for f in "${FALTA[@]}"; do echo "    · $f"; done
+    if ! arma_orden; then
+      echo "  Instálalo con el gestor de paquetes de tu sistema: ${PAQUETES[*]}"
+      return
+    fi
+    echo "  Se instala con:"
+    echo "    ${ORDEN[*]}"
+    pregunta "  ¿Lo instalo ahora?" || return 0
+    echo
+    # Lo que diga el gestor queda a la vista: es lo único que corre como
+    # administrador. Una lista vieja es lo que más hace fallar a apt.
+    if ! "${ORDEN[@]}" </dev/tty && [[ "$GESTOR" == apt-get ]]; then
+      i=()
+      [[ $EUID -eq 0 ]] || i=("${ORDEN[0]}")
+      "${i[@]}" apt-get update </dev/tty && "${ORDEN[@]}" </dev/tty || true
+    fi
+    hash -r
+    que_falta
+    echo
+    if [[ ${#FALTA[@]} -gt 0 ]]; then
+      echo "  ✗ No se pudo instalar todo. IDKChat funciona igual, sin: ${PAQUETES[*]}"
+      return
+    fi
+    echo "  ✓ Ya no falta nada."
+  fi
+  # Algunas distribuciones lo traen recortado.
+  i=$(ffmpeg -hide_banner -encoders 2>/dev/null </dev/null) || i=''
+  if [[ -n "$i" && "$i" != *libx264* ]]; then
+    echo "  Ojo: tu FFmpeg viene sin libx264."
+    echo "  Sin eso no se pueden comprimir ni convertir videos."
+    if [[ "$GESTOR" == dnf ]]; then echo "  En Fedora, el completo está en RPM Fusion."; fi
   fi
 }
 
@@ -276,7 +400,7 @@ principal() {
     paso
     for p in SHA256SUMS "$paquete"; do
       BAJANDO="$TEMPORAL/$p"
-      curl -fsSL --retry 2 -D "$TEMPORAL/cabeceras" -o "$BAJANDO" "$origen/$p" 2>"$TEMPORAL/error" </dev/null &
+      curl -fsSL --retry 2 --connect-timeout 20 --speed-limit 500 --speed-time 40 -D "$TEMPORAL/cabeceras" -o "$BAJANDO" "$origen/$p" 2>"$TEMPORAL/error" </dev/null &
       HIJO=$!
       corriendo mira_descarga || falla "No se pudo bajar $p. Revisa la conexión y vuelve a intentarlo."$'\n'"$(cat "$TEMPORAL/error")"
     done
@@ -295,7 +419,10 @@ principal() {
   DICE='Ya casi.'
   paso
   mkdir -p -- "$(dirname "$bin")" "$(dirname "$acceso")" "$(dirname "$icono")"
-  install -m755 -- "$programa" "$bin"
+  # Al lado y luego de golpe: un corte no deja el programa a medias.
+  NUEVO="$bin.nuevo"
+  install -m755 -- "$programa" "$NUEVO"
+  mv -f -- "$NUEVO" "$bin"
   install -m644 -- "$dibujo" "$icono"
 
   # Accesos de instalaciones anteriores, para que no salga dos veces en el menú.
@@ -320,17 +447,13 @@ Categories=Network;InstantMessaging;
 StartupWMClass=idkchat
 ACCESO
 
-  local falta=()
-  command -v ffmpeg >/dev/null || falta+=(ffmpeg)
-  command -v pacat >/dev/null || command -v pw-cat >/dev/null || falta+=(pacat)
-  command -v parec >/dev/null || command -v pw-cat >/dev/null || falta+=(parec)
+  p=$("$bin" --version 2>/dev/null </dev/null) || p=IDKChat
+  DETALLE[ACTUAL]=$p
   celebra 'Listo. No sé cómo, pero funcionó.'
-  if [[ ${#falta[@]} -gt 0 ]]; then
-    echo "  Para oír audios, ver videos y grabar notas de voz falta: ${falta[*]}"
-    echo "    $(con_que)"
-  fi
-  echo "  Abre IDKChat desde el menú o con: ${bin/#"$HOME"/\~}"
+  echo "  ✓ $p quedó instalado."
+  echo "  Ábrelo desde el menú o con: ${bin/#"$HOME"/\~}"
   echo "  Si ya estaba abierto, elige Salir y ábrelo otra vez."
+  completa
 }
 
 principal "$@"

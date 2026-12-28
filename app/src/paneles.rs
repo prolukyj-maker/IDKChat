@@ -59,6 +59,8 @@ pub struct Selector {
     /// Los usados hace poco, el último primero.
     pub recientes: Vec<String>,
     pub stickers: Vec<PathBuf>,
+    /// Los que traen sonido.
+    suenan: std::collections::HashSet<PathBuf>,
     enfocar: bool,
     /// El elegido con las flechas; `None` mientras se escribe.
     cursor: Option<usize>,
@@ -83,7 +85,7 @@ const GRUPOS: [(u8, &str, &str); 9] = [
 
 impl Selector {
     pub fn nuevo(recientes: Vec<String>) -> Self {
-        Selector { pestana: Pestana::Emojis, buscar: String::new(), recientes, stickers: vec![], enfocar: false, cursor: None, desplazada: 0.0, largos: vec![], puede: Default::default() }
+        Selector { pestana: Pestana::Emojis, buscar: String::new(), recientes, stickers: vec![], suenan: Default::default(), enfocar: false, cursor: None, desplazada: 0.0, largos: vec![], puede: Default::default() }
     }
     pub fn abre(&mut self, p: Pestana) {
         self.pestana = p;
@@ -271,6 +273,11 @@ impl Selector {
         })
     }
 
+    pub fn pon_stickers(&mut self, v: Vec<PathBuf>) {
+        self.suenan = v.iter().filter(|s| idkchat_motor::sonido_de(s).is_file()).cloned().collect();
+        self.stickers = v;
+    }
+
     fn pinta_stickers(&mut self, ui: &mut Ui, pal: Paleta, imagenes: &mut Imagenes) -> Option<Elegido> {
         if self.stickers.is_empty() {
             ui.add_space(90.0);
@@ -318,6 +325,11 @@ impl Selector {
                     }
                     if let Some(img) = imagenes.archivo(s, LADO * escala) {
                         crate::burbuja::pinta_foto(ui.painter(), c.shrink(6.0), img.cuadro(ui.ctx()), img.tam, 0, true);
+                    }
+                    if self.suenan.contains(s) {
+                        let c = c.right_top() + vec2(-14.0, 14.0);
+                        ui.painter().circle(c, 9.0, pal.fondo, Stroke::new(1.0, pal.texto));
+                        crate::burbuja::altavoz(ui.painter(), c, 0.7, pal.texto, false);
                     }
                     if f * COL + i == cursor {
                         ui.painter().rect_stroke(c.shrink(2.0), 5, Stroke::new(2.5, pal.texto), egui::StrokeKind::Inside);

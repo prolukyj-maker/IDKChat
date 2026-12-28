@@ -46,12 +46,14 @@ impl Ventana {
         self.gifs.clear();
         self.avisos.clear();
         self.abrir_luego.clear();
-        self.cierra_gusto(ctx);
+        self.cierra_gusto();
         self.cierra_comodo();
         (self.foto_grande, self.comandos, self.teclado, self.pregunta, self.reenvio, self.panel, self.quien) = Default::default();
+        (self.hechura, self.solicitudes) = Default::default();
         self.confirma_desvincular = false;
         self.llave = Llave { puerta: Puerta::nueva(), ..Default::default() };
         egui::Popup::close_all(ctx);
+        crate::suave::olvida(ctx);
         teclado::suelta_foco(ctx);
         self.avisador.oculta();
         self.pon_titulo(ctx);
@@ -59,6 +61,7 @@ impl Ventana {
     }
     fn al_abrir(&mut self, ctx: &egui::Context) {
         self.llave.puerta = Puerta::default();
+        crate::suave::olvida(ctx);
         teclado::suelta_foco(ctx);
         self.enfocar = self.zona == Zona::Escribir;
         self.pon_titulo(ctx);
@@ -88,7 +91,7 @@ impl Ventana {
             return;
         }
         let (mut si, mut no) = (false, false);
-        let m = egui::Modal::new(egui::Id::unique("olvido")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(22)).show(&ctx, |ui| {
+        let m = crate::suave::ventanita(&ctx, egui::Id::unique("olvido"), 22, |ui| {
             ui.set_width(380.0f32.min(ctx.content_rect().width() - 60.0));
             ui.label(egui::RichText::new("¿Olvidaste la contraseña?").font(tema::titulo(20.0)));
             ui.add_space(4.0);
@@ -165,8 +168,13 @@ impl Ventana {
         self.buscado = Default::default();
         self.texto.clear();
         self.adjuntos.clear();
+        self.comunidad = None;
+        // Lo que se estaba haciendo era para un chat de la otra cuenta.
+        for h in self.haciendo.drain(..) {
+            self.motor.deja_sticker(h.n);
+        }
         self.menciones.clear();
-        self.selector.stickers.clear();
+        self.selector.pon_stickers(vec![]);
         (self.yo, self.cita, self.editando, self.en_chat, self.chat_elegido, self.audio, self.codigo, self.sincronizando) = Default::default();
         self.avisador.vacia();
     }

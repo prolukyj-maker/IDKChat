@@ -26,6 +26,9 @@ pub enum Decodificado {
     Cobro { id: String, estado: &'static str, solo_autor: bool },
     /// Una opción más en una encuesta que lo permite.
     Opcion { id: String, texto: String },
+    /// El mensaje que une las fotos de un álbum, que llegan aparte. Solo
+    /// importa a qué responde; `texto` es para cuando lo citan.
+    Album { texto: String, cita: Option<Cita> },
     /// Alguien cambió cuánto duran los mensajes del chat (0 = para siempre).
     Temporal { segundos: u32 },
     /// Señal interna, sin nada que mostrar.
@@ -52,6 +55,35 @@ pub struct Contenido {
     pub nombra: Option<Vec<String>>,
     /// Nombra a todo el grupo.
     pub a_todos: bool,
+    /// El mensaje que une el álbum del que es parte.
+    pub album: String,
+    /// Qué puesto tiene en él, si lo dice.
+    pub lugar: Option<u32>,
+}
+
+/// De qué álbum es parte. Lo dice por fuera de lo que lo envuelve, y una
+/// versión en alta calidad o una foto con movimiento se asocian igual, pero no
+/// son un álbum.
+fn de_album(m: &wa::Message) -> Option<(String, Option<u32>)> {
+    use wa::message_association::AssociationType as T;
+    let suya = m.message_context_info.as_option().and_then(|x| x.message_association.as_option());
+    if let Some(a) = suya.filter(|a| a.association_type == Some(T::MEDIA_ALBUM)) {
+        let id = a.parent_message_key.as_option().and_then(|k| k.id.clone()).filter(|i| !i.is_empty())?;
+        return Some((id, a.message_index.and_then(|n| u32::try_from(n).ok())));
+    }
+    let dentro = [&m.ephemeral_message, &m.associated_child_message].into_iter().find_map(|x| x.as_option()?.message.as_option());
+    de_album(dentro.or_else(|| m.device_sent_message.as_option()?.message.as_option())?)
+}
+
+/// «Álbum: 3 fotos y 1 video».
+fn dice_album(a: &wa::message::AlbumMessage) -> String {
+    let n = |n: Option<u32>, uno: &str| match n.unwrap_or(0) {
+        0 => None,
+        1 => Some(format!("1 {uno}")),
+        n => Some(format!("{n} {uno}s")),
+    };
+    let v: Vec<String> = [n(a.expected_image_count, "foto"), n(a.expected_video_count, "video")].into_iter().flatten().collect();
+    if v.is_empty() { "Álbum".into() } else { format!("Álbum: {}", v.join(" y ")) }
 }
 
 fn limpio(t: Option<&str>) -> String {
@@ -85,6 +117,9 @@ pub fn decodifica(m: &wa::Message) -> Decodificado {
         };
     }
 
+    if let Some(a) = b.album_message.as_option() {
+        return Decodificado::Album { texto: dice_album(a), cita: a.context_info.as_option().and_then(cita) };
+    }
     if let Some(p) = b.poll_update_message.as_option() {
         let id = p.poll_creation_message_key.as_option().and_then(|k| k.id.clone());
         let v = p.vote.as_option().and_then(|v| Some((v.enc_payload.clone()?, v.enc_iv.clone()?)));
@@ -133,6 +168,11 @@ pub fn decodifica(m: &wa::Message) -> Decodificado {
     c.cita = x.and_then(cita).or(c.cita);
     c.nombra = Some(x.map(|x| x.mentioned_jid.clone()).unwrap_or_default());
     c.a_todos = x.is_some_and(|x| x.non_jid_mentions.unwrap_or(0) > 0);
+    if matches!(c.tipo, Tipo::Imagen | Tipo::Video)
+        && let Some((padre, lugar)) = de_album(m)
+    {
+        (c.album, c.lugar) = (padre, lugar);
+    }
     Decodificado::Contenido(Box::new(c))
 }
 
@@ -152,6 +192,7 @@ fn cita(x: &wa::ContextInfo) -> Option<Cita> {
         // una lista vacía no se puede afirmar que no nombre a nadie.
         Some(Decodificado::Contenido(c)) if !c.texto.is_empty() => (c.texto, c.nombra.filter(|n| !n.is_empty())),
         Some(Decodificado::Contenido(c)) => (c.tipo.resumen().to_owned(), None),
+        Some(Decodificado::Album { texto, .. }) => (texto, None),
         _ => (String::new(), None),
     };
     Some(Cita { id, autor: x.participant.clone().unwrap_or_default(), texto: recorta(&texto, 280), dichos, mini, ..Default::default() })
@@ -217,6 +258,28 @@ macro_rules! crudo {
     }};
 }
 
+/// El sonido que trae un sticker.
+pub fn sonido(s: &wa::message::StickerMessage) -> Option<&wa::message::AudioMessage> {
+    match &s.audio {
+        Some(wa::message::sticker_message::Audio::AudioMessage(a)) => Some(a),
+        _ => None,
+    }
+}
+
+/// Un sticker con sonido va como cualquier otro, con el audio adentro. Así
+/// suena en Android y en iPhone: sin envolverlo, diciendo que no es una nota de
+/// voz y sin la fecha de la clave de la imagen. Se hace justo antes de enviar,
+/// y vale también para los que se reenvían.
+pub fn prepara_sonido(mut m: wa::Message) -> wa::Message {
+    if let Some(s) = m.sticker_message.as_option_mut()
+        && let Some(wa::message::sticker_message::Audio::AudioMessage(a)) = &mut s.audio
+    {
+        a.ptt = Some(false);
+        s.media_key_timestamp = None;
+    }
+    m
+}
+
 fn contenido(b: &wa::Message) -> Contenido {
     if let Some(t) = b.text_content() {
         return Contenido { tipo: Tipo::Texto, texto: t.trim_end().to_owned(), ..Default::default() };
@@ -273,6 +336,8 @@ fn contenido(b: &wa::Message) -> Contenido {
             alto: s.height.unwrap_or(0),
             bytes: s.file_length.unwrap_or(0),
             animado: s.is_animated == Some(true),
+            // Con sonido: lo que dura. Hay quien lo manda sin decirlo.
+            segundos: sonido(s).map_or(0, |a| a.seconds.unwrap_or(0).max(1)),
             ..Default::default()
         });
         c.crudo = crudo!(sticker_message, s).encode_to_vec();
@@ -339,6 +404,40 @@ mod pruebas {
         let c = como(&wa::Message::text_with_context("respuesta", x));
         let q = c.cita.unwrap();
         assert_eq!((q.id.as_str(), q.autor.as_str(), q.texto.as_str()), ("ABC", "1@s.whatsapp.net", "lo de antes"));
+    }
+
+    #[test]
+    fn un_sticker_con_sonido_va_y_vuelve() {
+        let mut a = wa::message::AudioMessage::default();
+        (a.mimetype, a.seconds, a.media_key, a.direct_path) = (Some("audio/ogg; codecs=opus".into()), Some(10), Some(vec![7; 32]), Some("/v/a".into()));
+        let mut s = wa::message::StickerMessage::default();
+        (s.mimetype, s.width, s.height, s.is_animated, s.media_key) = (Some("image/webp".into()), Some(256), Some(256), Some(true), Some(vec![9; 32]));
+        s.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(a)));
+        let mut m = wa::Message::default();
+        m.sticker_message = MessageField::some(s);
+        m.sticker_message.as_option_mut().unwrap().media_key_timestamp = Some(5);
+        let m = prepara_sonido(m);
+        assert!(!m.audio_sticker_message.is_set());
+        let x = m.sticker_message.as_option().unwrap();
+        assert_eq!((x.media_key_timestamp, sonido(x).unwrap().ptt), (None, Some(false)));
+        // Otros lo mandan envuelto; lo guardado basta para bajar las dos partes.
+        let mut f = wa::message::FutureProofMessage::default();
+        f.message = MessageField::some(m.clone());
+        let mut fuera = wa::Message::default();
+        fuera.audio_sticker_message = MessageField::some(f);
+        assert_eq!(como(&m).crudo, como(&fuera).crudo);
+        let c = como(&protobuf_codec::message_decode(&fuera.encode_to_vec()[..]).unwrap());
+        let x = c.medio.as_ref().unwrap();
+        assert_eq!((c.tipo, x.segundos, x.animado, x.ancho), (Tipo::Sticker, 10, true, 256));
+        let g: wa::Message = protobuf_codec::message_decode(&c.crudo[..]).unwrap();
+        let s = g.sticker_message.as_option().unwrap();
+        assert_eq!(sonido(s).unwrap().direct_path.as_deref(), Some("/v/a"));
+        assert_eq!(prepara_sonido(g.clone()).encode_to_vec(), m.encode_to_vec());
+        // Uno mudo va como siempre.
+        let mut mudo = g;
+        mudo.sticker_message.as_option_mut().unwrap().audio = None;
+        assert_eq!(prepara_sonido(mudo.clone()).encode_to_vec(), mudo.encode_to_vec());
+        assert_eq!(como(&mudo).medio.unwrap().segundos, 0);
     }
 
     #[test]

@@ -21,7 +21,7 @@ irm https://raw.githubusercontent.com/prolukyj-maker/IDKChat/main/instalar.ps1 |
 ```
 
 Para oír audios y ver videos hace falta FFmpeg: en Windows se instala solo; en
-Linux, si falta, el instalador dice con qué comando. En Windows todavía no se
+Linux, si falta, el instalador ofrece instalarlo y pregunta antes. En Windows todavía no se
 graban notas de voz.
 
 Al cerrar la ventana sigue recibiendo mensajes, con su icono junto al reloj. Para
@@ -63,7 +63,12 @@ todo se elimina esa carpeta.
   mensajes, `formato.rs` sus estilos, `imagenes.rs` fotos y stickers,
   `sonido.rs` audio, video y grabación, `atajos.rs` las teclas, `portapapeles.rs` y `arrastre.rs`
   copiar, pegar y soltar. `ventana.rs` y su carpeta, lo demás: `teclado.rs`
-  las zonas, la paleta y la ayuda. `fondo.rs` guarda lo que sigue vivo sin
+  las zonas, la paleta y la ayuda; `gusto.rs` el panel de personalizar,
+  `galeria.rs` la de fondos (`nebula.rs` los busca y los baja) y
+  `ambiente.rs` la bienvenida, lo que se mueve y la música; `punto.rs` los comandos
+  con punto, `hechura.rs` los stickers que se hacen en el chat (`pega.rs`, en el
+  motor, los arma) y `solicitudes.rs` quién quiere entrar. `suave.rs`, las
+  animaciones. `fondo.rs` guarda lo que sigue vivo sin
   ventana, con `bandeja.rs` e `instancia.rs`; `ajustes.rs`, lo que se elige.
 
 Para usar un fork propio de `whatsapp-rust`, está el `[patch.crates-io]` listo
@@ -77,14 +82,32 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 
 - **Adjuntar:** arrastra archivos o capturas a la ventana, pégalos con Ctrl+V
   o usa el `+`. Varios a la vez, hasta 64 MB cada uno.
+  Si un video no lo abriría un teléfono (pasa con grabaciones de pantalla), se
+  convierte solo al enviarlo; los normales van tal cual. Si algo pasa
+  de 64 MB sale un botón para comprimirlo (o Ctrl+Mayús+O): sirve con videos,
+  audios e imágenes, y el original no se toca. Las dos cosas necesitan FFmpeg.
 - **Audio y video:** se oyen y se ven aquí. Notas de voz: el micrófono aparece
   cuando no hay nada escrito.
+- **Álbumes:** las fotos y videos que llegan juntos se ven en una sola burbuja, y
+  dos o más que envíes a la vez salen como álbum. Cada foto se abre, se reacciona
+  y se cita por su cuenta; con clic derecho también se reenvía, se guarda o se
+  elimina el álbum entero.
 - **Fotos de perfil:** guardadas en el equipo; se muestran al instante y se
   consultan de nuevo cada tres días. Las de la gente de los grupos se traen por
   detrás, de a una y con pausa; si una falla, se vuelve a intentar sola.
 - **Buscar:** arriba a la izquierda, en chats, contactos y mensajes; Ctrl+F
   dentro de un chat. Escribe un número con código de país para un chat nuevo.
-- **Stickers:** clic derecho en uno para guardarlo.
+- **Stickers:** clic derecho en uno para guardarlo. Los que traen sonido llevan
+  un altavoz: un toque los hace sonar y otro los calla. Nunca suenan solos, y
+  se guardan y se reenvían con su sonido.
+- **Comandos con punto:** escribe `.` y sale la lista. Los hace el programa, no
+  un bot: `.todos hola` (o `@todos`) avisa a todo el grupo sin llenar el mensaje
+  de nombres, `.s` y `.sa` hacen stickers sin y con sonido con lo que hay en el
+  chat o en tu equipo (necesitan FFmpeg), `.solicitudes` abre quién quiere
+  entrar, y para quien administra están `.kick`, `.promote`, `.demote`, `.open`,
+  `.close`, `.link` y `.gpfp`. `.del` elimina lo que respondes. Si en un grupo hay
+  un bot con los mismos comandos, `..todos` se lo envía a él, o se apagan en las
+  opciones de ese chat.
 - **Notificaciones** del escritorio; al tocar una se abre su chat. «Responder»
   abre una ventanita para contestar sin abrir todo, y «Marcar leído» hace eso.
   En el menú se elige si enseñan el mensaje, solo de quién es o nada.
@@ -111,6 +134,9 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 - **Lista ordenada:** solo salen personas con las que hubo conversación; a las
   demás se llega buscando. En el filtro «Grupos» los de una misma comunidad van
   juntos, y su grupo de avisos dice de cuál es.
+- **Comunidades:** si un grupo es de una, al lado de los tres puntos sale un
+  botón (o Ctrl+G) que abre a la derecha su nombre y los demás grupos en los que
+  estás.
 - **Estados** (Ctrl+5): por persona, con los que no has visto primero. ← y → pasan
   de uno a otro, Espacio pausa el video, R responde en el chat y Esc sale. Se
   descargan al abrirlos y se borran a las 24 horas. Al verlos se le avisa a su
@@ -146,14 +172,41 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   bandeja. Abrirlo otra vez muestra el que ya estaba. En el menú se cambia eso y
   se elige si inicia con el sistema. Ctrl+Q lo cierra del todo.
 
-- **Personalizar** (Ctrl+,): un panel por secciones y con búsqueda. Los temas
-  listos se ven puestos antes de aceptarlos; los tuyos se guardan con nombre, se
-  hacen a mano con cuatro colores o salen del fondo de pantalla o de una imagen.
+- **Versiones nuevas:** un par de veces al día le pregunta a GitHub cuál es la
+  última, sin mandar nada tuyo. Si salió otra lo dice encima de los chats, y solo
+  si aceptas la baja, comprueba que llegó bien, la instala y se vuelve a abrir. Se
+  puede omitir una, apagar el aviso o buscar a mano desde el menú. Una copia que
+  no puso el instalador solo da el enlace.
+- **Tutorial:** la primera vez, IDK enseña lo básico señalando la ventana. Se salta
+  con Esc y se repite desde el menú.
+- **Personalizar** (Ctrl+,): un panel con seis secciones y búsqueda. Un tema se
+  pone al tocarlo. Los tuyos se hacen a mano con cuatro colores, o salen del fondo
+  de pantalla o de una imagen. Al cambiar un color, abajo se elige si guardarlo en
+  el mismo tema, en otro, o descartarlo.
   Si unos colores no se leen, la letra se ajusta. También la letra, tamaños,
   densidad, forma de los globos y fondo, para todos los chats o solo para uno.
+  El fondo puede ser una foto, un GIF o un video de hasta 64 MB. Lo que se
+  mueve se guarda encogido y dura 10 segundos como mucho, en bucle.
+  También cada chat puede llevar su propio fondo, y su imagen o GIF detrás de su
+  fila en la lista: clic derecho en él, «Fondo del chat…» o «Imagen en la lista…»,
+  y un toque en la que quieras. Solo lo ves tú.
+  Se guarda encogida a lo que ocupa ahí; el original no se toca.
   Ctrl+Z y Ctrl+Mayús+Z deshacen y rehacen mientras el panel está abierto.
-  «Exportar» guarda lo que usas en un archivo con los atajos y la foto de fondo,
-  para llevarlo a otro equipo; la letra no va.
+  «Exportar» guarda lo que usas en un archivo con los atajos, el fondo y el
+  personaje, para llevarlo a otro equipo; la letra, la música y lo que pese más
+  de 24 MB no van.
+- **Galería de fondos:** para elegir lo que va detrás de los mensajes, de un chat en
+  la lista o en lugar de IDK. Enseña una carpeta tuya, la que quieras, o busca en
+  internet: fotos y arte de Wallhaven, anime de Konachan y videos de Pixabay, que
+  pide una clave gratis. Solo contenido apto para todo público, y lo que bajas queda
+  en esa misma carpeta. Sale a internet solo si entras a buscar, y a esos sitios no
+  les dice qué programa es. Viene de Nébula, el buscador de fondos para Serpantinum.
+- **Personaje:** en ese panel, IDK se cambia por una imagen, un GIF o nadie, con
+  su tamaño y lo que dice la bienvenida. Al vincular y con la ventana bloqueada
+  sigue IDK. Lo que se mueve se queda quieto si hay otra ventana delante.
+- **Música de fondo:** una canción que se repite mientras la ventana está abierta,
+  con su volumen. Se calla sola con las notas de voz, los videos, al grabar y con
+  la ventana bloqueada; también puede sonar solo con la ventana delante.
 
 ## Lo que usa del sistema
 
@@ -179,7 +232,8 @@ los atajos; **Ctrl+K** abre la paleta de comandos, que también busca chats.
   E edita, F reenvía, C copia, G guarda, Q va a lo citado, D destaca,
   T pasa a texto, Supr elimina y M enseña todo lo que se puede hacer.
 - **Escribir:** Enter envía, Mayús+Enter baja de línea, ↑ corrige lo último,
-  Ctrl+O adjunta, Ctrl+E emojis, Ctrl+Mayús+E stickers, Ctrl+R graba,
+  Ctrl+O adjunta, Ctrl+Mayús+O comprime lo que pesa demasiado,
+  Ctrl+E emojis, Ctrl+Mayús+E stickers, Ctrl+R graba,
   Ctrl+Mayús+P programa y `/atajo` pone una respuesta rápida.
 - **Chats:** Alt+↑/↓ cambia de chat, Alt+Mayús+↓ va al siguiente sin leer,
   Ctrl+F busca en el chat y Ctrl+Mayús+F en todos.

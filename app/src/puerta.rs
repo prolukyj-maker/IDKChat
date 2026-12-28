@@ -117,7 +117,7 @@ impl Formulario {
     pub fn pinta(&mut self, ctx: &egui::Context, pal: Paleta, c: &mut Cerrojo) -> Option<Option<&'static str>> {
         let hay = c.puesto();
         let mut sale = None;
-        let r = egui::Modal::new(egui::Id::unique("contraseña")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(22)).show(ctx, |ui| {
+        let r = crate::suave::ventanita(ctx, egui::Id::unique("contraseña"), 22, |ui| {
             let alto = ctx.content_rect().height() - 90.0;
             ui.set_width(360.0f32.min(ctx.content_rect().width() - 60.0));
             egui::ScrollArea::vertical().max_height(alto).min_scrolled_height(alto).show(ui, |ui| {
@@ -165,6 +165,8 @@ impl Formulario {
                 });
             });
         });
+        // Se cierra sin dejar rastro: puede verse lo escrito.
+        crate::suave::deja(ctx, r.response.layer_id, false);
         if sale.is_none() && r.should_close() {
             sale = Some(None);
         }
