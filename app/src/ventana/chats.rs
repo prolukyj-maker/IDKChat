@@ -1,6 +1,7 @@
 //! Lo que se le hace a un chat entero o a un grupo. El menú con el ratón y la
 //! paleta con el teclado salen de las mismas listas.
 
+use super::galeria::Para;
 use super::teclado::{Entrada, Haz, Pagina};
 use super::*;
 use idkchat_motor::especial::{Hace, Seccion};
@@ -86,6 +87,10 @@ impl Ventana {
             v.push(Entrada { al_lado: dice_interes(c.interes).into(), ..e("De qué avisa…", Haz::Pagina(Pagina::Interes(jid.to_owned()))) });
         }
         v.push(if c.archivado { cambio("Sacar del archivo", Cambio::Archivado(false)) } else { cambio("Archivar", Cambio::Archivado(true)) });
+        let suyo = crate::aspecto::DelChat::lee(c.fondo.as_deref());
+        v.push(Entrada { al_lado: if suyo.franja.is_some() { "propia" } else { "ninguna" }.into(), ..e("Imagen en la lista…", Haz::Elige(Para::Franja(jid.to_owned()))) });
+        v.push(Entrada { al_lado: if suyo.fondo.is_some() { "propio" } else { "como los demás" }.into(), ..e("Fondo del chat…", Haz::Elige(Para::FondoDe(jid.to_owned()))) });
+        v.push(Entrada { al_lado: if self.con_puntos(jid) { "los hace IDKChat" } else { "se envían" }.into(), ..e(if self.con_puntos(jid) { "Dejarle los comandos con punto al bot" } else { "Usar aquí los comandos con punto" }, Haz::Puntos(jid.to_owned())) });
         let chat = jid.to_owned();
         v.push(e(
             "Vaciar el chat…",
@@ -93,7 +98,7 @@ impl Ventana {
                 titulo: "¿Vaciar el chat?".into(),
                 texto: format!("Se borran los mensajes de «{}» aquí, en tu teléfono y en tus otros dispositivos. La otra parte conserva los suyos. No se puede deshacer.", c.nombre),
                 boton: "Vaciar",
-                orden: Orden::Chat { chat: chat.clone(), cambio: Cambio::Vaciar { hasta: t } },
+                orden: Some(Orden::Chat { chat: chat.clone(), cambio: Cambio::Vaciar { hasta: t } }),
             }),
         ));
         if c.grupo && !c.fuera {
@@ -105,7 +110,7 @@ impl Ventana {
                     titulo: "¿Eliminar el chat?".into(),
                     texto: format!("«{}» y sus mensajes desaparecen de aquí, de tu teléfono y de tus otros dispositivos. No se puede deshacer.", c.nombre),
                     boton: "Eliminar",
-                    orden: Orden::Chat { chat, cambio: Cambio::Eliminar { hasta: t } },
+                    orden: Some(Orden::Chat { chat, cambio: Cambio::Eliminar { hasta: t } }),
                 }),
             ));
         }
@@ -119,7 +124,7 @@ impl Ventana {
                 titulo: "¿Salir del grupo?".into(),
                 texto: format!("Los demás verán que saliste de «{nombre}». Para volver, alguien tendrá que agregarte."),
                 boton: "Salir del grupo",
-                orden: Orden::CambiaGrupo { chat: jid.to_owned(), cambio: CambioGrupo::Salir },
+                orden: Some(Orden::CambiaGrupo { chat: jid.to_owned(), cambio: CambioGrupo::Salir }),
             }),
         )
     }
@@ -156,7 +161,7 @@ impl Ventana {
     pub(super) fn va_a_pagina(&mut self, mut c: Comandos) {
         (c.i, c.buscar) = (0, String::new());
         match &c.pagina {
-            Pagina::Grupo(chat) | Pagina::Esperan(chat) => self.motor.manda(Orden::Grupo { chat: chat.clone() }),
+            Pagina::Grupo(chat) => self.motor.manda(Orden::Grupo { chat: chat.clone() }),
             Pagina::Renombrar(chat) => c.buscar = self.nombre_de(chat),
             Pagina::Destacados => self.motor.manda(Orden::Destacados),
             _ => {}
@@ -175,8 +180,6 @@ impl Ventana {
             Pagina::Renombrar(_) => "Nombre del grupo".into(),
             Pagina::AjustesGrupo(j) => format!("Quién puede qué en {}", self.nombre_de(j)),
             Pagina::TemporalGrupo(_) => "Cuánto duran los mensajes nuevos".into(),
-            Pagina::Esperan(_) => "Quieren entrar al grupo".into(),
-            Pagina::Espera(g, q) => format!("Qué hacer con {}", self.quien_espera(g, q)),
             Pagina::NuevoGrupo(v) if v.is_empty() => "Grupo nuevo: con quiénes".into(),
             Pagina::NuevoGrupo(_) => "Con quién más".into(),
             Pagina::NombrarGrupo(_) => "Cómo se llama el grupo".into(),
@@ -203,10 +206,6 @@ impl Ventana {
 
     fn persona(&self, grupo: &str, q: &str) -> Option<&idkchat_motor::Persona> {
         self.grupos.get(grupo)?.gente.iter().find(|p| p.jid == q)
-    }
-
-    fn quien_espera(&self, grupo: &str, q: &str) -> String {
-        self.grupos.get(grupo).and_then(|g| g.esperan.iter().find(|x| x.0 == q)).map(|x| x.1.clone()).unwrap_or_default()
     }
 
     /// Lo que va encima de la lista.
@@ -240,14 +239,7 @@ impl Ventana {
         Some(match &c.pagina {
             Pagina::Todo | Pagina::Mensaje => return None,
             Pagina::Respuestas | Pagina::Destacados | Pagina::Programados | Pagina::Programado(_) | Pagina::Programar(_) | Pagina::Dictado => self.entradas_comodas(c),
-            Pagina::Chat(j) => {
-                let mut v = self.entradas_chat(j);
-                if *j == self.charla.jid {
-                    let al_lado = if self.chats.iter().any(|c| c.jid == *j && c.fondo.is_some()) { "propio" } else { "como los demás" };
-                    v.insert(v.len().saturating_sub(2), Entrada { titulo: "Fondo de este chat…".into(), al_lado: al_lado.into(), haz: Haz::Cosa(crate::atajos::Cosa::FondoChat) });
-                }
-                v
-            }
+            Pagina::Chat(j) => self.entradas_chat(j),
             Pagina::Grupo(chat) => self.entradas_grupo(chat),
             Pagina::Interes(chat) => {
                 let ya = self.chats.iter().find(|c| c.jid == *chat).map(|c| c.interes);
@@ -299,15 +291,6 @@ impl Ventana {
                     .map(|(s, t)| Entrada { titulo: t.into(), al_lado: ahora_si(ya == Some(s)), haz: Haz::Grupo(chat.clone(), CambioGrupo::Temporal(s)) })
                     .into()
             }
-            Pagina::Esperan(chat) => {
-                let Some(g) = self.grupos.get(chat) else { return Some(vec![]) };
-                g.esperan.iter().map(|(j, n)| e(n.clone(), Haz::Pagina(Pagina::Espera(chat.clone(), j.clone())))).collect()
-            }
-            Pagina::Espera(chat, q) => vec![
-                e("Dejar que entre", Haz::Grupo(chat.clone(), CambioGrupo::Entra(q.clone(), true))),
-                e("No dejar que entre", Haz::Grupo(chat.clone(), CambioGrupo::Entra(q.clone(), false))),
-                e("Ver su foto", Haz::VerFoto(q.clone())),
-            ],
             Pagina::NuevoGrupo(van) => {
                 let con = |j: &String| {
                     let mut v = van.clone();
@@ -372,7 +355,7 @@ impl Ventana {
         let c = || chat.to_owned();
         let mut v = vec![];
         if !g.esperan.is_empty() {
-            v.push(Entrada { titulo: "Quieren entrar…".into(), al_lado: cuantas(g.esperan.len()), haz: Haz::Pagina(Pagina::Esperan(c())) });
+            v.push(Entrada { titulo: "Quieren entrar…".into(), al_lado: cuantas(g.esperan.len()), haz: Haz::Solicitudes(c()) });
         }
         if g.puedo_agregar {
             v.push(e("Agregar a alguien", Haz::Pagina(Pagina::Agregar(c()))));
@@ -394,7 +377,7 @@ impl Ventana {
                     titulo: "¿Anular el enlace?".into(),
                     texto: "El que ya compartiste deja de servir y se copia uno nuevo.".into(),
                     boton: "Anular y hacer otro",
-                    orden: Orden::CambiaGrupo { chat: c(), cambio: CambioGrupo::Enlace { nuevo: true } },
+                    orden: Some(Orden::CambiaGrupo { chat: c(), cambio: CambioGrupo::Enlace { nuevo: true } }),
                 }),
             ));
         }
@@ -419,7 +402,7 @@ impl Ventana {
                     titulo: "¿Sacar del grupo?".into(),
                     texto: format!("Los demás verán que sacaste a {} de «{}».", p.nombre, g.nombre),
                     boton: "Sacar",
-                    orden: Orden::CambiaGrupo { chat: chat.to_owned(), cambio: CambioGrupo::Sacar(q.to_owned()) },
+                    orden: Some(Orden::CambiaGrupo { chat: chat.to_owned(), cambio: CambioGrupo::Sacar(q.to_owned()) }),
                 }),
             ));
         }

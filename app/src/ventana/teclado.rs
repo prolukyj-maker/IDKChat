@@ -30,9 +30,6 @@ pub(super) enum Pagina {
     /// Quién puede qué en ese grupo.
     AjustesGrupo(String),
     TemporalGrupo(String),
-    /// Quienes esperan entrar, y uno de ellos.
-    Esperan(String),
-    Espera(String, String),
     /// Con quiénes, y luego cómo se llama.
     NuevoGrupo(Vec<String>),
     NombrarGrupo(Vec<String>),
@@ -63,6 +60,12 @@ pub(super) enum Haz {
     Grupo(String, idkchat_motor::CambioGrupo),
     /// Elegir la foto nueva de un grupo.
     FotoGrupo(String),
+    /// Quiénes quieren entrar a ese grupo.
+    Solicitudes(String),
+    /// Quién hace ahí los comandos con punto.
+    Puntos(String),
+    /// Una imagen para un chat: en la lista o detrás de sus mensajes.
+    Elige(galeria::Para),
     /// Escribir su descripción.
     Describir(String),
     /// Otra página en el lugar de esta: Esc no pasa por aquí.
@@ -125,7 +128,8 @@ pub(super) struct Pregunta {
     pub(super) titulo: String,
     pub(super) texto: String,
     pub(super) boton: &'static str,
-    pub(super) orden: Orden,
+    /// Sin orden: enviar lo que está escrito.
+    pub(super) orden: Option<Orden>,
 }
 
 /// Ctrl+C no llega como tecla: el sistema lo entrega ya como «copiar».
@@ -196,7 +200,7 @@ impl Comandos {
 impl Ventana {
     /// Hay algo encima que se queda con las teclas.
     pub(super) fn tapado(&self) -> bool {
-        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.llave.formulario.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.mirando.is_some() || self.panel.is_some() || self.grabacion.is_some() || self.comodo.abierto() || self.atrasado().is_some()
+        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.galeria.is_some() || self.novedades.abierta || self.tutorial.is_some() || self.llave.formulario.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.mirando.is_some() || self.panel.is_some() || self.comunidad.is_some() || self.solicitudes.is_some() || self.hechura.is_some() || self.grabacion.is_some() || self.comodo.abierto() || self.atrasado().is_some()
     }
 
     pub(super) fn a_zona(&mut self, ctx: &egui::Context, z: Zona) {
@@ -222,7 +226,7 @@ impl Ventana {
             Zona::Mensajes => {
                 let c = &mut self.charla;
                 if c.elegido.as_ref().is_none_or(|e| !c.filas.iter().any(|f| f.m.id == *e)) {
-                    c.elegido = c.filas.last().map(|f| f.m.id.clone());
+                    c.elegido = c.a_la_vista().last().map(|i| c.filas[*i].m.id.clone());
                 }
                 c.mira = true;
             }
@@ -255,7 +259,7 @@ impl Ventana {
         }
         // Con una ventanita encima, los atajos de siempre esperan. La paleta y
         // la ayuda sí se cierran con la misma tecla que las abre.
-        if self.pregunta.is_some() || self.llave.formulario.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.grabacion.is_some() || self.habia_menu || self.comodo.abierto() || self.atrasado().is_some() {
+        if self.tutorial.is_some() || self.galeria.is_some() || self.novedades.abierta || self.solicitudes.is_some() || self.hechura.is_some() || self.pregunta.is_some() || self.llave.formulario.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.grabacion.is_some() || self.habia_menu || self.comodo.abierto() || self.atrasado().is_some() {
             return;
         }
         if let Some(c) = self.aj.atajos.pulsado(ctx, &Grupo::SIEMPRE) {
@@ -271,20 +275,23 @@ impl Ventana {
     }
 
     fn teclas_mensajes(&mut self, ctx: &egui::Context) {
-        let n = self.charla.filas.len();
+        // En el orden en que se ven: las fotos de un álbum, una por una.
+        let orden = self.charla.a_la_vista();
+        let n = orden.len();
         let Some(i) = self.elegido() else {
             if n > 0 {
                 self.a_zona(ctx, Zona::Mensajes);
             }
             return;
         };
+        let k = orden.iter().position(|j| *j == i).unwrap_or(0);
         // Más abajo del último está el cuadro para escribir.
-        if i + 1 == n && !self.charla.hay_despues && ctx.input_mut(|e| e.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+        if k + 1 == n && !self.charla.hay_despues && ctx.input_mut(|e| e.consume_key(Modifiers::NONE, Key::ArrowDown)) {
             self.a_zona(ctx, Zona::Escribir);
             return;
         }
-        if let Some(j) = mueve(ctx, i, n, true) {
-            self.charla.elegido = Some(self.charla.filas[j].m.id.clone());
+        if let Some(j) = mueve(ctx, k, n, true) {
+            self.charla.elegido = Some(self.charla.filas[orden[j]].m.id.clone());
             self.charla.mira = true;
             return;
         }
@@ -357,9 +364,12 @@ impl Ventana {
         if c != Cosa::Ayuda {
             self.teclado = None;
         }
+        if c != Cosa::Comunidad {
+            self.comunidad = None;
+        }
         // Estos se ven mejor con el panel abierto.
-        if !matches!(c, Cosa::Aspecto | Cosa::Tema | Cosa::Agrandar | Cosa::Achicar | Cosa::TamNormal | Cosa::Exportar | Cosa::Importar | Cosa::Temas | Cosa::DePantalla | Cosa::FondoChat) {
-            self.cierra_gusto(ctx);
+        if !matches!(c, Cosa::Aspecto | Cosa::Tema | Cosa::Agrandar | Cosa::Achicar | Cosa::TamNormal | Cosa::Exportar | Cosa::Importar | Cosa::Temas | Cosa::DePantalla | Cosa::FondoChat | Cosa::Personaje | Cosa::Musica) {
+            self.cierra_gusto();
         }
         if c.grupo() == Grupo::Mensaje {
             let Some(i) = self.elegido() else { return };
@@ -397,6 +407,8 @@ impl Ventana {
                 self.comandos = None;
                 self.teclado = if self.teclado.is_some() { None } else { Some(Teclado::default()) };
             }
+            Cosa::Actualizar => self.ve_novedades(ctx),
+            Cosa::Tutorial => (self.tutorial, self.tutorial_foco) = (Some(0), None),
             Cosa::Zona | Cosa::ZonaAtras => {
                 let z = match (self.zona, c == Cosa::Zona) {
                     (Zona::Lista, true) | (Zona::Escribir, false) => Zona::Mensajes,
@@ -413,12 +425,21 @@ impl Ventana {
                 self.cambia_modo(ctx, m);
             }
             Cosa::Temas => self.abre_gusto(),
+            Cosa::Personaje => self.abre_gusto_en(Seccion::Bienvenida, false),
+            Cosa::Galeria => {
+                self.abre_gusto_en(Seccion::Fondos, false);
+                self.abre_galeria(ctx, galeria::Para::Fondo);
+            }
+            Cosa::Musica => self.alterna_musica(),
             Cosa::DePantalla => {
-                self.abre_gusto_en(Seccion::Colores, false);
+                self.abre_gusto_en(Seccion::Tema, false);
+                if let Some(g) = &mut self.gusto {
+                    g.abre = Some(Bloque::Imagen);
+                }
                 self.colores_de_pantalla(ctx);
             }
             Cosa::Aspecto if self.gusto.is_some() => {
-                self.cierra_gusto(ctx);
+                self.cierra_gusto();
                 suelta_foco(ctx);
                 self.enfocar = self.zona == Zona::Escribir && abierto;
             }
@@ -519,11 +540,15 @@ impl Ventana {
                 Some(j) => self.abre_pagina(Pagina::Grupo(j)),
                 None => self.avisa("Elige un grupo primero"),
             },
+            Cosa::Comunidad => match self.chat_en_mano() {
+                Some(j) => self.alterna_comunidad(ctx, &j),
+                None => self.avisa("Elige un grupo primero"),
+            },
             _ if !abierto => self.avisa("Abre un chat primero"),
-            Cosa::FondoChat => self.abre_gusto_en(Seccion::Fondo, true),
+            Cosa::FondoChat => self.elige_para(ctx, galeria::Para::FondoDe(self.charla.jid.clone())),
             Cosa::BuscarAqui => self.en_chat = Some(EnChat::nueva()),
             Cosa::AlFinal => {
-                self.charla.elegido = self.charla.filas.last().map(|f| f.m.id.clone());
+                self.charla.elegido = self.charla.a_la_vista().last().map(|i| self.charla.filas[*i].m.id.clone());
                 self.al_final();
             }
             Cosa::FotoChat => {
@@ -587,6 +612,7 @@ impl Ventana {
         if let Some((_, a)) = de_atajo.iter().find(|x| x.0 == Cosa::Abrir) {
             let t = match a {
                 Accion::Ver => "Ver en grande",
+                Accion::Oir if m.suena() => "Oír o callar",
                 Accion::Oir => "Oír o pausar",
                 Accion::Descargar => "Descargar",
                 Accion::Enlace(_) if matches!(m.extra, Extra::Lugar(_)) => "Ver en el mapa",
@@ -654,6 +680,7 @@ impl Ventana {
                     let sino = |si: bool| Some(if si { "sí" } else { "no" });
                     let si = match c {
                         Cosa::Avisar => sino(self.aj.avisar),
+                        Cosa::Musica => self.aj.musica.ruta.is_some().then_some(if self.aj.musica.si { "sí" } else { "no" }),
                         Cosa::Muestra => Some(self.aj.muestra.dicho()),
                         Cosa::Clave => sino(self.cerrojo.puesto()),
                         Cosa::Callar => sino(self.aj.callado().is_some()),
@@ -707,7 +734,7 @@ impl Ventana {
         }
         p.i = p.i.min(v.len().saturating_sub(1));
         let mut hace = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)).then_some(p.i);
-        let r = egui::Modal::new(egui::Id::unique("comandos")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(14)).show(ctx, |ui| {
+        let r = crate::suave::ventanita(ctx, egui::Id::unique("comandos"), 14, |ui| {
             ui.set_width(480.0f32.min(ctx.content_rect().width() - 60.0));
             self.cabeza(ui, &p.pagina);
             let e = ui.add(egui::TextEdit::singleline(&mut p.buscar).hint_text(egui::RichText::new(pista).color(pal.tenue)).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 8)));
@@ -723,7 +750,6 @@ impl Ventana {
                     q if Self::vacia_comoda(q, !p.buscar.trim().is_empty()).is_some() => Self::vacia_comoda(q, !p.buscar.trim().is_empty()).unwrap_or_default(),
                     Pagina::Renombrar(_) => "Escribe el nombre nuevo",
                     Pagina::NombrarGrupo(_) => "Escribe cómo se va a llamar",
-                    Pagina::Esperan(_) if p.buscar.trim().is_empty() => "Nadie está esperando",
                     Pagina::Horario => "No se entiende. Prueba con «22:30 a 7»",
                     _ => "Nada con ese nombre",
                 };
@@ -794,6 +820,7 @@ impl Ventana {
                     self.haz(ctx, i, a);
                 }
             }
+            Haz::Elige(p) => self.elige_para(ctx, p),
             Haz::VerFoto(j) => self.pide_foto_grande(j),
             Haz::Nombrar(j, n) => self.nombra(ctx, &j, &n),
             Haz::Cambio(chat, cambio) => {
@@ -805,7 +832,6 @@ impl Ventana {
                 // De vuelta a donde se verá lo que cambió.
                 let donde = match cambio {
                     G::SoloAdmins(_) | G::Cerrado(_) | G::TodosAgregan(_) | G::Aprobar(_) | G::Temporal(_) => Pagina::AjustesGrupo(chat.clone()),
-                    G::Entra(..) => Pagina::Esperan(chat.clone()),
                     _ => Pagina::Grupo(chat.clone()),
                 };
                 let mut c = Comandos::en(donde);
@@ -821,6 +847,8 @@ impl Ventana {
             }
             Haz::Cambia(p) => self.abre_pagina(p),
             Haz::FotoGrupo(chat) => self.elige_foto(ctx, chat),
+            Haz::Solicitudes(chat) => self.abre_solicitudes(chat),
+            Haz::Puntos(chat) => self.alterna_puntos(chat),
             Haz::ChatDe(jid) => self.motor.manda(Orden::ChatDe { jid }),
             Haz::Pagina(p) => self.abre_pagina(p),
             Haz::Pregunta(p) => self.pregunta = Some(p),
@@ -928,7 +956,7 @@ impl Ventana {
             t.nota = format!("«{}» se quedó sin teclas", c.nombre());
         }
         let espera = t.espera;
-        let r = egui::Modal::new(egui::Id::unique("teclado")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(20)).show(ctx, |ui| {
+        let r = crate::suave::ventanita(ctx, egui::Id::unique("teclado"), 20, |ui| {
             let pantalla = ctx.content_rect();
             ui.set_width(600.0f32.min(pantalla.width() - 60.0));
             ui.label(egui::RichText::new("Todo con el teclado").font(tema::titulo(22.0)));
@@ -992,7 +1020,7 @@ impl Ventana {
     pub(super) fn pinta_pregunta(&mut self, ctx: &egui::Context) {
         let Some(p) = self.pregunta.take() else { return };
         let (mut si, mut no) = (false, false);
-        let r = egui::Modal::new(egui::Id::unique("pregunta")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(22)).show(ctx, |ui| {
+        let r = crate::suave::ventanita(ctx, egui::Id::unique("pregunta"), 22, |ui| {
             ui.set_width(330.0);
             ui.label(egui::RichText::new(&p.titulo).font(tema::titulo(20.0)));
             ui.add_space(4.0);
@@ -1001,7 +1029,14 @@ impl Ventana {
             (si, no) = botones(ui, p.boton);
         });
         if si {
-            self.motor.manda(p.orden);
+            match p.orden {
+                Some(o) => self.motor.manda(o),
+                None => {
+                    self.seguro = true;
+                    self.envia();
+                    self.seguro = false;
+                }
+            }
         } else if !no && !r.should_close() {
             self.pregunta = Some(p);
             return;

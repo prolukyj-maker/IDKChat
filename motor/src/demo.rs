@@ -131,6 +131,15 @@ impl Demo {
         self.texto(GRUPO, Some(&a), g - 90000, "Subí el guion a la carpeta. Falta revisar el final.");
         self.texto(GRUPO, Some(&b), g, "Ya quedó la escena 3");
         self.archivo(GRUPO, Some(&b), g + 40, Tipo::Imagen, "e3.jpg", &Self::paisaje(1000, 640), Medio { mime: "image/jpeg".into(), ancho: 1000, alto: 640, ..Default::default() }, "Escena 3, versión final");
+        for (i, (x, y)) in [(1200, 800), (800, 1200), (1000, 1000), (1400, 700), (900, 1100), (1100, 900)].into_iter().enumerate() {
+            let nombre = format!("toma{}.jpg", i + 1);
+            let datos = Self::paisaje(x, y);
+            let medio = Medio { mime: "image/jpeg".into(), ancho: x, alto: y, bytes: datos.len() as u64, ..Default::default() };
+            let texto = if i == 0 { "Las tomas de hoy" } else { "" };
+            let id = self.pon(GRUPO, Some(&b), g + 60, Contenido { tipo: Tipo::Imagen, texto: texto.into(), medio: Some(medio), album: "TOMAS".into(), ..Default::default() });
+            let ruta = self.dir.join(&nombre);
+            let _ = std::fs::write(&ruta, datos).and_then(|_| Ok(drop(self.h.pon_archivo(GRUPO, &id, &ruta))));
+        }
         let id = self.texto(GRUPO, Some(&c), g + 90, "Me encanta ese cielo");
         let _ = self.h.reacciona(GRUPO, &id, &a, "🔥");
         let _ = self.h.reacciona(GRUPO, &id, &b, "🔥");
@@ -161,6 +170,9 @@ impl Demo {
         if !voz.is_empty() {
             let onda = (0..64).map(|i| (50.0 + 48.0 * (i as f32 * 0.42).sin() * (i as f32 * 0.13).cos()) as u8).collect();
             self.archivo(&m, None, h + 210, Tipo::Voz, "v.ogg", &voz, Medio { segundos: 9, mime: "audio/ogg".into(), bytes: voz.len() as u64, onda, ..Default::default() }, "");
+            let bulla = Medio { mime: "image/webp".into(), ancho: 256, alto: 256, animado: true, segundos: 9, ..Default::default() };
+            self.archivo(&m, Some(&m), d + 126, Tipo::Sticker, "bulla.webp", STICKER, bulla, "");
+            let _ = std::fs::write(crate::sonido_de(&self.dir.join("bulla.webp")), &voz);
             let gif = self.hecho("g.mp4", &["-f", "lavfi", "-i", "mandelbrot=s=320x240:r=15", "-t", "3", "-vf", "hue=s=0", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast"]);
             self.archivo(&m, Some(&m), h + 220, Tipo::Gif, "g.mp4", &gif, Medio { mime: "video/mp4".into(), ancho: 320, alto: 240, ..Default::default() }, "");
             let vid = self.hecho("c.mp4", &["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=12", "-f", "lavfi", "-i", "sine=f=440:d=12", "-vf", "hue=s=0", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-shortest"]);
@@ -388,6 +400,8 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
     tx.manda(Evento::Contactos((0..NOMBRES.len() as u32).map(|i| (persona(i), NOMBRES[i as usize].to_owned())).chain([("573009999999@s.whatsapp.net".into(), "Zoe".into())]).collect()));
     // Lo que pasará solo dentro de un rato: respuestas y confirmaciones.
     let mut luego: VecDeque<(std::time::Instant, Orden)> = VecDeque::new();
+    // Las que llegaron juntas y faltan por hacer.
+    let mut seguidas: VecDeque<Orden> = VecDeque::new();
     // El historial de cada cuenta que se desvinculó, como en el de verdad.
     let mut cuentas = std::collections::HashMap::<String, Historial>::new();
     let en = |ms: u64| std::time::Instant::now() + Duration::from_millis(ms);
@@ -408,6 +422,7 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
         // Un programado puede estar para mañana: lo de antes no espera por él.
         luego.make_contiguous().sort_by_key(|x| x.0);
         let o = match luego.front() {
+            _ if !seguidas.is_empty() => seguidas.pop_front().expect("hay una"),
             Some((t, _)) if *t <= std::time::Instant::now() => {
                 let (_, o) = luego.pop_front().expect("hay uno");
                 match &o {
@@ -494,8 +509,13 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 }
             },
         };
+        let (o, a_todos) = if let Orden::ATodos { que, gente } = o { (*que, gente) } else { (o, vec![]) };
         match o {
             Orden::Salir => break,
+            Orden::Medios { chat } => {
+                let mensajes = d.h.medios(&chat).unwrap_or_default();
+                tx.manda(Evento::Medios { chat, mensajes });
+            }
             Orden::Abrir { chat } | Orden::PedirAlTelefono { chat } => {
                 let v = d.h.pagina(&chat, None, 60).unwrap_or_default();
                 if chat == PANAS {
@@ -510,11 +530,12 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 let v = d.h.pagina(&chat, Some((antes_de.0, &antes_de.1)), 60).unwrap_or_default();
                 tx.manda(Evento::Pagina { chat, hay_mas: v.len() == 60, mensajes: v, anteriores: true });
             }
-            Orden::Texto { chat, texto, cita, menciones } => {
+            Orden::Texto { chat, texto, cita, mut menciones } => {
+                menciones.extend_from_slice(&a_todos);
                 let cita = cita.and_then(|i| d.h.mensaje(&chat, &i).ok().flatten()).map(|m| Cita { id: m.id, autor: m.autor, texto: if m.texto.is_empty() { m.tipo.resumen().into() } else { m.texto }, dichos: Some(m.nombra.iter().map(Nombrado::escrito).collect()), ..Default::default() });
                 d.n += 1;
                 let id = format!("DEMO{:06}", d.n);
-                let _ = d.h.guarda(&Nuevo { chat: chat.clone(), id: id.clone(), autor: YO.into(), mio: true, hora: ahora(), entrega: Entrega::Pendiente, contenido: Contenido { texto, cita, nombra: Some(menciones), ..Default::default() } });
+                let _ = d.h.guarda(&Nuevo { chat: chat.clone(), id: id.clone(), autor: YO.into(), mio: true, hora: ahora(), entrega: Entrega::Pendiente, contenido: Contenido { texto, cita, nombra: Some(menciones), a_todos: !a_todos.is_empty(), ..Default::default() } });
                 d.mensaje(&chat, &id);
                 for (ms, o) in [
                     (180, Orden::Leido { chat: chat.clone() }),
@@ -527,12 +548,30 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                     luego.push_back((en(ms), o));
                 }
             }
-            Orden::Archivo { chat, ruta, texto, menciones, .. } => {
+            Orden::Archivo { chat, ruta, texto, mut menciones, .. } => {
+                menciones.extend_from_slice(&a_todos);
                 let (a, b) = image::image_dimensions(&ruta).unwrap_or((0, 0));
                 let tipo = if a > 0 { Tipo::Imagen } else { Tipo::Documento };
-                let id = d.pon(&chat, None, ahora(), Contenido { tipo, texto, nombra: Some(menciones), medio: Some(Medio { ancho: a, alto: b, nombre: ruta.file_name().map(|n| n.to_string_lossy().into()).unwrap_or_default(), ..Default::default() }), ..Default::default() });
+                let id = d.pon(&chat, None, ahora(), Contenido { tipo, texto, nombra: Some(menciones), a_todos: !a_todos.is_empty(), medio: Some(Medio { ancho: a, alto: b, nombre: ruta.file_name().map(|n| n.to_string_lossy().into()).unwrap_or_default(), ..Default::default() }), ..Default::default() });
                 let _ = d.h.pon_archivo(&chat, &id, &ruta);
                 d.mensaje(&chat, &id);
+            }
+            Orden::Album { chat, rutas, texto, cita, menciones } => {
+                let padre = format!("ALBUM{:06}", d.n);
+                if let Some(m) = cita.and_then(|i| d.h.mensaje(&chat, &i).ok().flatten()) {
+                    let _ = d.h.pon_padre(&chat, &padre, &Cita { id: m.id, autor: m.autor, texto: if m.texto.is_empty() { m.tipo.resumen().into() } else { m.texto }, ..Default::default() });
+                }
+                for (i, ruta) in rutas.into_iter().enumerate() {
+                    let (a, b) = image::image_dimensions(&ruta).unwrap_or((0, 0));
+                    let mut c = Contenido { tipo: if a > 0 { Tipo::Imagen } else { Tipo::Video }, medio: Some(Medio { ancho: a, alto: b, ..Default::default() }), album: padre.clone(), ..Default::default() };
+                    if i == 0 {
+                        let nombra = menciones.iter().chain(&a_todos).cloned().collect();
+                        (c.texto, c.nombra, c.a_todos) = (texto.clone(), Some(nombra), !a_todos.is_empty());
+                    }
+                    let id = d.pon(&chat, None, ahora(), c);
+                    let _ = d.h.pon_archivo(&chat, &id, &ruta);
+                    d.mensaje(&chat, &id);
+                }
             }
             Orden::Reaccionar { chat, id, emoji } => {
                 let _ = d.h.reacciona(&chat, &id, YO, &emoji);
@@ -617,7 +656,7 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 d.mensaje(&chat, &id);
             }
             Orden::Sticker { chat, ruta, .. } => {
-                let id = d.pon(&chat, None, ahora(), Contenido { tipo: Tipo::Sticker, medio: Some(Medio::default()), ..Default::default() });
+                let id = d.pon(&chat, None, ahora(), Contenido { tipo: Tipo::Sticker, medio: Some(Medio { segundos: std::fs::read(crate::sonido_de(&ruta)).map_or(0, |d| crate::modelo::dura_ogg(&d).unwrap_or(1)), ..Default::default() }), ..Default::default() });
                 let _ = d.h.pon_archivo(&chat, &id, &ruta);
                 d.mensaje(&chat, &id);
             }
@@ -628,7 +667,7 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
             Orden::Reenviar { chat, id, a } => {
                 if let Ok(Some(m)) = d.h.mensaje(&chat, &id) {
                     for c in a {
-                        let n = d.pon(&c, None, ahora(), Contenido { tipo: m.tipo, texto: m.texto.clone(), medio: m.medio.clone(), ..Default::default() });
+                        let n = d.pon(&c, None, ahora(), Contenido { a_todos: !a_todos.is_empty(), nombra: Some(a_todos.clone()), tipo: m.tipo, texto: m.texto.clone(), medio: m.medio.clone(), ..Default::default() });
                         if let Some(r) = &m.archivo {
                             let _ = d.h.pon_archivo(&c, &n, r);
                         }
@@ -636,7 +675,22 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                     }
                 }
             }
+            Orden::ReenviarAlbum { chat, ids, a } => {
+                for c in a {
+                    let padre = format!("ALBUM{:06}", d.n);
+                    let v: Vec<Mensaje> = ids.iter().filter_map(|i| d.h.mensaje(&chat, i).ok().flatten()).collect();
+                    for m in v {
+                        let n = d.pon(&c, None, ahora(), Contenido { tipo: m.tipo, texto: m.texto, medio: m.medio, mini: m.mini, album: padre.clone(), ..Default::default() });
+                        if let Some(r) = &m.archivo {
+                            let _ = d.h.pon_archivo(&c, &n, r);
+                        }
+                        d.mensaje(&c, &n);
+                    }
+                }
+            }
+            Orden::Varias(v) => seguidas.extend(v),
             Orden::AbrirEn { chat, id } => {
+                let id = d.h.visto_en(&chat, &id).unwrap_or(id);
                 if let Ok(Some((v, hay_antes, hay_despues))) = d.h.alrededor(&chat, &id) {
                     tx.manda(Evento::PaginaEn { chat, id, mensajes: v, hay_antes, hay_despues });
                 }
@@ -675,11 +729,11 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                     CambioGrupo::TodosAgregan(si) => g.todos_agregan = si,
                     CambioGrupo::Aprobar(si) => g.aprobar = si,
                     CambioGrupo::Temporal(s) => g.temporal = s,
-                    CambioGrupo::Entra(q, si) => {
-                        if let Some(i) = g.esperan.iter().position(|x| x.0 == q) {
-                            let (jid, nombre) = g.esperan.remove(i);
-                            g.gente.extend(si.then(|| Persona { jid, nombre, ..Default::default() }));
-                        }
+                    CambioGrupo::Entra(v, si) => {
+                        let (salen, quedan) = std::mem::take(&mut g.esperan).into_iter().partition(|x| v.contains(&x.0));
+                        g.esperan = quedan;
+                        let salen: Vec<(String, String)> = salen;
+                        g.gente.extend(salen.into_iter().filter(|_| si).map(|(jid, nombre)| Persona { jid, nombre, ..Default::default() }));
                     }
                     CambioGrupo::Agregar(v) => g.gente.extend(v.into_iter().map(|jid| Persona { nombre: d.h.nombre(&jid).unwrap_or_default(), jid, ..Default::default() })),
                     CambioGrupo::Sacar(q) => g.gente.retain(|p| p.jid != q),

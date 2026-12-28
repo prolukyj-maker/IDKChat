@@ -55,15 +55,20 @@ macro_rules! cosas {
 cosas! {
     Comandos "comandos" "Paleta de comandos" General ["Ctrl+K"];
     Ayuda "ayuda" "Ayuda y atajos" General ["F1"];
+    Tutorial "tutorial" "Ver el tutorial de bienvenida" General [];
+    Actualizar "actualizar" "Buscar actualizaciones de IDKChat" General [];
     Zona "zona" "Pasar a la zona siguiente" General ["F6"];
     ZonaAtras "zona_atras" "Pasar a la zona anterior" General ["Shift+F6"];
     IrLista "ir_lista" "Ir a la lista de chats" General ["Ctrl+L"];
     IrMensajes "ir_mensajes" "Elegir un mensaje" General ["Ctrl+Up"];
     IrEscribir "ir_escribir" "Ir a escribir" General ["Ctrl+Down"];
     Tema "tema" "Cambiar entre tinta, papel y tu tema" General [];
-    Aspecto "aspecto" "Personalizar: colores, letra, globos y fondo" General ["Ctrl+Comma"];
+    Aspecto "aspecto" "Personalizar: colores, letra, fondo, personaje y música" General ["Ctrl+Comma"];
     Temas "temas" "Temas: elegir uno, guardar el tuyo" General [];
     DePantalla "tema_pantalla" "Sacar los colores del fondo de pantalla" General [];
+    Galeria "galeria" "Fondos: elegir de tu carpeta o bajar de internet" General [];
+    Personaje "personaje" "Cambiar a IDK por una imagen o un GIF" General [];
+    Musica "musica" "Música de fondo" General [];
     Agrandar "agrandar" "Agrandar todo" General ["Ctrl+Plus" "Ctrl+Equals" "Ctrl+Shift+Plus"];
     Achicar "achicar" "Achicar todo" General ["Ctrl+Minus"];
     TamNormal "tam_normal" "Tamaño normal" General ["Ctrl+0"];
@@ -100,6 +105,7 @@ cosas! {
     PedirViejos "pedir_viejos" "Pedir mensajes anteriores al teléfono" Chats [];
     OpcionesChat "opciones_chat" "Opciones del chat" Chats ["Ctrl+M"];
     InfoGrupo "info_grupo" "Información del grupo" Chats ["Ctrl+I"];
+    Comunidad "comunidad" "Grupos de su comunidad" Chats ["Ctrl+G"];
     FondoChat "fondo_chat" "Fondo solo para este chat" Chats [];
     CerrarChat "cerrar_chat" "Cerrar el chat" Chats ["Ctrl+W"];
     Adjuntar "adjuntar" "Adjuntar archivos" Escribir ["Ctrl+O"];

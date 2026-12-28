@@ -13,9 +13,12 @@ mod externo;
 mod fotos;
 pub mod historial;
 pub mod modelo;
+mod pega;
 
 pub use comprime::se_comprime;
+pub use conexion::va_en_album;
 pub use modelo::*;
+pub use pega::{DURA_STICKER, Receta};
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -111,7 +114,16 @@ impl Motor {
         self.taller.lock().unwrap_or_else(|e| e.into_inner()).empieza(ruta, self.carpeta_envios(), self.emisor.clone());
     }
     pub fn deja_comprimir(&self, ruta: &std::path::Path) {
-        self.taller.lock().unwrap_or_else(|e| e.into_inner()).deja(ruta);
+        self.taller.lock().unwrap_or_else(|e| e.into_inner()).deja(&comprime::Clave::Achicar(ruta.to_owned()));
+    }
+    /// Hace un sticker y lo envía al terminar; mientras tanto responde
+    /// `HaciendoSticker` y al final `StickerHecho`.
+    pub fn haz_sticker(&self, r: Receta) {
+        pega::empieza(&mut self.taller.lock().unwrap_or_else(|e| e.into_inner()), r, self.carpeta.join("stickers"), self.emisor.clone(), self.ordenes.clone());
+    }
+    /// Ni se termina ni se envía.
+    pub fn deja_sticker(&self, n: u64) {
+        self.taller.lock().unwrap_or_else(|e| e.into_inner()).deja(&comprime::Clave::Sticker(n));
     }
     /// Deja una página donde el navegador la pueda leer. Se borra al salir.
     pub fn deja_vista(&self, nombre: &str, datos: &[u8]) -> std::io::Result<PathBuf> {

@@ -45,7 +45,8 @@ enum Interno {
     Grupo(Box<GrupoCrudo>),
     /// Ya se hizo algo en un grupo: hay que volver a mirarlo.
     GrupoCreado { chat: String, nombre: String, faltan: usize },
-    GrupoCambiado { chat: String, foto: bool, nota: Option<String> },
+    GrupoCambiado { chat: String, foto: bool, nota: Option<String>, admin: Option<(String, bool)> },
+    SinGrupo { chat: String, avisa: bool },
     /// Salí de ese grupo.
     Fuera(String),
     Enlace(String),
@@ -81,6 +82,8 @@ struct GrupoCrudo {
     esperan: Vec<String>,
     /// (identidad, su otra identidad, administra, lo creó)
     gente: Vec<(String, Option<String>, bool, bool)>,
+    /// Lo pidió `pide_grupo`.
+    pedido: bool,
 }
 
 /// Un trozo del historial que manda el teléfono, ya decodificado.
@@ -91,6 +94,8 @@ struct Lote {
     chats: Vec<ChatViejo>,
     mensajes: Vec<Nuevo>,
     reacciones: Vec<(String, String, String, String)>,
+    /// (chat, álbum, a qué responde)
+    albumes: Vec<(String, String, Cita)>,
     /// (chat, encuesta, quién, huellas de lo elegido, hora)
     votos: Vec<(String, String, String, Vec<Vec<u8>>, i64)>,
     avance: Option<u32>,
@@ -126,6 +131,16 @@ struct Envio {
 enum Que {
     Listo(Box<wa::Message>),
     Subir { ruta: PathBuf, texto: String, como: Como },
+    /// Varias fotos y videos: el `id` del envío es el del mensaje que los une,
+    /// y la cita es de todo el álbum.
+    Album(Vec<Pieza>),
+}
+/// Una foto o un video de un álbum que va a salir.
+struct Pieza {
+    id: String,
+    que: Que,
+    /// A quién nombra su texto.
+    nombra: Option<Box<wa::ContextInfo>>,
 }
 #[derive(Clone)]
 enum Como {
@@ -229,6 +244,8 @@ async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiv
         por_leer: VecDeque::new(),
         sin_nombre: Default::default(),
         preguntados: Default::default(),
+        pidiendo: HashMap::new(),
+        a_todos: vec![],
         turno: Arc::new(Semaphore::new(1)),
         proximo: None,
         cola: Cola::nueva(tokio::time::Instant::now()),
@@ -290,7 +307,7 @@ async fn manda_en_orden(cli: Arc<Client>, mut cola: mpsc::UnboundedReceiver<Envi
         if conectado.wait_for(|c| *c).await.is_err() {
             return;
         }
-        if matches!(e.que, Que::Subir { .. }) {
+        if matches!(e.que, Que::Subir { .. } | Que::Album(_)) {
             let (cli, itx) = (cli.clone(), itx.clone());
             tokio::spawn(async move { envia(&cli, e, &itx).await });
         } else {
@@ -299,7 +316,11 @@ async fn manda_en_orden(cli: Arc<Client>, mut cola: mpsc::UnboundedReceiver<Envi
     }
 }
 
-async fn envia(cli: &Arc<Client>, e: Envio, itx: &mpsc::UnboundedSender<Interno>) {
+async fn envia(cli: &Arc<Client>, mut e: Envio, itx: &mpsc::UnboundedSender<Interno>) {
+    if let Que::Album(v) = &mut e.que {
+        let v = std::mem::take(v);
+        return envia_album(cli, e, v, itx).await;
+    }
     let (chat, id) = (e.chat.clone(), e.id.clone());
     let tope = if matches!(e.que, Que::Subir { .. }) { 600 } else { 60 };
     let res = match tokio::time::timeout(Duration::from_secs(tope), envia_uno(cli, e)).await {
@@ -310,24 +331,96 @@ async fn envia(cli: &Arc<Client>, e: Envio, itx: &mpsc::UnboundedSender<Interno>
 }
 
 async fn envia_uno(cli: &Arc<Client>, e: Envio) -> Result<Option<Vec<u8>>, String> {
-    let (mut m, crudo) = match e.que {
-        Que::Listo(m) => (*m, None),
+    let (m, crudo) = prepara(cli, e.que).await?;
+    despacha(cli, &e.destino, &e.id, m, e.cita, e.temporal).await?;
+    Ok(crudo)
+}
+
+/// El mensaje listo para salir y, si hubo que subir algo, lo que se guarda.
+async fn prepara(cli: &Arc<Client>, que: Que) -> Result<(wa::Message, Option<Vec<u8>>), String> {
+    match que {
+        Que::Listo(m) => Ok((*m, None)),
         Que::Subir { ruta, texto, como } => {
             let m = sube(cli, &ruta, &texto, como).await?;
             let crudo = m.encode_to_vec();
-            (m, Some(crudo))
+            Ok((m, Some(crudo)))
         }
-    };
-    if let Some(x) = e.cita {
+        Que::Album(_) => Err("un álbum no va dentro de otro".into()),
+    }
+}
+
+async fn despacha(cli: &Arc<Client>, destino: &Jid, id: &str, mut m: wa::Message, cita: Option<Box<wa::ContextInfo>>, temporal: u32) -> Result<(), String> {
+    if let Some(x) = cita {
         let junto = junta(m.context_info(), *x);
         m.set_context_info(junto);
     }
-    let mut op = SendOptions::default().with_message_id(MessageId::new(&e.id).map_err(|e| e.to_string())?);
-    if e.temporal > 0 {
-        op = op.with_ephemeral_expiration(e.temporal);
+    let mut op = SendOptions::default().with_message_id(MessageId::new(id).map_err(|e| e.to_string())?);
+    if temporal > 0 {
+        op = op.with_ephemeral_expiration(temporal);
     }
-    cli.send(SendRequest::new(&e.destino, m).with_options(op)).await.map_err(|e| e.to_string())?;
-    Ok(crudo)
+    let m = crate::decodifica::prepara_sonido(m);
+    cli.send(SendRequest::new(destino, m).with_options(op)).await.map_err(|e| e.to_string()).map(|_| ())
+}
+
+/// Como lo hace idkbot: primero se sube todo, para no anunciar cuatro fotos y
+/// mandar tres; después sale el mensaje que las une y, en orden, cada una.
+async fn envia_album(cli: &Arc<Client>, e: Envio, piezas: Vec<Pieza>, itx: &mpsc::UnboundedSender<Interno>) {
+    let tarde = || "WhatsApp tardó demasiado en responder".to_owned();
+    let avisa = |id: String, res| drop(itx.send(Interno::Enviado { chat: e.chat.clone(), id, res }));
+    let mut listas = vec![];
+    for p in piezas {
+        match tokio::time::timeout(Duration::from_secs(600), prepara(cli, p.que)).await.unwrap_or_else(|_| Err(tarde())) {
+            Ok((m, crudo)) => listas.push((p.id, m, crudo, p.nombra)),
+            Err(x) => avisa(p.id, Err(x)),
+        }
+    }
+    let minuto = Duration::from_secs(60);
+    let (fotos, videos) = listas.iter().fold((0, 0), |(f, v), x| (f + u32::from(x.1.image_message.is_set()), v + u32::from(x.1.video_message.is_set())));
+    let mut cita = e.cita;
+    // Si solo quedó una, va suelta.
+    let une = fotos + videos > 1;
+    if une {
+        let r = tokio::time::timeout(minuto, despacha(cli, &e.destino, &e.id, une_album(fotos, videos), cita.take(), e.temporal)).await;
+        if let Err(x) = r.unwrap_or_else(|_| Err(tarde())) {
+            for (id, ..) in listas {
+                avisa(id, Err(x.clone()));
+            }
+            return;
+        }
+    }
+    for (id, mut m, crudo, nombra) in listas {
+        if une && (m.image_message.is_set() || m.video_message.is_set()) {
+            asocia(&mut m, &e.destino, &e.id);
+        }
+        let contexto = match (cita.take(), nombra) {
+            (Some(mut c), Some(n)) => {
+                c.mentioned_jid = n.mentioned_jid;
+                Some(c)
+            }
+            (c, n) => c.or(n),
+        };
+        let r = tokio::time::timeout(minuto, despacha(cli, &e.destino, &id, m, contexto, e.temporal)).await;
+        avisa(id, r.unwrap_or_else(|_| Err(tarde())).map(|_| crudo));
+    }
+}
+
+/// El mensaje que une un álbum: dice cuántas fotos y videos esperar.
+fn une_album(fotos: u32, videos: u32) -> wa::Message {
+    let mut a = wa::message::AlbumMessage::default();
+    a.expected_image_count = (fotos > 0).then_some(fotos);
+    a.expected_video_count = (videos > 0).then_some(videos);
+    let mut m = wa::Message::default();
+    m.album_message = MessageField::some(a);
+    m
+}
+/// La parte de un álbum que lo dice.
+fn asocia(m: &mut wa::Message, chat: &Jid, padre: &str) {
+    let mut k = wa::MessageKey::default();
+    (k.remote_jid, k.from_me, k.id) = (Some(chat.to_string()), Some(true), Some(padre.to_owned()));
+    let mut a = wa::MessageAssociation::default();
+    a.association_type = Some(wa::message_association::AssociationType::MEDIA_ALBUM);
+    a.parent_message_key = MessageField::some(k);
+    m.message_context_info.get_or_insert_default().message_association = MessageField::some(a);
 }
 
 /// Lo que ya decía el mensaje (si es reenviado, a quién nombra) más la cita.
@@ -371,6 +464,23 @@ fn tipo_de(ruta: &Path) -> Tipo {
         "video/mp4" => Tipo::Video,
         m if m.starts_with("audio/") => Tipo::Audio,
         _ => Tipo::Documento,
+    }
+}
+
+/// Las fotos y los videos se pueden mandar juntos; lo demás va suelto.
+pub fn va_en_album(ruta: &Path) -> bool {
+    matches!(tipo_de(ruta), Tipo::Imagen | Tipo::Video)
+}
+
+/// Cómo se guarda un archivo que va a salir.
+fn de_archivo(ruta: &Path, bytes: u64, texto: &str, menciones: Vec<String>) -> crate::decodifica::Contenido {
+    let (ancho, alto) = image::image_dimensions(ruta).unwrap_or((0, 0));
+    crate::decodifica::Contenido {
+        tipo: tipo_de(ruta),
+        texto: texto.trim().to_owned(),
+        medio: Some(Medio { mime: mime_de(ruta).into(), nombre: ruta.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), ancho, alto, bytes, ..Default::default() }),
+        nombra: Some(menciones),
+        ..Default::default()
     }
 }
 
@@ -467,6 +577,16 @@ async fn sube(cli: &Arc<Client>, ruta: &Path, texto: &str, como: Como) -> Result
             mime = "image/jpeg".into();
         }
     }
+    let con_sonido = if tipo == Tipo::Sticker { tokio::fs::read(sonido_de(&ruta)).await.ok() } else { None };
+    let datos = match &con_sonido {
+        // Los hechos antes podían ir quietos: sin animación no suenan.
+        Some(o) if crate::pega::dura_webp(&datos).is_none() => {
+            let ms = dura_ogg(o).unwrap_or(1).clamp(1, crate::DURA_STICKER) * 1000;
+            crate::pega::anima(&datos, ms).and_then(|d| crate::pega::firma(&d)).unwrap_or(datos)
+        }
+        _ => datos,
+    };
+    let dura_dibujo = con_sonido.as_ref().and_then(|_| crate::pega::dura_webp(&datos)).map(|ms| ms.div_ceil(1000));
     let sticker = (tipo == Tipo::Sticker).then(|| ficha_webp(&datos)).flatten();
     if tipo == Tipo::Sticker && sticker.is_none() {
         return Err("Ese archivo no es un sticker WebP".into());
@@ -532,6 +652,21 @@ async fn sube(cli: &Arc<Client>, ruta: &Path, texto: &str, como: Como) -> Result
             comun!(x);
             let (a, b, animado) = sticker.unwrap_or((512, 512, false));
             (x.width, x.height, x.is_animated) = (Some(a), Some(b), Some(animado));
+            x.sticker_sent_ts = Some(ahora() * 1000);
+            if let Some(d) = con_sonido {
+                let segundos = dura_dibujo.or_else(|| dura_ogg(&d));
+                let s = cli.upload(d, MediaType::Audio, UploadOptions::default()).await.map_err(|e| format!("No se pudo subir el sonido: {e}"))?;
+                let mut a = wa::message::AudioMessage::default();
+                a.url = Some(s.url.clone());
+                a.direct_path = Some(s.direct_path.clone());
+                a.media_key = Some(s.media_key.to_vec());
+                a.file_enc_sha256 = Some(s.file_enc_sha256.to_vec());
+                a.file_sha256 = Some(s.file_sha256.to_vec());
+                a.file_length = Some(s.file_length);
+                a.media_key_timestamp = Some(s.media_key_timestamp);
+                (a.mimetype, a.seconds) = (Some("audio/ogg; codecs=opus".into()), segundos);
+                x.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(a)));
+            }
             m.sticker_message = MessageField::some(x);
         }
         _ => {
@@ -547,7 +682,7 @@ async fn sube(cli: &Arc<Client>, ruta: &Path, texto: &str, como: Como) -> Result
 }
 
 /// Medidas de un WebP y si es animado, leyendo su cabecera.
-fn ficha_webp(d: &[u8]) -> Option<(u32, u32, bool)> {
+pub(crate) fn ficha_webp(d: &[u8]) -> Option<(u32, u32, bool)> {
     if d.len() < 30 || &d[..4] != b"RIFF" || &d[8..12] != b"WEBP" {
         return None;
     }
@@ -602,12 +737,29 @@ async fn descarga(cli: Arc<Client>, crudo: Vec<u8>, destino: PathBuf) -> Result<
     } else {
         return Err("Este mensaje no tiene archivo".into());
     };
-    let datos = cli.download(d, DownloadLimits::new(TOPE_ARCHIVO + 1024, TOPE_ARCHIVO)).await.map_err(|e| {
+    let datos = trae(&cli, d, TOPE_ARCHIVO).await?;
+    guarda_archivo(&destino, &datos).await?;
+    // Si el sonido no baja, el sticker se ve igual: al tocarlo se vuelve a pedir.
+    if let Some(a) = b.sticker_message.as_option().and_then(crate::decodifica::sonido) {
+        let r = match trae(&cli, a, TOPE_SONIDO).await {
+            Ok(d) => guarda_archivo(&sonido_de(&destino), &d).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = r {
+            log::warn!("sonido de un sticker: {e}");
+        }
+    }
+    Ok(destino)
+}
+
+/// Lo más que se baja del sonido de un sticker: se baja sin tocarlo.
+const TOPE_SONIDO: u64 = 16 * 1024 * 1024;
+
+async fn trae(cli: &Client, d: &dyn Downloadable, tope: u64) -> Result<Vec<u8>, String> {
+    cli.download(d, DownloadLimits::new(tope + 1024, tope)).await.map_err(|e| {
         let e = e.to_string();
         if e.contains("404") || e.contains("410") || e.contains("403") { "El archivo ya no está en WhatsApp".into() } else { format!("No se pudo descargar: {e}") }
-    })?;
-    guarda_archivo(&destino, &datos).await?;
-    Ok(destino)
+    })
 }
 
 /// Escribe completo o no escribe: un corte no deja un archivo a medias.
@@ -768,7 +920,11 @@ fn un_viejo(l: &mut Lote, chat: &str, w: &wa::WebMessageInfo, yo: &str) {
     if let Some(n) = w.push_name.clone().filter(|_| !mio) {
         l.nombres.push((autor.clone(), n, Origen::Perfil));
     }
-    let Decodificado::Contenido(mut c) = decodifica(m) else { return };
+    let mut c = match decodifica(m) {
+        Decodificado::Contenido(c) => c,
+        Decodificado::Album { cita: Some(c), .. } => return l.albumes.push((chat.to_owned(), id, c)),
+        _ => return,
+    };
     if c.expira > 0 && hora + i64::from(c.expira) <= ahora() {
         return;
     }
@@ -838,6 +994,11 @@ struct Nucleo {
     sin_nombre: RefCell<HashMap<String, String>>,
     /// Personas y grupos por los que ya se preguntó: una vez basta.
     preguntados: RefCell<HashSet<String>>,
+    /// Grupos por los que se preguntó y no llega respuesta. `Some`: hay que
+    /// preguntar otra vez, y si un fallo se cuenta.
+    pidiendo: HashMap<String, Option<bool>>,
+    /// A quién avisar además con lo que se está enviando.
+    a_todos: Vec<String>,
     /// Las consultas por nombres van de a una y con pausa.
     turno: Arc<Semaphore>,
     /// Cuándo volver a mirar los mensajes programados.
@@ -870,6 +1031,13 @@ impl Nucleo {
             h.une(&lid.to_non_ad_string(), &self.yo).map_err(e)?;
         }
         self.importa(&mut h);
+        // Una sola vez: los que llegaron cuando todavía se guardaban mudos.
+        if h.ajuste("stickers_con_sonido").ok().flatten().is_none() {
+            match h.marca_sonidos(dura_crudo) {
+                Ok(n) => drop(h.pon_ajuste("stickers_con_sonido", &n.to_string())),
+                Err(e) => log::warn!("stickers con sonido: {e}"),
+            }
+        }
         self.h = Some(h);
         let _ = self.manda_contactos();
         self.tx.manda(Evento::Yo { jid: self.yo.clone(), nombre: self.cli.push_name() });
@@ -1019,8 +1187,8 @@ impl Nucleo {
                 self.manda_nombres(&v)?;
                 self.tx.manda(Evento::Pagina { chat, hay_mas: v.len() == PAGINA, mensajes: v, anteriores: true });
             }
-            Orden::AbrirEn { chat, id } => match h.alrededor(&chat, &id)? {
-                Some((v, hay_antes, hay_despues)) => {
+            Orden::AbrirEn { chat, id } => match h.visto_en(&chat, &id).and_then(|id| Ok(h.alrededor(&chat, &id)?.map(|v| (id, v))))? {
+                Some((id, (v, hay_antes, hay_despues))) => {
                     self.manda_nombres(&v)?;
                     self.tx.manda(Evento::PaginaEn { chat: chat.clone(), id, mensajes: v, hay_antes, hay_despues });
                     self.abierto = chat;
@@ -1047,23 +1215,19 @@ impl Nucleo {
             Orden::QuitarSticker { ruta } => {
                 h.quita_sticker(&ruta)?;
                 if ruta.starts_with(self.carpeta.join("stickers")) {
-                    let _ = std::fs::remove_file(&ruta);
+                    let _ = (std::fs::remove_file(&ruta), std::fs::remove_file(sonido_de(&ruta)));
                 }
                 self.tx.manda(Evento::Stickers(h.stickers()?));
             }
             Orden::GuardarSticker { chat, id } => {
-                if let Some(a) = h.mensaje(&chat, &id)?.filter(|m| m.tipo == Tipo::Sticker).and_then(|m| m.archivo) {
-                    let dir = self.carpeta.join("stickers");
-                    let copia = std::fs::read(&a).and_then(|d| {
-                        crate::crear_privada(&dir)?;
-                        let r = dir.join(format!("{}.webp", crate::huella(&d)));
-                        std::fs::write(&r, d).map(|_| r)
-                    });
-                    match copia {
+                if let Some(a) = h.mensaje(&chat, &id)?.filter(|m| m.tipo == Tipo::Sticker).and_then(|m| m.archivo.clone().map(|a| (a, m.suena()))) {
+                    let (a, suena) = a;
+                    match guarda_sticker(&a, &self.carpeta.join("stickers")) {
                         Ok(r) => {
                             h.usa_sticker(&r, ahora())?;
                             self.tx.manda(Evento::Stickers(h.stickers()?));
-                            self.tx.manda(Evento::Aviso("Sticker guardado".into()));
+                            let mudo = suena && !sonido_de(&r).is_file();
+                            self.tx.manda(Evento::Aviso(if mudo { "Sticker guardado sin sonido: todavía no se ha descargado" } else { "Sticker guardado" }.into()));
                         }
                         Err(e) => self.tx.manda(Evento::Aviso(format!("No se pudo guardar el sticker: {e}"))),
                     }
@@ -1084,23 +1248,10 @@ impl Nucleo {
                     self.tx.manda(Evento::Aviso(if peso == 0 { "Ese archivo está vacío o no se puede leer".into() } else { "El archivo pasa de 64 MB".into() }));
                     return Ok(());
                 }
-                let medidas = image::image_dimensions(&ruta).unwrap_or((0, 0));
-                let c = crate::decodifica::Contenido {
-                    tipo: tipo_de(&ruta),
-                    texto: texto.trim().to_owned(),
-                    medio: Some(Medio {
-                        mime: mime_de(&ruta).into(),
-                        nombre: ruta.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                        ancho: medidas.0,
-                        alto: medidas.1,
-                        bytes: peso,
-                        ..Default::default()
-                    }),
-                    nombra: Some(menciones),
-                    ..Default::default()
-                };
+                let c = de_archivo(&ruta, peso, &texto, menciones);
                 self.nuevo_envio(chat, c, Some(ruta.clone()), Que::Subir { ruta, texto: texto.trim().to_owned(), como: Como::Archivo }, cita)?;
             }
+            Orden::Album { chat, rutas, texto, cita, menciones } => self.nuevo_album(chat, rutas, texto, cita, menciones)?,
             Orden::Voz { chat, ruta, segundos, onda, cita } => {
                 let medio = Medio { mime: "audio/ogg; codecs=opus".into(), segundos, onda: onda.clone(), bytes: std::fs::metadata(&ruta).map(|m| m.len()).unwrap_or(0), ..Default::default() };
                 let c = crate::decodifica::Contenido { tipo: Tipo::Voz, medio: Some(medio), ..Default::default() };
@@ -1109,11 +1260,29 @@ impl Nucleo {
             Orden::Sticker { chat, ruta, cita } => {
                 h.usa_sticker(&ruta, ahora())?;
                 let animado = std::fs::read(&ruta).ok().and_then(|d| ficha_webp(&d)).is_some_and(|f| f.2);
-                let c = crate::decodifica::Contenido { tipo: Tipo::Sticker, medio: Some(Medio { mime: "image/webp".into(), animado, ..Default::default() }), ..Default::default() };
+                let segundos = std::fs::read(sonido_de(&ruta)).map_or(0, |d| dura_ogg(&d).unwrap_or(1));
+                let c = crate::decodifica::Contenido { tipo: Tipo::Sticker, medio: Some(Medio { mime: "image/webp".into(), animado, segundos, ..Default::default() }), ..Default::default() };
                 self.nuevo_envio(chat, c, Some(ruta.clone()), Que::Subir { ruta, texto: String::new(), como: Como::Sticker }, cita)?;
             }
             Orden::Editar { chat, id, texto, menciones } => self.edita(chat, id, texto, menciones)?,
             Orden::Reenviar { chat, id, a } => self.reenvia(&chat, &id, a)?,
+            Orden::ReenviarAlbum { chat, ids, a } => self.reenvia_album(&chat, ids, a)?,
+            Orden::Varias(v) => {
+                for o in v {
+                    self.orden(o)?;
+                }
+            }
+            Orden::ATodos { que, gente } => {
+                self.a_todos = gente;
+                let r = self.orden(*que);
+                self.a_todos.clear();
+                r?;
+            }
+            Orden::Medios { chat } => {
+                let mensajes = h.medios(&chat)?;
+                self.manda_nombres(&mensajes)?;
+                self.tx.manda(Evento::Medios { chat, mensajes });
+            }
             Orden::Reintentar { chat, id } => self.reintenta(&chat, &id)?,
             Orden::Reaccionar { chat, id, emoji } => self.reacciona(chat, id, emoji)?,
             Orden::EliminarParaTodos { chat, id } => self.elimina(chat, id)?,
@@ -1238,6 +1407,7 @@ impl Nucleo {
         let temporal = h.temporal(&chat)?;
         c.expira = temporal;
         c.cita = cita.as_ref().map(|c| c.0.clone());
+        self.nombra_a_todos(&mut c);
         // Lo que nombra el texto va en el mismo sitio que la cita.
         let nombra = c.nombra.clone().unwrap_or_default();
         h.guarda(&Nuevo { chat: chat.clone(), id: id.clone(), autor: self.yo.clone(), mio: true, hora: ahora(), entrega: Entrega::Pendiente, contenido: c })?;
@@ -1249,13 +1419,116 @@ impl Nucleo {
         Ok(())
     }
 
+    /// A todos: quien no salga en el texto recibe el aviso igual.
+    fn nombra_a_todos(&self, c: &mut crate::decodifica::Contenido) {
+        if !self.a_todos.is_empty() {
+            let v = c.nombra.get_or_insert_default();
+            v.extend(self.a_todos.iter().filter(|j| !v.contains(j)).cloned().collect::<Vec<_>>());
+            c.a_todos = true;
+        }
+    }
+
+    /// Varias fotos y videos juntos. El texto, y a quién nombra, va con la
+    /// primera; la cita, con el mensaje que las une.
+    fn nuevo_album(&mut self, chat: String, rutas: Vec<PathBuf>, texto: String, cita: Option<String>, menciones: Vec<String>) -> Db {
+        let pesa = |r: &PathBuf| std::fs::metadata(r).map(|m| m.len()).unwrap_or(0);
+        let (mut van, no): (Vec<_>, Vec<_>) = rutas.into_iter().map(|r| (pesa(&r), r)).partition(|(p, _)| (1..=TOPE_ARCHIVO).contains(p));
+        if !no.is_empty() {
+            self.tx.manda(Evento::Aviso(format!("{} no se pudieron enviar: están vacíos o pasan de 64 MB", no.len())));
+        }
+        if van.len() < 2 {
+            return match van.pop() {
+                Some((_, ruta)) => self.orden(Orden::Archivo { chat, ruta, texto, cita, menciones }),
+                None => Ok(()),
+            };
+        }
+        let (mut texto, mut menciones) = (texto.trim().to_owned(), menciones);
+        let v = van
+            .into_iter()
+            .map(|(peso, ruta)| {
+                let texto = std::mem::take(&mut texto);
+                let c = de_archivo(&ruta, peso, &texto, std::mem::take(&mut menciones));
+                (c, Some(ruta.clone()), Que::Subir { ruta, texto, como: Como::Archivo })
+            })
+            .collect();
+        self.manda_album(chat, v, cita)
+    }
+
+    fn manda_album(&mut self, chat: String, v: Vec<(crate::decodifica::Contenido, Option<PathBuf>, Que)>, cita: Option<String>) -> Db {
+        let Some(destino) = self.destino(&chat)? else { return Ok(()) };
+        let cita = self.cita(&chat, cita)?;
+        let padre = self.cli.generate_message_id().as_str().to_owned();
+        let h = self.h.as_ref().expect("solo se llama con historial");
+        let temporal = h.temporal(&chat)?;
+        if let Some((c, _)) = &cita {
+            h.pon_padre(&chat, &padre, c)?;
+        }
+        let hora = ahora();
+        let mut piezas = vec![];
+        for (i, (mut c, archivo, que)) in v.into_iter().enumerate() {
+            (c.expira, c.album, c.lugar) = (temporal, padre.clone(), Some(i as u32));
+            // Un aviso basta.
+            if i == 0 {
+                self.nombra_a_todos(&mut c);
+            }
+            let nombra = con_quien(None, c.nombra.clone().unwrap_or_default());
+            let id = self.cli.generate_message_id().as_str().to_owned();
+            h.guarda(&Nuevo { chat: chat.clone(), id: id.clone(), autor: self.yo.clone(), mio: true, hora, entrega: Entrega::Pendiente, contenido: c })?;
+            if let Some(a) = &archivo {
+                h.pon_archivo(&chat, &id, a)?;
+            }
+            piezas.push(Pieza { id, que, nombra });
+        }
+        for p in &piezas {
+            self.manda_mensaje(&chat, &p.id)?;
+        }
+        let _ = self.etx.send(Envio { chat, id: padre, destino, que: Que::Album(piezas), cita: cita.map(|c| Box::new(c.1)), temporal });
+        Ok(())
+    }
+
+    /// De un álbum se reintenta de una vez todo lo que no salió: junto si son
+    /// varias, y suelta si es una sola.
     fn reintenta(&mut self, chat: &str, id: &str) -> Db {
         let h = self.h.as_ref().expect("solo se llama con historial");
         let Some(m) = h.mensaje(chat, id)? else { return Ok(()) };
-        let que = if let Some(x) = h.crudo(chat, id)?.and_then(|c| protobuf_codec::message_decode(&c[..]).ok()) {
-            Que::Listo(Box::new(x))
+        if m.album.is_empty() {
+            return self.reintenta_uno(chat, id);
+        }
+        let v = h.fallidos_de(chat, &m.album)?;
+        if v.len() < 2 {
+            h.muda_de_album(chat, id, None)?;
+            return self.reintenta_uno(chat, id);
+        }
+        let Some(destino) = self.destino(chat)? else { return Ok(()) };
+        let padre = self.cli.generate_message_id().as_str().to_owned();
+        let temporal = h.temporal(chat)?;
+        let cita = self.cita(chat, m.cita.map(|c| c.id))?.map(|c| Box::new(c.1));
+        let mut piezas = vec![];
+        for (i, id) in v.into_iter().enumerate() {
+            let Some(m) = h.mensaje(chat, &id)? else { continue };
+            let Some(que) = self.otra_vez(&m)? else { continue };
+            h.muda_de_album(chat, &id, Some((&padre, i as u32)))?;
+            h.a_pendiente(chat, &id)?;
+            let nombra = con_quien(None, self.nombrados(&m)?);
+            piezas.push(Pieza { id, que, nombra });
+        }
+        for p in &piezas {
+            self.manda_mensaje(chat, &p.id)?;
+        }
+        let _ = self.etx.send(Envio { chat: chat.into(), id: padre, destino, que: Que::Album(piezas), cita, temporal });
+        Ok(())
+    }
+    fn nombrados(&self, m: &Mensaje) -> Db<Vec<String>> {
+        let h = self.h.as_ref().expect("solo se llama con historial");
+        Ok(if m.a_todos { h.nombrados_en(&m.chat, &m.id)? } else { m.nombra.iter().map(Nombrado::escrito).collect() })
+    }
+    /// Lo que hay que hacer para mandar de nuevo ese mensaje.
+    fn otra_vez(&self, m: &Mensaje) -> Db<Option<Que>> {
+        let h = self.h.as_ref().expect("solo se llama con historial");
+        Ok(if let Some(x) = h.crudo(&m.chat, &m.id)?.and_then(|c| protobuf_codec::message_decode(&c[..]).ok()) {
+            Some(Que::Listo(Box::new(x)))
         } else if m.tipo == Tipo::Texto {
-            Que::Listo(Box::new(wa::Message::text(m.texto.clone())))
+            Some(Que::Listo(Box::new(wa::Message::text(m.texto.clone()))))
         } else if let Some(ruta) = m.archivo.clone() {
             let como = match m.tipo {
                 Tipo::Voz => {
@@ -1265,15 +1538,20 @@ impl Nucleo {
                 Tipo::Sticker => Como::Sticker,
                 _ => Como::Archivo,
             };
-            Que::Subir { ruta, texto: m.texto.clone(), como }
+            Some(Que::Subir { ruta, texto: m.texto.clone(), como })
         } else {
-            return Ok(());
-        };
+            None
+        })
+    }
+    fn reintenta_uno(&mut self, chat: &str, id: &str) -> Db {
+        let h = self.h.as_ref().expect("solo se llama con historial");
+        let Some(m) = h.mensaje(chat, id)? else { return Ok(()) };
+        let Some(que) = self.otra_vez(&m)? else { return Ok(()) };
         if !h.a_pendiente(chat, id)? {
             return Ok(());
         }
         let temporal = h.temporal(chat)?;
-        let nombra = m.nombra.iter().map(Nombrado::escrito).collect();
+        let nombra = self.nombrados(&m)?;
         let cita = con_quien(self.cita(chat, m.cita.map(|c| c.id))?.map(|c| c.1), nombra);
         if let Some(destino) = self.destino(chat)? {
             // El mismo identificador: si el primero sí había llegado, WhatsApp
@@ -1399,8 +1677,9 @@ impl Nucleo {
 
     fn elimina(&mut self, chat: String, id: String) -> Db {
         let h = self.h.as_ref().expect("solo se llama con historial");
-        let Some(m) = h.mensaje(&chat, &id)?.filter(|m| m.mio) else { return Ok(()) };
-        if m.entrega <= Entrega::Pendiente {
+        // Lo de otra persona solo lo puede quitar quien administra el grupo.
+        let Some(m) = h.mensaje(&chat, &id)?.filter(|m| m.mio || chat.ends_with("@g.us")) else { return Ok(()) };
+        if m.mio && m.entrega <= Entrega::Pendiente {
             // Nunca salió: basta con quitarlo de aquí.
             if m.entrega == Entrega::Fallo {
                 h.quita(&chat, &id)?;
@@ -1413,7 +1692,8 @@ impl Nucleo {
         let (cli, itx) = (self.cli.clone(), self.itx.clone());
         tokio::spawn(async move {
             let r = async {
-                let r = MessageRef::new(&j, MessageId::new(&id).map_err(|e| e.to_string())?, None, true).map_err(|e| e.to_string())?;
+                let autor = if m.mio { None } else { Some(m.autor.parse::<Jid>().map_err(|e| e.to_string())?) };
+                let r = MessageRef::new(&j, MessageId::new(&id).map_err(|e| e.to_string())?, autor.as_ref(), m.mio).map_err(|e| e.to_string())?;
                 cli.revoke_message(&r).await.map_err(|e| e.to_string())
             }
             .await;
@@ -1428,7 +1708,8 @@ impl Nucleo {
     fn baja(&mut self, chat: String, id: String) -> Db {
         let h = self.h.as_ref().expect("solo se llama con historial");
         let Some(m) = h.mensaje(&chat, &id)? else { return Ok(()) };
-        if let Some(a) = m.archivo.filter(|a| a.is_file()) {
+        let mudo = m.suena() && m.que_suena().is_none();
+        if let Some(a) = m.archivo.filter(|a| a.is_file() && !mudo) {
             self.tx.manda(Evento::Descargado { chat, id, archivo: a });
             return Ok(());
         }
@@ -1629,12 +1910,19 @@ impl Nucleo {
             return Ok(());
         }
         let Ok(j) = chat.parse::<Jid>() else { return Ok(()) };
+        // Si ya hay una pregunta en camino, puede traer lo de antes de un
+        // cambio: se vuelve a preguntar cuando llegue.
+        if let Some(otra) = self.pidiendo.get_mut(&chat) {
+            *otra = Some(avisa || *otra == Some(true));
+            return Ok(());
+        }
+        self.pidiendo.insert(chat.clone(), None);
         self.preguntados.borrow_mut().insert(chat.clone());
         let (cli, itx, yo) = (self.cli.clone(), self.itx.clone(), self.yo.clone());
         tokio::spawn(async move {
             match cli.groups().fetch_metadata(&j).await {
                 Ok(m) => {
-                    let mut g = GrupoCrudo::de(chat, m);
+                    let mut g = GrupoCrudo { pedido: true, ..GrupoCrudo::de(chat, m) };
                     // Quién espera entrar solo se lo dicen a quien administra.
                     let soy_admin = g.gente.iter().any(|p| p.2 && (p.0 == yo || p.1.as_ref() == Some(&yo)));
                     if g.aprobar && soy_admin {
@@ -1647,9 +1935,7 @@ impl Nucleo {
                 }
                 Err(e) => {
                     log::warn!("grupo: {e}");
-                    if avisa {
-                        let _ = itx.send(Interno::Aviso("No se pudo consultar el grupo. Quizá ya no estás en él.".into()));
-                    }
+                    let _ = itx.send(Interno::SinGrupo { chat, avisa });
                 }
             }
         });
@@ -1748,9 +2034,10 @@ impl Nucleo {
         Ok(())
     }
 
-    fn reenvia(&mut self, chat: &str, id: &str, a: Vec<String>) -> Db {
+    /// Lo que sale al reenviar ese mensaje, si se puede.
+    fn para_reenviar(&self, chat: &str, id: &str) -> Db<Option<(crate::decodifica::Contenido, Option<PathBuf>, wa::Message)>> {
         let h = self.h.as_ref().expect("solo se llama con historial");
-        let Some(m) = h.mensaje(chat, id)? else { return Ok(()) };
+        let Some(m) = h.mensaje(chat, id)? else { return Ok(None) };
         // Lo temporal no se saca de su chat.
         let base = match h.crudo(chat, id)?.and_then(|c| protobuf_codec::message_decode(&c[..]).ok()) {
             _ if m.caduca > 0 || matches!(m.tipo, Tipo::UnaVez | Tipo::Eliminado) => None,
@@ -1759,17 +2046,44 @@ impl Nucleo {
             _ if !m.texto.is_empty() && !m.tipo.tiene_archivo() => Some(wa::Message::text(m.texto.clone())),
             _ => None,
         };
-        let Some(base) = base else {
-            self.tx.manda(Evento::Aviso("Ese mensaje no se puede reenviar".into()));
-            return Ok(());
-        };
+        let Some(base) = base else { return Ok(None) };
         let base = base.prepare_for_forward();
         // Lo que se manda como texto, texto es.
         let tipo = if base.text_content().is_some() { Tipo::Texto } else { m.tipo };
-        let extra = if tipo == Tipo::Texto { Extra::Nada } else { m.extra.clone() };
+        let extra = if tipo == Tipo::Texto { Extra::Nada } else { m.extra };
+        let c = crate::decodifica::Contenido { tipo, crudo: h_crudo(&base, tipo), texto: m.texto, medio: m.medio, mini: m.mini, extra, nombra: Some(m.nombra.iter().map(Nombrado::escrito).collect()), ..Default::default() };
+        Ok(Some((c, m.archivo, base)))
+    }
+
+    fn reenvia(&mut self, chat: &str, id: &str, a: Vec<String>) -> Db {
         for d in a.into_iter().take(10) {
-            let c = crate::decodifica::Contenido { tipo, texto: m.texto.clone(), medio: m.medio.clone(), mini: m.mini.clone(), crudo: h_crudo(&base, tipo), extra: extra.clone(), nombra: Some(m.nombra.iter().map(Nombrado::escrito).collect()), ..Default::default() };
-            self.nuevo_envio(d, c, m.archivo.clone(), Que::Listo(Box::new(base.clone())), None)?;
+            let Some((c, archivo, base)) = self.para_reenviar(chat, id)? else {
+                self.tx.manda(Evento::Aviso("Ese mensaje no se puede reenviar".into()));
+                return Ok(());
+            };
+            self.nuevo_envio(d, c, archivo, Que::Listo(Box::new(base)), None)?;
+        }
+        Ok(())
+    }
+
+    /// Un álbum se reenvía como álbum.
+    fn reenvia_album(&mut self, chat: &str, ids: Vec<String>, a: Vec<String>) -> Db {
+        for d in a.into_iter().take(10) {
+            let mut v = vec![];
+            for id in &ids {
+                v.extend(self.para_reenviar(chat, id)?.map(|(c, archivo, base)| (c, archivo, Que::Listo(Box::new(base)))));
+            }
+            if v.len() < ids.len() {
+                self.tx.manda(Evento::Aviso(if v.is_empty() { "Ese álbum no se puede reenviar".into() } else { format!("{} no se pudieron reenviar", ids.len() - v.len()) }));
+            }
+            match v.len() {
+                0 => return Ok(()),
+                1 => {
+                    let (c, archivo, que) = v.remove(0);
+                    self.nuevo_envio(d, c, archivo, que, None)?;
+                }
+                _ => self.manda_album(d, v, None)?,
+            }
         }
         Ok(())
     }
@@ -2363,7 +2677,16 @@ impl Nucleo {
                     self.manda_mensaje(&chat, &id)?;
                 }
             }
+            Decodificado::Album { cita, .. } => {
+                if let Some(c) = cita {
+                    let id = m.info.id.to_string();
+                    h.pon_padre(&chat, &id, &c)?;
+                    // Las fotos pudieron llegar antes.
+                    self.manda_mensaje(&chat, &h.visto_en(&chat, &id)?)?;
+                }
+            }
             Decodificado::Reacciona { id, emoji } => {
+                let id = h.visto_en(&chat, &id)?;
                 h.reacciona(&chat, &id, &quien, &emoji)?;
                 self.manda_mensaje(&chat, &id)?;
             }
@@ -2557,9 +2880,24 @@ impl Nucleo {
                     Err(e) => self.tx.manda(Evento::Aviso(e)),
                 }
             }
+            Interno::SinGrupo { chat, avisa } => match self.pidiendo.remove(&chat).flatten() {
+                Some(otra) => self.pide_grupo(chat, avisa || otra)?,
+                None if avisa => self.tx.manda(Evento::Aviso("No se pudo consultar el grupo. Quizá ya no estás en él.".into())),
+                None => {}
+            },
             Interno::Grupo(g) => {
+                if g.pedido {
+                    // Mientras venía cambió algo: esto ya es viejo.
+                    if let Some(avisa) = self.pidiendo.remove(&g.chat).flatten()
+                        && *self.conectado.borrow()
+                    {
+                        return self.pide_grupo(g.chat, avisa);
+                    }
+                } else if self.pidiendo.contains_key(&g.chat) {
+                    return Ok(());
+                }
                 let Some(h) = &self.h else { return Ok(()) };
-                let GrupoCrudo { chat, nombre, descripcion, cerrado, todos_agregan, solo_admins, aprobar, temporal, esperan, gente } = *g;
+                let GrupoCrudo { chat, nombre, descripcion, cerrado, todos_agregan, solo_admins, aprobar, temporal, esperan, gente, .. } = *g;
                 if let Some(n) = &nombre {
                     self.chats_sucios |= h.nombra(&chat, n, Origen::Guardado)?;
                 }
@@ -2604,7 +2942,10 @@ impl Nucleo {
                     gente: v,
                 })));
             }
-            Interno::GrupoCambiado { chat, foto, nota } => {
+            Interno::GrupoCambiado { chat, foto, nota, admin } => {
+                if let Some((quien, si)) = admin {
+                    self.tx.manda(Evento::Administra { chat: chat.clone(), quien, si });
+                }
                 if let Some(n) = nota {
                     self.tx.manda(Evento::Aviso(n));
                 }
@@ -2745,7 +3086,12 @@ impl Nucleo {
                 }
             }
             hay_estados = l.mensajes.iter().any(|m| m.chat == ESTADOS);
-            for mut m in l.mensajes {
+            for (c, id, cita) in &l.albumes {
+                h.pon_padre(&h.canonico(c)?, id, cita)?;
+            }
+            // Vienen del más nuevo al más viejo, y las fotos de un álbum pueden
+            // ser del mismo segundo: al derecho quedan en su orden.
+            for mut m in l.mensajes.into_iter().rev() {
                 m.chat = h.canonico(&m.chat)?;
                 h.guarda(&m)?;
             }
@@ -2792,6 +3138,7 @@ impl GrupoCrudo {
             aprobar: m.membership_approval,
             temporal: m.ephemeral.and_then(|e| e.expiration).unwrap_or(0),
             esperan: vec![],
+            pedido: false,
             gente: m
                 .participants
                 .into_iter()
@@ -2810,6 +3157,7 @@ async fn administra(cli: &Arc<Client>, j: &Jid, chat: &str, c: CambioGrupo) -> R
     let e = |e: whatsapp_rust::GroupError| e.to_string();
     let quien = |q: &str| q.parse::<Jid>().map_err(|e| e.to_string());
     let (mut nota, mut foto) = (None, false);
+    let mut admin = if let CambioGrupo::Admin(q, si) = &c { Some((q.clone(), *si)) } else { None };
     let r = match c {
         CambioGrupo::Nombre(n) => {
             g.set_subject(j, whatsapp_rust::GroupSubject::new(n.trim()).map_err(|_| "ese nombre es demasiado largo".to_owned())?).await.map_err(e)?;
@@ -2843,8 +3191,8 @@ async fn administra(cli: &Arc<Client>, j: &Jid, chat: &str, c: CambioGrupo) -> R
             g.set_membership_approval(j, if si { Q::On } else { Q::Off }).await.map(|_| vec![]).map_err(e)?
         }
         CambioGrupo::Temporal(s) => g.set_ephemeral(j, s).await.map(|_| vec![]).map_err(e)?,
-        CambioGrupo::Entra(q, true) => g.approve_membership_requests(j, &[quien(&q)?]).await.map_err(e)?,
-        CambioGrupo::Entra(q, false) => g.reject_membership_requests(j, &[quien(&q)?]).await.map_err(e)?,
+        CambioGrupo::Entra(v, true) => g.approve_membership_requests(j, &v.iter().map(|q| quien(q)).collect::<Result<Vec<_>, _>>()?).await.map_err(e)?,
+        CambioGrupo::Entra(v, false) => g.reject_membership_requests(j, &v.iter().map(|q| quien(q)).collect::<Result<Vec<_>, _>>()?).await.map_err(e)?,
         CambioGrupo::Salir => {
             g.leave(j).await.map_err(e)?;
             return Ok(Interno::Fuera(chat.to_owned()));
@@ -2852,8 +3200,9 @@ async fn administra(cli: &Arc<Client>, j: &Jid, chat: &str, c: CambioGrupo) -> R
     };
     if let Some(f) = r.iter().find(|p| !p.is_ok()) {
         nota = Some(no_se_pudo(f.error.as_deref().unwrap_or("")));
+        admin = None;
     }
-    Ok(Interno::GrupoCambiado { chat: chat.to_owned(), foto, nota })
+    Ok(Interno::GrupoCambiado { chat: chat.to_owned(), foto, nota, admin })
 }
 
 /// Por qué no se pudo con una persona, según el código de WhatsApp.
@@ -2929,10 +3278,32 @@ fn con_menciones(texto: String, menciones: Vec<String>) -> wa::Message {
     wa::Message::text_with_context(texto, x)
 }
 
+/// Lo que dura el sonido de un sticker guardado; 0 si no trae.
+fn dura_crudo(c: &[u8]) -> u32 {
+    match protobuf_codec::message_decode(c).map(|m| decodifica(&m)) {
+        Ok(Decodificado::Contenido(c)) if c.tipo == Tipo::Sticker => c.medio.map_or(0, |m| m.segundos),
+        _ => 0,
+    }
+}
+
+/// Copia un sticker a la colección, con su sonido si lo tiene. Dos con el mismo
+/// dibujo y distinto sonido son dos.
+fn guarda_sticker(a: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    let d = std::fs::read(a)?;
+    let sonido = std::fs::read(sonido_de(a)).ok();
+    crate::crear_privada(dir)?;
+    let r = dir.join(format!("{}.webp", crate::huella(&[&d[..], sonido.as_deref().unwrap_or_default()].concat())));
+    if let Some(s) = sonido {
+        std::fs::write(sonido_de(&r), s)?;
+    }
+    std::fs::write(&r, d).map(|_| r)
+}
+
 /// Solo borra lo que descargó la app. Un archivo enviado desde tus carpetas
 /// es tuyo y no se toca.
 fn borra_medio(carpeta: &Path, a: Option<PathBuf>) {
     if let Some(a) = a.filter(|a| a.starts_with(carpeta.join("medios"))) {
+        let _ = std::fs::remove_file(sonido_de(&a));
         let _ = std::fs::remove_file(a);
     }
 }
@@ -2979,6 +3350,8 @@ mod pruebas {
             por_leer: VecDeque::new(),
             sin_nombre: Default::default(),
             preguntados: Default::default(),
+            pidiendo: HashMap::new(),
+        a_todos: vec![],
             turno: Arc::new(Semaphore::new(1)),
             proximo: None,
             cola: Cola::nueva(tokio::time::Instant::now()),
@@ -3197,6 +3570,32 @@ mod pruebas {
         n.orden(Orden::Texto { chat: GRUPO.into(), texto: "@573001 ven".into(), cita: None, menciones: vec![ANA.into()] }).unwrap();
         let Que::Listo(m) = erx.try_recv().unwrap().que else { panic!() };
         assert_eq!(m.extended_text_message.as_option().unwrap().context_info.as_option().unwrap().mentioned_jid, [ANA]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn avisa_a_todos_sin_nombrarlos() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, mut erx) = nucleo(d.path()).await;
+        n.recibe(&llega(GRUPO, ANA, None, false, "A", wa::Message::text("mira"))).await.unwrap();
+        let gente = vec![ANA.to_owned(), "77@lid".to_owned()];
+        let a_todos = |o: Orden| Orden::ATodos { que: Box::new(o), gente: gente.clone() };
+        let dice = |t: &str| Orden::Texto { chat: GRUPO.into(), texto: t.into(), cita: None, menciones: vec![ANA.into()] };
+        n.orden(a_todos(dice("@573001 vengan"))).unwrap();
+        let e = erx.try_recv().unwrap();
+        assert_eq!(e.cita.as_ref().unwrap().mentioned_jid, gente, "cada quien una vez");
+        let Que::Listo(m) = e.que else { panic!() };
+        assert_eq!(m.text_content(), Some("@573001 vengan"));
+        assert!(n.h.as_ref().unwrap().mensaje(GRUPO, &e.id).unwrap().unwrap().a_todos);
+        // Si falla y se reintenta, el aviso no se pierde.
+        n.interno(Interno::Enviado { chat: GRUPO.into(), id: e.id.clone(), res: Err("sin red".into()) }).unwrap();
+        n.orden(Orden::Reintentar { chat: GRUPO.into(), id: e.id.clone() }).unwrap();
+        assert_eq!(erx.try_recv().unwrap().cita.unwrap().mentioned_jid, gente);
+        // Repetir un mensaje, y que el siguiente ya no avise a nadie de más.
+        n.orden(a_todos(Orden::Reenviar { chat: GRUPO.into(), id: "A".into(), a: vec![GRUPO.into()] })).unwrap();
+        assert_eq!(erx.try_recv().unwrap().cita.unwrap().mentioned_jid, gente);
+        n.orden(Orden::Texto { chat: GRUPO.into(), texto: "ya".into(), cita: None, menciones: vec![] }).unwrap();
+        assert!(erx.try_recv().unwrap().cita.is_none());
+        drop(rx);
     }
 
     fn nombra(t: &str, a: &[&str]) -> wa::Message {
@@ -3483,6 +3882,31 @@ mod pruebas {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn lo_que_venia_en_camino_no_deshace_un_cambio() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, _e) = nucleo(d.path()).await;
+        n.recibe(&llega(GRUPO, ANA, None, false, "A", wa::Message::text("hola"))).await.unwrap();
+        let llega_grupo = |pedido, admin| Interno::Grupo(Box::new(GrupoCrudo { chat: GRUPO.into(), pedido, gente: vec![(ANA.to_owned(), None, admin, false)], ..Default::default() }));
+        let grupos = || rx.try_iter().filter_map(|e| if let Evento::Grupo(g) = e { Some(g.gente[0].admin) } else { None }).collect::<Vec<_>>();
+        n.pide_grupo(GRUPO.into(), false).unwrap();
+        // Se le quita el cargo mientras la respuesta de antes viene en camino.
+        n.interno(Interno::GrupoCambiado { chat: GRUPO.into(), foto: false, nota: None, admin: Some((ANA.into(), false)) }).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::Administra { quien, si: false, .. } if quien == ANA)), "se sabe enseguida");
+        n.interno(llega_grupo(true, true)).unwrap();
+        assert!(grupos().is_empty(), "lo viejo no se cuenta");
+        assert_eq!(n.pidiendo.get(GRUPO), Some(&None), "y se vuelve a preguntar");
+        n.interno(llega_grupo(false, true)).unwrap();
+        assert!(grupos().is_empty(), "ni lo que se preguntó por otro lado");
+        n.interno(llega_grupo(true, false)).unwrap();
+        assert_eq!(grupos(), [false]);
+        assert!(n.pidiendo.is_empty());
+        // Un fallo tampoco deja el grupo sin poder preguntarse.
+        n.pide_grupo(GRUPO.into(), true).unwrap();
+        n.interno(Interno::SinGrupo { chat: GRUPO.into(), avisa: true }).unwrap();
+        assert!(n.pidiendo.is_empty() && rx.try_iter().any(|e| matches!(e, Evento::Aviso(_))));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn lo_que_se_borra_en_el_telefono_se_borra_aqui() {
         let d = tempfile::tempdir().unwrap();
         let (mut n, rx, _i, _e) = nucleo(d.path()).await;
@@ -3607,6 +4031,52 @@ mod pruebas {
         std::fs::write(&ajeno, "x").unwrap();
         borra_medio(d.path(), Some(ajeno.clone()));
         assert!(ajeno.exists());
+    }
+
+    #[test]
+    fn los_stickers_de_antes_recuperan_su_sonido() {
+        let h = Historial::en_memoria().unwrap();
+        for (id, con) in [("CON", true), ("SIN", false)] {
+            let mut s = wa::message::StickerMessage::default();
+            if con {
+                let mut a = wa::message::AudioMessage::default();
+                a.seconds = Some(4);
+                s.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(a)));
+            }
+            let mut m = wa::Message::default();
+            m.sticker_message = MessageField::some(s);
+            let c = crate::decodifica::Contenido { tipo: Tipo::Sticker, medio: Some(Medio { ancho: 256, ..Default::default() }), crudo: m.encode_to_vec(), ..Default::default() };
+            h.guarda(&Nuevo { chat: "1@s.whatsapp.net".into(), id: id.into(), autor: "1@s.whatsapp.net".into(), mio: false, hora: 9, entrega: Entrega::Entregado, contenido: c }).unwrap();
+        }
+        assert_eq!(h.marca_sonidos(dura_crudo).unwrap(), 1);
+        let de = |id: &str| h.mensaje("1@s.whatsapp.net", id).unwrap().unwrap();
+        assert!(de("CON").suena() && !de("SIN").suena());
+        let m = de("CON").medio.unwrap();
+        assert_eq!((m.segundos, m.ancho), (4, 256));
+    }
+
+    #[test]
+    fn el_sonido_de_un_sticker_va_con_el() {
+        let d = tempfile::tempdir().unwrap();
+        let (medios, dir) = (d.path().join("medios"), d.path().join("stickers"));
+        std::fs::create_dir(&medios).unwrap();
+        let a = medios.join("a.webp");
+        std::fs::write(&a, "dibujo").unwrap();
+        let mudo = guarda_sticker(&a, &dir).unwrap();
+        assert!(!sonido_de(&mudo).exists());
+        std::fs::write(sonido_de(&a), "sonido").unwrap();
+        let con = guarda_sticker(&a, &dir).unwrap();
+        assert_ne!(mudo, con);
+        assert_eq!(std::fs::read(sonido_de(&con)).unwrap(), b"sonido");
+        // Al borrarse el mensaje se van los dos; los guardados se quedan.
+        borra_medio(d.path(), Some(a.clone()));
+        assert!(!a.exists() && !sonido_de(&a).exists() && con.exists() && sonido_de(&con).exists());
+        // Lo que dura sale del último bloque.
+        let mut o = b"OggS\0\0".to_vec();
+        o.extend([0; 40]);
+        o.extend(b"OggS\0\x04");
+        o.extend((48_000i64 * 7).to_le_bytes());
+        assert_eq!((dura_ogg(&o), dura_ogg(b"nada")), (Some(7), None));
     }
 
     #[test]
@@ -3750,5 +4220,157 @@ mod pruebas {
         n.orden(Orden::Entrar { chat: ANA.into(), id: "G".into(), boton: 0 }).unwrap();
         n.orden(Orden::Entrar { chat: ANA.into(), id: "G".into(), boton: 4 }).unwrap();
         assert_eq!(rx.try_iter().filter(|e| matches!(e, Evento::Aviso(t) if t.contains("venció"))).count(), 1);
+    }
+
+    fn foto(texto: &str) -> wa::Message {
+        let mut x = wa::message::ImageMessage::default();
+        (x.mimetype, x.media_key, x.direct_path) = (Some("image/jpeg".into()), Some(vec![7; 32]), Some("/v/f".into()));
+        x.caption = (!texto.is_empty()).then(|| texto.into());
+        let mut m = wa::Message::default();
+        m.image_message = MessageField::some(x);
+        m
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_album_llega_entero_y_en_orden() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, _e) = nucleo(d.path()).await;
+        let chat: Jid = GRUPO.parse().unwrap();
+        n.recibe(&llega(GRUPO, ANA, None, false, "A", wa::Message::text("¿y las fotos?"))).await.unwrap();
+        // El que las une no se ve, pero dice a qué responden todas.
+        let mut padre = une_album(2, 1);
+        let mut x = wa::ContextInfo::default();
+        (x.stanza_id, x.participant) = (Some("A".into()), Some(ANA.into()));
+        x.quoted_message = MessageField::some(wa::Message::text("¿y las fotos?"));
+        padre.set_context_info(x);
+        n.recibe(&llega(GRUPO, ANA, None, false, "P", padre.clone())).await.unwrap();
+        // Todas en el mismo segundo y con identificadores al revés. Unos las
+        // mandan envueltas y otros no.
+        let clave = || {
+            let mut k = wa::MessageKey::default();
+            k.id = Some("P".into());
+            k
+        };
+        n.recibe(&llega(GRUPO, ANA, None, false, "Z", wacore::proto_helpers::wrap_as_album_child(foto("aquí van"), clave()))).await.unwrap();
+        let mut suelta = foto("");
+        asocia(&mut suelta, &chat, "P");
+        n.recibe(&llega(GRUPO, ANA, None, false, "Y", suelta)).await.unwrap();
+        let mut video = wa::Message::default();
+        video.video_message = MessageField::some(Default::default());
+        asocia(&mut video, &chat, "P");
+        let mut f = wa::message::FutureProofMessage::default();
+        f.message = MessageField::some(video);
+        let mut temporal = wa::Message::default();
+        temporal.ephemeral_message = MessageField::some(f);
+        n.recibe(&llega(GRUPO, ANA, None, false, "B", temporal)).await.unwrap();
+        let h = n.h.as_ref().unwrap();
+        let mut v: Vec<Mensaje> = h.pagina(GRUPO, None, 9).unwrap().into_iter().filter(|m| m.album == "P").collect();
+        v.sort_by_key(|m| m.lugar);
+        assert_eq!(v.iter().map(|m| (m.id.as_str(), m.tipo)).collect::<Vec<_>>(), [("Z", Tipo::Imagen), ("Y", Tipo::Imagen), ("B", Tipo::Video)]);
+        assert_eq!(h.pagina(GRUPO, None, 9).unwrap().len(), 4, "el que las une no aparece");
+        assert_eq!(v[0].cita.as_ref().map(|c| c.id.as_str()), Some("A"));
+        // Una versión en alta calidad se asocia igual y no es un álbum.
+        let mut hd = foto("");
+        asocia(&mut hd, &chat, "Z");
+        hd.message_context_info.as_option_mut().unwrap().message_association.as_option_mut().unwrap().association_type = Some(wa::message_association::AssociationType::HD_IMAGE_DUAL_UPLOAD);
+        assert!(matches!(decodifica(&hd), Decodificado::Contenido(c) if c.album.is_empty()));
+        // Reaccionar al álbum entero, o ir a él, es hacerlo con la primera.
+        let mut r = wa::message::ReactionMessage::default();
+        (r.key, r.text) = (MessageField::some(clave()), Some("🔥".into()));
+        let mut m = wa::Message::default();
+        m.reaction_message = MessageField::some(r);
+        n.recibe(&llega(GRUPO, ANA, None, false, "R", m)).await.unwrap();
+        assert_eq!(n.h.as_ref().unwrap().mensaje(GRUPO, "Z").unwrap().unwrap().reacciones, [("🔥".to_owned(), 1)]);
+        while rx.try_recv().is_ok() {}
+        n.orden(Orden::AbrirEn { chat: GRUPO.into(), id: "P".into() }).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::PaginaEn { id, .. } if id == "Z")));
+        // Quien lo cita dice qué traía.
+        let mut x = wa::ContextInfo::default();
+        (x.stanza_id, x.quoted_message) = (Some("P".into()), MessageField::some(padre));
+        n.recibe(&llega(GRUPO, ANA, None, false, "Q", wa::Message::text_with_context("lindas", x))).await.unwrap();
+        let h = n.h.as_ref().unwrap();
+        assert_eq!(h.mensaje(GRUPO, "Q").unwrap().unwrap().cita.unwrap().texto, "Álbum: 2 fotos y 1 video");
+        // Al irse la última no queda nada del álbum.
+        for id in ["Z", "Y"] {
+            h.elimina(GRUPO, id).unwrap();
+        }
+        let b = h.mensaje(GRUPO, "B").unwrap().unwrap();
+        assert_eq!((b.album.as_str(), b.cita.is_some()), ("P", true));
+        h.quita(GRUPO, "B").unwrap();
+        h.quita(GRUPO, "A").unwrap();
+        assert_eq!(h.visto_en(GRUPO, "P").unwrap(), "P");
+        h.guarda(&Nuevo { chat: GRUPO.into(), id: "N".into(), autor: ANA.into(), mio: false, hora: 5, entrega: Entrega::Enviado, contenido: crate::decodifica::Contenido { tipo: Tipo::Imagen, album: "P".into(), ..Default::default() } }).unwrap();
+        assert!(h.mensaje(GRUPO, "N").unwrap().unwrap().cita.is_none(), "la cita también se fue");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_album_sale_junto_y_se_reintenta_junto() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, mut erx) = nucleo(d.path()).await;
+        n.recibe(&llega(GRUPO, ANA, None, false, "A", wa::Message::text("manda las fotos"))).await.unwrap();
+        let rutas: Vec<PathBuf> = (0..3).map(|i| d.path().join(format!("{i}.png"))).collect();
+        for r in &rutas {
+            image::RgbImage::new(4, 3).save(r).unwrap();
+        }
+        let vacio = d.path().join("vacio.png");
+        std::fs::write(&vacio, b"").unwrap();
+        assert!(va_en_album(&rutas[0]) && !va_en_album(Path::new("a.pdf")) && !va_en_album(Path::new("a.gif")));
+        let van = rutas.iter().cloned().chain([vacio]).collect();
+        let o = Orden::Album { chat: GRUPO.into(), rutas: van, texto: " @573001 ahí van ".into(), cita: Some("A".into()), menciones: vec![ANA.into()] };
+        n.orden(Orden::ATodos { que: Box::new(o), gente: vec!["77@lid".into()] }).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::Aviso(t) if t.starts_with("1 no se"))), "lo vacío se dice");
+        let e = erx.try_recv().unwrap();
+        assert!(erx.try_recv().is_err(), "es un solo envío");
+        assert_eq!(e.cita.as_ref().and_then(|c| c.stanza_id.as_deref()), Some("A"));
+        let Que::Album(v) = e.que else { panic!("va junto") };
+        assert_eq!(v.iter().map(|p| p.nombra.as_ref().map_or(0, |x| x.mentioned_jid.len())).collect::<Vec<_>>(), [2, 0, 0], "avisa solo la primera");
+        for (p, r) in v.iter().zip(&rutas) {
+            assert!(matches!(&p.que, Que::Subir { ruta, .. } if ruta == r));
+        }
+        let ids: Vec<String> = v.into_iter().map(|p| p.id).collect();
+        let lee = |n: &Nucleo, i: usize| n.h.as_ref().unwrap().mensaje(GRUPO, &ids[i]).unwrap().unwrap();
+        for i in 0..3 {
+            let m = lee(&n, i);
+            assert_eq!((m.album.as_str(), m.lugar, m.entrega), (e.id.as_str(), i as u32, Entrega::Pendiente));
+        }
+        assert_eq!(lee(&n, 0).texto, "@573001 ahí van");
+        // Fallan dos: vuelven a salir juntas, en otro álbum.
+        n.interno(Interno::Enviado { chat: GRUPO.into(), id: ids[1].clone(), res: Ok(None) }).unwrap();
+        for i in [0, 2] {
+            n.interno(Interno::Enviado { chat: GRUPO.into(), id: ids[i].clone(), res: Err("sin red".into()) }).unwrap();
+        }
+        n.orden(Orden::Reintentar { chat: GRUPO.into(), id: ids[2].clone() }).unwrap();
+        let otra = erx.try_recv().unwrap();
+        assert_eq!(otra.cita.as_ref().and_then(|c| c.stanza_id.as_deref()), Some("A"));
+        let Que::Album(v) = otra.que else { panic!("va junto") };
+        assert_eq!(v.iter().map(|p| &p.id).collect::<Vec<_>>(), [&ids[0], &ids[2]]);
+        assert_eq!(v[0].nombra.as_ref().unwrap().mentioned_jid.len(), 2, "el aviso no se pierde");
+        assert_eq!((lee(&n, 0).album, lee(&n, 1).album), (otra.id.clone(), e.id.clone()));
+        // Falla una: sale suelta, y sigue diciendo a qué responde.
+        n.interno(Interno::Enviado { chat: GRUPO.into(), id: ids[2].clone(), res: Ok(None) }).unwrap();
+        n.interno(Interno::Enviado { chat: GRUPO.into(), id: ids[0].clone(), res: Err("sin red".into()) }).unwrap();
+        n.orden(Orden::Reintentar { chat: GRUPO.into(), id: ids[0].clone() }).unwrap();
+        let sola = erx.try_recv().unwrap();
+        assert!(sola.id == ids[0] && matches!(sola.que, Que::Subir { .. }));
+        assert_eq!(sola.cita.as_ref().and_then(|c| c.stanza_id.as_deref()), Some("A"));
+        assert!(lee(&n, 0).album.is_empty() && lee(&n, 0).cita.is_some());
+        // Reenviado sigue siendo un álbum; con una sola, no hace falta.
+        for (i, id) in ["F", "G"].into_iter().enumerate() {
+            let mut m = foto(["dos", ""][i]);
+            asocia(&mut m, &GRUPO.parse().unwrap(), "P");
+            n.recibe(&llega(GRUPO, ANA, None, false, id, m)).await.unwrap();
+        }
+        n.orden(Orden::ReenviarAlbum { chat: GRUPO.into(), ids: vec!["F".into(), "G".into()], a: vec![ANA.into()] }).unwrap();
+        let f = erx.try_recv().unwrap();
+        let Que::Album(v) = f.que else { panic!("va junto") };
+        assert!(f.chat == ANA && v.len() == 2 && v.iter().all(|p| matches!(&p.que, Que::Listo(m) if m.image_message.is_set())));
+        // Lo que sale por la red: cuántas esperar y de qué álbum es cada una.
+        let mut m = foto("x");
+        asocia(&mut m, &GRUPO.parse().unwrap(), "P");
+        let k = m.message_context_info.as_option().unwrap().message_association.as_option().unwrap().parent_message_key.as_option().unwrap();
+        assert_eq!((k.remote_jid.as_deref(), k.from_me, k.id.as_deref()), (Some(GRUPO), Some(true), Some("P")));
+        let a = une_album(3, 0);
+        let a = a.album_message.as_option().unwrap();
+        assert_eq!((a.expected_image_count, a.expected_video_count), (Some(3), None));
     }
 }

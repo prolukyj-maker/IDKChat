@@ -64,6 +64,23 @@ CREATE TABLE IF NOT EXISTS anotados(
 CREATE TRIGGER IF NOT EXISTS anotados_quita AFTER DELETE ON mensajes BEGIN DELETE FROM anotados WHERE chat=old.chat AND id=old.id; END;
 CREATE TRIGGER IF NOT EXISTS anotados_elimina AFTER UPDATE OF tipo ON mensajes WHEN new.tipo='eliminado' BEGIN DELETE FROM anotados WHERE chat=old.chat AND id=old.id; END;
 CREATE TRIGGER IF NOT EXISTS anotados_muda AFTER UPDATE OF chat ON mensajes BEGIN UPDATE OR REPLACE anotados SET chat=new.chat WHERE chat=old.chat AND id=old.id; END;
+-- De qué álbum es cada foto. Lo que las une no es un mensaje que se vea: su
+-- fila, sin padre, solo guarda a qué responde el álbum.
+CREATE TABLE IF NOT EXISTS albumes(
+  chat TEXT NOT NULL, id TEXT NOT NULL, padre TEXT NOT NULL DEFAULT '', lugar INTEGER NOT NULL DEFAULT 0, cita TEXT,
+  PRIMARY KEY(chat,id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS albumes_padre ON albumes(chat,padre,lugar);
+CREATE TRIGGER IF NOT EXISTS albumes_quita AFTER DELETE ON mensajes BEGIN
+  DELETE FROM albumes WHERE chat=old.chat AND id IN (SELECT padre FROM albumes WHERE chat=old.chat AND id=old.id)
+    AND NOT EXISTS(SELECT 1 FROM albumes h WHERE h.chat=old.chat AND h.padre=albumes.id AND h.id<>old.id);
+  DELETE FROM albumes WHERE chat=old.chat AND id=old.id; END;
+CREATE TRIGGER IF NOT EXISTS albumes_elimina AFTER UPDATE OF tipo ON mensajes WHEN new.tipo='eliminado' BEGIN
+  DELETE FROM albumes WHERE chat=old.chat AND id IN (SELECT padre FROM albumes WHERE chat=old.chat AND id=old.id)
+    AND NOT EXISTS(SELECT 1 FROM albumes h WHERE h.chat=old.chat AND h.padre=albumes.id AND h.id<>old.id);
+  DELETE FROM albumes WHERE chat=old.chat AND id=old.id; END;
+CREATE TRIGGER IF NOT EXISTS albumes_muda AFTER UPDATE OF chat ON mensajes BEGIN
+  UPDATE OR REPLACE albumes SET chat=new.chat WHERE chat=old.chat AND id IN (SELECT padre FROM albumes WHERE chat=old.chat AND id=old.id);
+  UPDATE OR REPLACE albumes SET chat=new.chat WHERE chat=old.chat AND id=old.id; END;
 CREATE TABLE IF NOT EXISTS programados(
   n INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, texto TEXT NOT NULL, menciones TEXT NOT NULL,
   cita TEXT, hora INTEGER NOT NULL, tarde INTEGER NOT NULL DEFAULT 0);
@@ -175,7 +192,7 @@ fn cita_de(j: &str) -> Option<Cita> {
     Some(Cita { id: t("id"), autor: t("autor"), texto: t("texto"), dichos, mini, ..Default::default() })
 }
 
-const CAMPOS: &str = "chat,id,autor,mio,hora,tipo,texto,medio,cita,editado,entrega,caduca,mini,archivo,(SELECT destacado FROM anotados a WHERE a.chat=mensajes.chat AND a.id=mensajes.id),(SELECT transcrito FROM anotados a WHERE a.chat=mensajes.chat AND a.id=mensajes.id)";
+const CAMPOS: &str = "chat,id,autor,mio,hora,tipo,texto,medio,cita,editado,entrega,caduca,mini,archivo,(SELECT destacado FROM anotados a WHERE a.chat=mensajes.chat AND a.id=mensajes.id),(SELECT transcrito FROM anotados a WHERE a.chat=mensajes.chat AND a.id=mensajes.id),(SELECT padre FROM albumes a WHERE a.chat=mensajes.chat AND a.id=mensajes.id),(SELECT lugar FROM albumes a WHERE a.chat=mensajes.chat AND a.id=mensajes.id),(SELECT p.cita FROM albumes a JOIN albumes p ON p.chat=a.chat AND p.id=a.padre WHERE a.chat=mensajes.chat AND a.id=mensajes.id)";
 
 fn fila(r: &Row) -> Res<Mensaje> {
     Ok(Mensaje {
@@ -187,7 +204,8 @@ fn fila(r: &Row) -> Res<Mensaje> {
         tipo: Tipo::de_clave(r.get_ref(5)?.as_str()?),
         texto: r.get(6)?,
         medio: r.get::<_, Option<String>>(7)?.and_then(|j| medio_de(&j)),
-        cita: r.get::<_, Option<String>>(8)?.and_then(|j| cita_de(&j)),
+        // Si el álbum responde a algo, lo dice el que lo une.
+        cita: r.get::<_, Option<String>>(8)?.or(r.get(18)?).and_then(|j| cita_de(&j)),
         editado: r.get(9)?,
         entrega: Entrega::de(r.get(10)?),
         caduca: r.get(11)?,
@@ -200,6 +218,8 @@ fn fila(r: &Row) -> Res<Mensaje> {
         a_todos: false,
         destacado: r.get::<_, Option<bool>>(14)?.unwrap_or(false),
         transcrito: r.get::<_, Option<String>>(15)?.unwrap_or_default(),
+        album: r.get::<_, Option<String>>(16)?.unwrap_or_default(),
+        lugar: r.get::<_, Option<u32>>(17)?.unwrap_or(0),
     })
 }
 
@@ -418,6 +438,10 @@ impl Historial {
             .query_row([chat, id], |r| Ok((serde_json::from_str(&r.get::<_, String>(0)?).unwrap_or_default(), r.get(1)?)))
             .optional()
     }
+    /// A quiénes avisa, salgan o no en el texto.
+    pub fn nombrados_en(&self, chat: &str, id: &str) -> Res<Vec<String>> {
+        Ok(self.dichos(chat, id)?.map(|d| d.0).unwrap_or_default())
+    }
     /// Solo se anota cuando hay algo que aclarar: la mayoría de los mensajes
     /// no llevan ninguna @.
     fn anota_menciones(&self, chat: &str, id: &str, texto: &str, dichos: &[String], todos: bool) -> Res<()> {
@@ -561,6 +585,11 @@ impl Historial {
                 (!c.crudo.is_empty()).then_some(&c.crudo),
             ])?;
         self.pon_extra(n, c)?;
+        if !c.album.is_empty() {
+            self.db
+                .prepare_cached("INSERT INTO albumes(chat,id,padre,lugar) VALUES(?1,?2,?3,coalesce(?4,(SELECT max(lugar)+1 FROM albumes WHERE chat=?1 AND padre=?3),0)) ON CONFLICT(chat,id) DO NOTHING")?
+                .execute(params![n.chat, n.id, c.album, c.lugar])?;
+        }
         // Si vuelve a llegar, solo aclara lo que antes no se sabía.
         if let Some(d) = &c.nombra
             && self.dichos(&n.chat, &n.id)?.is_none()
@@ -571,6 +600,43 @@ impl Historial {
             self.toca(&n.chat, n.hora)?;
         }
         Ok(!habia)
+    }
+    // ── Álbumes ──────────────────────────────────────────────────────────
+    /// A qué responde un álbum entero.
+    pub fn pon_padre(&self, chat: &str, id: &str, cita: &Cita) -> Res<()> {
+        self.db.execute("INSERT OR REPLACE INTO albumes(chat,id,cita) VALUES(?,?,?)", [chat, id, &cita_json(cita)]).map(|_| ())
+    }
+    /// Lo que se dice de un álbum entero (una reacción, una cita) es, aquí, de
+    /// su primera foto. Cualquier otro identificador queda igual.
+    pub fn visto_en(&self, chat: &str, id: &str) -> Res<String> {
+        if self.existe(chat, id)? {
+            return Ok(id.to_owned());
+        }
+        let q = "SELECT a.id FROM albumes a JOIN mensajes m ON m.chat=a.chat AND m.id=a.id WHERE a.chat=? AND a.padre=? ORDER BY a.lugar,m.hora LIMIT 1";
+        Ok(self.db.prepare_cached(q)?.query_row([chat, id], |r| r.get(0)).optional()?.unwrap_or_else(|| id.to_owned()))
+    }
+    /// Lo que no salió de un álbum, en orden.
+    pub fn fallidos_de(&self, chat: &str, padre: &str) -> Res<Vec<String>> {
+        let q = "SELECT a.id FROM albumes a JOIN mensajes m ON m.chat=a.chat AND m.id=a.id WHERE a.chat=? AND a.padre=? AND m.mio AND m.entrega=0 ORDER BY a.lugar";
+        self.db.prepare_cached(q)?.query_map([chat, padre], |r| r.get(0))?.collect()
+    }
+    /// Pasa una foto a otro álbum, o a ninguno. Se lleva a qué respondía.
+    pub fn muda_de_album(&self, chat: &str, id: &str, nuevo: Option<(&str, u32)>) -> Res<()> {
+        let Some(m) = self.mensaje(chat, id)? else { return Ok(()) };
+        match (nuevo, &m.cita) {
+            (Some((padre, lugar)), c) => {
+                if let Some(c) = c {
+                    self.pon_padre(chat, padre, c)?;
+                }
+                self.db.execute("INSERT OR REPLACE INTO albumes(chat,id,padre,lugar) VALUES(?,?,?,?)", params![chat, id, padre, lugar])?;
+            }
+            (None, c) => {
+                self.db.execute("UPDATE mensajes SET cita=?3 WHERE chat=?1 AND id=?2", params![chat, id, c.as_ref().map(cita_json)])?;
+                self.db.execute("DELETE FROM albumes WHERE chat=? AND id=?", [chat, id])?;
+            }
+        }
+        let vacio = "DELETE FROM albumes WHERE chat=?1 AND id=?2 AND padre='' AND NOT EXISTS(SELECT 1 FROM albumes h WHERE h.chat=?1 AND h.padre=?2)";
+        self.db.execute(vacio, [chat, &m.album]).map(|_| ())
     }
     fn pon_extra(&self, n: &Nuevo, c: &Contenido) -> Res<()> {
         if c.extra == Extra::Nada {
@@ -805,6 +871,19 @@ impl Historial {
         Ok(v)
     }
 
+    /// De dónde sacar un sticker. Lo temporal y lo de una sola vista no salen
+    /// de su mensaje.
+    pub fn medios(&self, chat: &str) -> Res<Vec<Mensaje>> {
+        let mut v = vec![];
+        // Por separado: muchas fotos no deben dejar por fuera los audios.
+        for tipos in ["'imagen','video','gif'", "'voz','audio'", "'sticker'"] {
+            let q = format!("SELECT {CAMPOS} FROM mensajes WHERE chat=? AND tipo IN({tipos}) AND caduca=0 ORDER BY hora DESC,id DESC LIMIT 60");
+            v.extend(self.db.prepare_cached(&q)?.query_map([chat], fila)?.collect::<Res<Vec<_>>>()?);
+        }
+        v.sort_by_key(|m| std::cmp::Reverse(m.hora));
+        Ok(v)
+    }
+
     // ── Programados ──────────────────────────────────────────────────────
     /// Lo que se retrasa más que esto ya no sale solo.
     pub const TARDE: i64 = 600;
@@ -923,6 +1002,24 @@ impl Historial {
     }
     pub fn pon_crudo(&self, chat: &str, id: &str, crudo: &[u8]) -> Res<()> {
         self.db.execute("UPDATE mensajes SET crudo=?3 WHERE chat=?1 AND id=?2", params![chat, id, crudo]).map(|_| ())
+    }
+    /// Los stickers que se guardaron antes de saber si traen sonido:
+    /// `segundos` lo dice mirando el protobuf.
+    pub fn marca_sonidos(&self, segundos: impl Fn(&[u8]) -> u32) -> Res<usize> {
+        let mut n = 0;
+        let mut q = self.db.prepare("SELECT chat,id,crudo FROM mensajes WHERE tipo='sticker' AND crudo IS NOT NULL AND medio IS NOT NULL")?;
+        let mut con = vec![];
+        let mut r = q.query([])?;
+        while let Some(f) = r.next()? {
+            let s = segundos(f.get_ref(2)?.as_blob().unwrap_or_default());
+            if s > 0 {
+                con.push((f.get::<_, String>(0)?, f.get::<_, String>(1)?, s));
+            }
+        }
+        for (chat, id, s) in con {
+            n += self.db.execute("UPDATE mensajes SET medio=json_set(medio,'$.segundos',?3) WHERE chat=?1 AND id=?2", params![chat, id, s])?;
+        }
+        Ok(n)
     }
     /// Lo que se supo al subir un archivo propio: medidas, duración, miniatura.
     pub fn completa(&self, chat: &str, id: &str, medio: &Medio, mini: &[u8]) -> Res<()> {

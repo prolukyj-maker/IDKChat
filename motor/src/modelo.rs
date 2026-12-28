@@ -130,6 +130,17 @@ pub struct Medio {
     pub onda: Vec<u8>,
 }
 
+/// El sonido de un sticker, en un archivo a su lado.
+pub fn sonido_de(sticker: &std::path::Path) -> PathBuf {
+    sticker.with_extension("ogg")
+}
+/// Lo que dura un Ogg de Opus: el último bloque dice por qué muestra va.
+pub(crate) fn dura_ogg(d: &[u8]) -> Option<u32> {
+    let i = d.windows(4).rposition(|x| x == b"OggS")?;
+    let n = i64::from_le_bytes(d.get(i + 6..i + 14)?.try_into().ok()?);
+    Some((n.max(0) as f64 / 48_000.0).round().clamp(1.0, 3600.0) as u32)
+}
+
 /// Cómo se le dice a quien no se conoce: nunca con su `@lid`, que parece un
 /// teléfono y no lo es.
 pub const ANONIMO: &str = "Participante";
@@ -204,6 +215,25 @@ pub struct Mensaje {
     pub destacado: bool,
     /// Lo que dice una nota de voz, si se transcribió.
     pub transcrito: String,
+    /// El álbum al que pertenece, si llegó en uno, y qué puesto tiene ahí.
+    pub album: String,
+    pub lugar: u32,
+}
+
+impl Mensaje {
+    /// Un sticker con sonido.
+    pub fn suena(&self) -> bool {
+        self.tipo == Tipo::Sticker && self.medio.as_ref().is_some_and(|m| m.segundos > 0)
+    }
+    /// Lo que se oye: el propio archivo, o el que va al lado de un sticker.
+    pub fn que_suena(&self) -> Option<PathBuf> {
+        let a = self.archivo.as_ref()?;
+        match self.tipo {
+            Tipo::Voz | Tipo::Audio => Some(a.clone()),
+            _ if self.suena() => Some(sonido_de(a)).filter(|s| s.is_file()),
+            _ => None,
+        }
+    }
 }
 
 /// Un mensaje que saldrá más tarde.
@@ -403,8 +433,8 @@ pub enum CambioGrupo {
     TodosAgregan(bool),
     Aprobar(bool),
     Temporal(u32),
-    /// Dejar entrar a esa persona, o no.
-    Entra(String, bool),
+    /// Dejar entrar a esas personas, o no.
+    Entra(Vec<String>, bool),
 }
 
 /// Lo que la ventana le pide al motor.
@@ -420,11 +450,22 @@ pub enum Orden {
     /// `menciones`: JID de las personas nombradas con @ en el texto.
     Texto { chat: String, texto: String, cita: Option<String>, menciones: Vec<String> },
     Archivo { chat: String, ruta: PathBuf, texto: String, cita: Option<String>, menciones: Vec<String> },
+    /// Varias fotos o videos juntos; el texto va con el primero. Cuáles sirven
+    /// lo dice `va_en_album`.
+    Album { chat: String, rutas: Vec<PathBuf>, texto: String, cita: Option<String>, menciones: Vec<String> },
     /// Una grabación en Ogg/Opus.
     Voz { chat: String, ruta: PathBuf, segundos: u32, onda: Vec<u8>, cita: Option<String> },
     Sticker { chat: String, ruta: PathBuf, cita: Option<String> },
     Editar { chat: String, id: String, texto: String, menciones: Vec<String> },
     Reenviar { chat: String, id: String, a: Vec<String> },
+    /// Todas esas fotos y videos, juntos.
+    ReenviarAlbum { chat: String, ids: Vec<String>, a: Vec<String> },
+    /// Una detrás de otra.
+    Varias(Vec<Orden>),
+    /// Lo mismo, avisándole a toda esa gente sin que el texto la nombre.
+    ATodos { que: Box<Orden>, gente: Vec<String> },
+    /// Lo que sirve para un sticker; responde `Evento::Medios`.
+    Medios { chat: String },
     Reintentar { chat: String, id: String },
     Reaccionar { chat: String, id: String, emoji: String },
     EliminarParaTodos { chat: String, id: String },
@@ -524,11 +565,18 @@ pub enum Evento {
     Contactos(Vec<(String, String)>),
     ChatListo { jid: String },
     Grupo(Box<Grupo>),
+    /// WhatsApp aceptó que alguien administre o deje de hacerlo.
+    Administra { chat: String, quien: String, si: bool },
     /// El enlace para entrar a un grupo.
     Enlace { enlace: String },
     /// Se borraron los mensajes hasta esa hora.
     Vaciado { chat: String, hasta: i64, eliminado: bool },
     Stickers(Vec<PathBuf>),
+    /// Fotos, videos, stickers y audios de ese chat, del más nuevo al más viejo.
+    Medios { chat: String, mensajes: Vec<Mensaje> },
+    HaciendoSticker { n: u64, por: u32 },
+    /// Terminó; si salió bien, ya va en camino.
+    StickerHecho { n: u64, res: Result<(), String> },
     FotoGrande { jid: String, archivo: PathBuf },
     Quitado { chat: String, id: String },
     /// Cómo se llama cada quien. Solo trae a quien se conoce, aunque sea por

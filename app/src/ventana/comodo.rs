@@ -223,7 +223,7 @@ impl Ventana {
         let pal = self.pal();
         let alto = v.len() as f32 * 46.0 + 8.0;
         let r = Rect::from_min_size(pos2(caja.left(), caja.top() - alto - 8.0), vec2(380.0f32.min(caja.width()), alto));
-        egui::Area::new(egui::Id::unique("rapidas")).order(egui::Order::Foreground).fixed_pos(r.min).show(ui.ctx(), |ui| {
+        let a = egui::Area::new(egui::Id::unique("rapidas")).order(egui::Order::Foreground).fixed_pos(r.min).show(ui.ctx(), |ui| {
             let (r, _) = ui.allocate_exact_size(r.size(), Sense::hover());
             ui.painter().rect(r, 6, pal.panel, Stroke::new(1.5, pal.texto), StrokeKind::Inside);
             for (i, (k, t)) in v.iter().enumerate() {
@@ -240,6 +240,7 @@ impl Ventana {
                 }
             }
         });
+        crate::suave::asoma(ui.ctx(), a.response.layer_id, vec2(0.0, 10.0));
         // Se cambia en el cuadro, donde se ve y se corrige; enviar es otro Enter.
         if let Some(i) = elige {
             self.inserta(ui.ctx(), ini, cursor, &v[i].1);
@@ -253,7 +254,7 @@ impl Ventana {
         let Some(mut x) = self.comodo.descripcion.take() else { return };
         let pal = self.pal();
         let (mut guarda, mut no) = (ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)), false);
-        let r = egui::Modal::new(egui::Id::unique("descripcion")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(22)).show(ctx, |ui| {
+        let r = crate::suave::ventanita(ctx, egui::Id::unique("descripcion"), 22, |ui| {
             ui.set_width(420.0f32.min(ctx.content_rect().width() - 70.0));
             ui.label(egui::RichText::new("Descripción del grupo").font(tema::titulo(20.0)));
             ui.add_space(6.0);
@@ -285,7 +286,7 @@ impl Ventana {
         let pal = self.pal();
         let (mut guarda, mut borra, mut no) = (false, false, false);
         let entra = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
-        let r = egui::Modal::new(egui::Id::unique("respuesta")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(22)).show(ctx, |ui| {
+        let r = crate::suave::ventanita(ctx, egui::Id::unique("respuesta"), 22, |ui| {
             ui.set_width(400.0f32.min(ctx.content_rect().width() - 70.0));
             ui.label(egui::RichText::new(if x.antes.is_some() { "Respuesta rápida" } else { "Nueva respuesta rápida" }).font(tema::titulo(20.0)));
             ui.label(egui::RichText::new("Escribe / y el atajo en un chat: se cambia por el texto, y lo ves antes de enviarlo.").color(pal.tenue));
@@ -395,7 +396,7 @@ impl Ventana {
         let Some(p) = self.atrasado().cloned() else { return };
         let pal = self.pal();
         let (mut si, mut no, mut luego) = (false, false, false);
-        let r = egui::Modal::new(egui::Id::unique("atrasado")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(22)).show(ctx, |ui| {
+        let r = crate::suave::ventanita(ctx, egui::Id::unique("atrasado"), 22, |ui| {
             ui.set_width(380.0f32.min(ctx.content_rect().width() - 70.0));
             ui.label(egui::RichText::new("Este mensaje no salió a tiempo").font(tema::titulo(20.0)));
             ui.add_space(4.0);

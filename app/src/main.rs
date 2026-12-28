@@ -9,6 +9,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
+mod actualiza;
 mod ajustes;
 mod arrastre;
 mod aspecto;
@@ -23,8 +24,10 @@ mod escritorio;
 mod fondo;
 mod especial;
 mod formato;
+mod grafica;
 mod imagenes;
 mod instancia;
+mod nebula;
 mod notifica;
 mod paneles;
 mod portapapeles;
@@ -33,6 +36,7 @@ mod reglas;
 mod responde;
 mod rich;
 mod sonido;
+mod suave;
 mod tema;
 mod ventana;
 #[cfg(windows)]
@@ -72,6 +76,8 @@ fn main() -> std::process::ExitCode {
 }
 
 fn corre() -> eframe::Result {
+    ajusta_memoria();
+    grafica::elige();
     // Los avisos de la librería pueden llevar números: solo con RUST_LOG.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off")).init();
     let mut datos = carpeta();
@@ -126,6 +132,11 @@ fn corre() -> eframe::Result {
     let mut aj = ajustes::Ajustes::abre((!demo).then(|| datos.join("ventana.json")));
     // La demostración también deja probar una letra o una foto, sin guardarlas.
     aj.carpeta = Some(if demo { motor.carpeta_envios() } else { datos.clone() });
+    // Y abrir con unos ajustes puestos: se leen, pero no se tocan.
+    if demo && let Some(a) = std::env::var_os("IDKCHAT_AJUSTES").map(PathBuf::from) {
+        aj = ajustes::Ajustes::abre(Some(a.clone()));
+        (aj.archivo, aj.carpeta) = (None, a.parent().map(PathBuf::from));
+    }
     if demo && let Some(s) = std::env::var("IDKCHAT_PAUSA").ok().and_then(|v| v.parse().ok()) {
         aj.pausa = s;
     }
@@ -165,16 +176,49 @@ fn corre() -> eframe::Result {
                 eframe::run_native("idkchat", opciones(v), Box::new(move |cc| Ok(Box::new(responde::Responde::nueva(cc, m, c, que)))))?;
             }
         }
-        m = match casa.borrow_mut().take() {
+        let queda = casa.borrow_mut().take();
+        m = match queda {
             Some(m) if m.sigue() => m,
-            _ => return Ok(()),
+            queda => {
+                // En Windows, quien vuelve a abrir es el instalador.
+                #[cfg(unix)]
+                if queda.as_ref().is_some_and(|m| m.reabrir) {
+                    // Primero se cierra todo bien: el motor termina de guardar
+                    // y se suelta el turno de única copia.
+                    drop(queda);
+                    drop(unica);
+                    dice_error(&format!("IDKChat se actualizó, pero no se pudo volver a abrir: {}", actualiza::reabre()));
+                }
+                return Ok(());
+            }
         };
         libera();
         que = m.espera();
     }
 }
 
-/// Devuelve al sistema la memoria que dejó la ventana.
+/// Lo que pesa megas se pide aparte y se devuelve en cuanto se suelta. Sin esto,
+/// glibc sube sola ese límite al ver la primera imagen grande, y cada hilo se
+/// queda con decenas de megas que ya nadie usa. Por debajo quedan los cuadros de
+/// un video de fondo: pedirlos cada vez gasta más procesador.
+fn ajusta_memoria() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const M_MMAP_THRESHOLD: i32 = -3;
+        const M_ARENA_MAX: i32 = -8;
+        unsafe extern "C" {
+            fn mallopt(que: i32, cuanto: i32) -> i32;
+        }
+        // SAFETY: es de glibc y no recibe punteros; se llama antes de crear hilos.
+        unsafe {
+            mallopt(M_MMAP_THRESHOLD, 4 << 20);
+            // De fábrica son hasta ocho reservas por núcleo.
+            mallopt(M_ARENA_MAX, 4);
+        }
+    }
+}
+
+/// Devuelve al sistema la memoria que dejó la ventana, o la galería.
 fn libera() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {

@@ -92,6 +92,8 @@ pub struct Memoria {
     pub abierto: String,
     /// Se pidió salir del todo, no solo cerrar la ventana.
     pub salir: bool,
+    /// Y volver a abrir: se instaló otra versión.
+    pub reabrir: bool,
 }
 
 impl Memoria {
@@ -117,6 +119,7 @@ impl Memoria {
             borradores: HashMap::new(),
             abierto: String::new(),
             salir: false,
+            reabrir: false,
         }
     }
 
@@ -233,6 +236,8 @@ impl Memoria {
             Evento::UnaVez { archivo, .. } => {
                 let _ = std::fs::remove_file(archivo);
             }
+            // Salir sale igual; si falló, hay que decirlo.
+            Evento::StickerHecho { res: Err(e), .. } => self.avisador.notifica.dice("Tu sticker no se envió", &e),
             // Ya no hay a qué adjuntarlo.
             Evento::Comprimido { res: Ok(a), .. } => {
                 let _ = std::fs::remove_file(a);

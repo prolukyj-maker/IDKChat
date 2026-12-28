@@ -107,6 +107,7 @@ recoge() {
   if [[ -n "$HIJO" ]]; then kill "$HIJO" 2>/dev/null || true; fi
   if [[ -n "$VISUAL" ]]; then printf '\e[0m\e[?7h\e[?25h'; fi
   if [[ -n "${TEMPORAL:-}" ]]; then rm -rf -- "$TEMPORAL"; fi
+  if [[ -n "${NUEVO:-}" ]]; then rm -f -- "$NUEVO"; fi
 }
 trap recoge EXIT
 trap 'exit 130' INT TERM HUP
@@ -276,7 +277,7 @@ principal() {
     paso
     for p in SHA256SUMS "$paquete"; do
       BAJANDO="$TEMPORAL/$p"
-      curl -fsSL --retry 2 -D "$TEMPORAL/cabeceras" -o "$BAJANDO" "$origen/$p" 2>"$TEMPORAL/error" </dev/null &
+      curl -fsSL --retry 2 --connect-timeout 20 --speed-limit 500 --speed-time 40 -D "$TEMPORAL/cabeceras" -o "$BAJANDO" "$origen/$p" 2>"$TEMPORAL/error" </dev/null &
       HIJO=$!
       corriendo mira_descarga || falla "No se pudo bajar $p. Revisa la conexión y vuelve a intentarlo."$'\n'"$(cat "$TEMPORAL/error")"
     done
@@ -295,7 +296,10 @@ principal() {
   DICE='Ya casi.'
   paso
   mkdir -p -- "$(dirname "$bin")" "$(dirname "$acceso")" "$(dirname "$icono")"
-  install -m755 -- "$programa" "$bin"
+  # Al lado y luego de golpe: un corte no deja el programa a medias.
+  NUEVO="$bin.nuevo"
+  install -m755 -- "$programa" "$NUEVO"
+  mv -f -- "$NUEVO" "$bin"
   install -m644 -- "$dibujo" "$icono"
 
   # Accesos de instalaciones anteriores, para que no salga dos veces en el menú.

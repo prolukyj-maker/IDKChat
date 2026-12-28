@@ -22,13 +22,20 @@ pub fn se_comprime(ruta: &Path) -> bool {
 }
 
 #[derive(Default)]
-struct Corte {
-    ya: bool,
+pub(crate) struct Corte {
+    pub(crate) ya: bool,
     hijo: Option<Child>,
 }
 
+/// Qué se está haciendo.
+#[derive(PartialEq)]
+pub(crate) enum Clave {
+    Achicar(PathBuf),
+    Sticker(u64),
+}
+
 struct Trabajo {
-    ruta: PathBuf,
+    clave: Clave,
     corte: Arc<Mutex<Corte>>,
     hilo: std::thread::JoinHandle<()>,
 }
@@ -48,12 +55,9 @@ pub(crate) struct Taller(Vec<Trabajo>);
 
 impl Taller {
     pub(crate) fn empieza(&mut self, ruta: PathBuf, dir: PathBuf, tx: Emisor) {
-        self.deja(&ruta);
-        self.0.retain(|t| !t.hilo.is_finished());
-        let corte = Arc::new(Mutex::new(Corte::default()));
-        let (r, c) = (ruta.clone(), corte.clone());
-        let hilo = std::thread::spawn(move || {
-            let res = comprime(&r, &dir, TOPE_ARCHIVO, &c, &|por| tx.manda(Evento::Comprimiendo { ruta: r.clone(), por }));
+        let r = ruta.clone();
+        self.pon(Clave::Achicar(ruta), move |c| {
+            let res = comprime(&r, &dir, TOPE_ARCHIVO, c, &|por| tx.manda(Evento::Comprimiendo { ruta: r.clone(), por }));
             // Si se canceló, a nadie le importa cómo terminó.
             if c.lock().unwrap_or_else(|e| e.into_inner()).ya {
                 if let Ok(a) = res {
@@ -63,10 +67,17 @@ impl Taller {
             }
             tx.manda(Evento::Comprimido { ruta: r, res });
         });
-        self.0.push(Trabajo { ruta, corte, hilo });
     }
-    pub(crate) fn deja(&self, ruta: &Path) {
-        self.0.iter().filter(|t| t.ruta == ruta).for_each(Trabajo::corta);
+    /// Lo hace en otro hilo. Si ya se estaba haciendo, empieza de nuevo.
+    pub(crate) fn pon(&mut self, clave: Clave, f: impl FnOnce(&Mutex<Corte>) + Send + 'static) {
+        self.deja(&clave);
+        self.0.retain(|t| !t.hilo.is_finished());
+        let corte = Arc::new(Mutex::new(Corte::default()));
+        let c = corte.clone();
+        self.0.push(Trabajo { clave, corte, hilo: std::thread::spawn(move || f(&c)) });
+    }
+    pub(crate) fn deja(&self, clave: &Clave) {
+        self.0.iter().filter(|t| t.clave == *clave).for_each(Trabajo::corta);
     }
 }
 
@@ -80,7 +91,7 @@ impl Drop for Taller {
     }
 }
 
-fn programa(nombre: &str) -> Command {
+pub(crate) fn programa(nombre: &str) -> Command {
     let mut c = Command::new(nombre);
     #[cfg(windows)]
     {
@@ -155,7 +166,7 @@ fn comprime(ruta: &Path, dir: &Path, tope: u64, corte: &Mutex<Corte>, avance: &d
         )
     };
     let destino = reserva(dir, ruta, ext)?;
-    let r = corre(ruta, &args, &destino, f.segundos, corte, avance).and_then(|()| match std::fs::metadata(&destino).map(|m| m.len()) {
+    let r = corre(&[], ruta, &args, &destino, f.segundos, corte, avance).and_then(|()| match std::fs::metadata(&destino).map(|m| m.len()) {
         Ok(n) if n > 0 && n <= tope => Ok(destino.clone()),
         Ok(n) if n > tope => Err("Ni comprimido cabe en 64 MB".into()),
         _ => Err("No se pudo comprimir".into()),
@@ -166,20 +177,23 @@ fn comprime(ruta: &Path, dir: &Path, tope: u64, corte: &Mutex<Corte>, avance: &d
     r
 }
 
-fn corre(ruta: &Path, args: &[String], destino: &Path, segundos: u32, corte: &Mutex<Corte>, avance: &dyn Fn(u32)) -> Result<(), String> {
+/// FFmpeg de `ruta` a `destino`, contando cuánto lleva de 0 a 99.
+pub(crate) fn corre(antes_de: &[&str], ruta: &Path, args: &[String], destino: &Path, segundos: u32, corte: &Mutex<Corte>, avance: &dyn Fn(u32)) -> Result<(), String> {
     let salida = {
         let mut c = corte.lock().unwrap_or_else(|e| e.into_inner());
         if c.ya {
             return Err("Cancelado".into());
         }
         let mut h = programa("ffmpeg")
-            .args(["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1", "-y", SEGURO[0], SEGURO[1], "-i"])
+            .args(["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1", "-y", SEGURO[0], SEGURO[1]])
+            .args(antes_de)
+            .arg("-i")
             .arg(ruta)
             .args(args)
             .arg(destino)
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|_| "Para comprimir instala ffmpeg".to_owned())?;
+            .map_err(|_| "Para esto instala ffmpeg".to_owned())?;
         let s = h.stdout.take().ok_or("ffmpeg sin salida")?;
         c.hijo = Some(h);
         s
@@ -195,7 +209,7 @@ fn corre(ruta: &Path, args: &[String], destino: &Path, segundos: u32, corte: &Mu
     }
     // Ya cerró su salida: terminar es cosa de nada.
     let bien = corte.lock().unwrap_or_else(|e| e.into_inner()).hijo.take().is_some_and(|mut h| h.wait().is_ok_and(|s| s.success()));
-    if bien { Ok(()) } else { Err("No se pudo comprimir".into()) }
+    if bien { Ok(()) } else { Err("FFmpeg no pudo con ese archivo".into()) }
 }
 
 #[cfg(test)]
