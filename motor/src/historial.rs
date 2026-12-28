@@ -2,7 +2,7 @@
 //! lee, para importarla, y nunca se modifica.
 
 use crate::decodifica::{self, Contenido, Decodificado, nombrados, recorta};
-use crate::especial::{Extra, UnaVez};
+use crate::especial::{Extra, Hoja, UnaVez};
 use crate::modelo::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use std::cell::RefCell;
@@ -15,6 +15,8 @@ pub type Res<T> = rusqlite::Result<T>;
 /// Señales de `marcas`.
 pub const NO_LEIDO: &str = "no_leido";
 pub const FUERA: &str = "fuera";
+/// Grupos donde Meta AI es integrante.
+pub const CON_META_AI: &str = "con_meta_ai";
 /// Aquí hubo mensajes: se queda en la lista aunque se vacíe.
 const HUBO: &str = "hubo";
 const SOLO_MENCIONES: &str = "solo_menciones";
@@ -271,7 +273,10 @@ impl Historial {
     // ── Identidad: la misma persona puede llegar como @lid o como teléfono ──
     /// El JID con que se guarda un chat: el del teléfono si se conoce.
     pub fn canonico(&self, jid: &str) -> Res<String> {
-        if !jid.ends_with("@lid") {
+        if jid == META_TEL {
+            return Ok(META.to_owned());
+        }
+        if jid == META || !jid.ends_with("@lid") && !jid.ends_with("@bot") {
             return Ok(jid.to_owned());
         }
         Ok(self
@@ -280,6 +285,15 @@ impl Historial {
             .query_row([jid], |r| r.get(0))
             .optional()?
             .unwrap_or_else(|| jid.to_owned()))
+    }
+
+    /// Anota con qué identidad atiende Meta AI a esta cuenta.
+    pub fn asistente(&self, jid: &str) -> Res<bool> {
+        if jid == META || !jid.ends_with("@bot") {
+            return Ok(false);
+        }
+        self.db.prepare_cached("INSERT OR REPLACE INTO alias VALUES(?,?)")?.execute([jid, META])?;
+        self.muda(jid, META)
     }
 
     /// Anota que `lid` y `pn` son la misma persona y junta sus chats si había
@@ -295,6 +309,10 @@ impl Historial {
         // El nombre que tenía con su otra identidad se queda, si es mejor.
         self.db.prepare_cached("INSERT INTO nombres SELECT ?2,nombre,origen FROM nombres WHERE jid=?1 ON CONFLICT(jid) DO UPDATE SET nombre=excluded.nombre,origen=excluded.origen WHERE excluded.origen>nombres.origen")?.execute([lid, pn])?;
         self.db.prepare_cached("DELETE FROM nombres WHERE jid=?")?.execute([lid])?;
+        self.muda(lid, pn)
+    }
+    /// Pasa a `pn` lo que había en el chat `lid`. Devuelve si había algo.
+    pub fn muda(&self, lid: &str, pn: &str) -> Res<bool> {
         let habia: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM mensajes WHERE chat=?1) OR EXISTS(SELECT 1 FROM chats WHERE jid=?1)", [lid], |r| r.get(0))?;
         if !habia {
             return Ok(false);
@@ -345,6 +363,10 @@ impl Historial {
     /// Como `nombre`, pero solo si de verdad se sabe.
     pub fn nombre_conocido(&self, jid: &str) -> Res<Option<String>> {
         let c = self.canonico(jid)?;
+        // Siempre se llama igual, diga lo que diga su perfil.
+        if c == META {
+            return Ok(Some(nombre_de_jid(&c)));
+        }
         // Las bases de antes pueden tener el nombre con cualquiera de las dos.
         self.db
             .prepare_cached("SELECT nombre FROM nombres WHERE jid IN (?1,?2) OR jid IN (SELECT lid FROM alias WHERE pn=?1) ORDER BY origen DESC LIMIT 1")?
@@ -488,6 +510,9 @@ impl Historial {
     }
     pub fn marcado(&self, chat: &str, que: &str) -> Res<bool> {
         self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM marcas WHERE chat=? AND que=?)")?.query_row([chat, que], |r| r.get(0))
+    }
+    pub fn marcados(&self, que: &str) -> Res<Vec<String>> {
+        self.db.prepare_cached("SELECT chat FROM marcas WHERE que=?")?.query_map([que], |r| r.get(0))?.collect()
     }
     pub fn pon_interes(&self, chat: &str, i: Interes) -> Res<bool> {
         Ok(self.pon_marca(chat, SOLO_MENCIONES, i == Interes::Menciones)? | self.pon_marca(chat, SIN_AVISOS, i == Interes::Nada)?)
@@ -662,9 +687,9 @@ impl Historial {
     pub fn cambia_extra(&self, chat: &str, id: &str, x: &Extra) -> Res<bool> {
         self.db.execute("UPDATE extras SET datos=?3 WHERE chat=?1 AND id=?2", params![chat, id, serde_json::to_string(x).unwrap_or_default()]).map(|n| n > 0)
     }
-    /// Dónde queda la foto completa de una tarjeta.
-    pub fn foto_hoja(&self, clave: &str) -> PathBuf {
-        self.hojas.join(format!("{clave}.jpg"))
+    /// Dónde queda la foto completa de una tarjeta, o el video.
+    pub fn archivo_hoja(&self, h: &Hoja) -> PathBuf {
+        self.hojas.join(format!("{}.{}", h.clave, if h.video { "mp4" } else { "jpg" }))
     }
     /// Borra las fotos de tarjetas que ya no son de ningún mensaje.
     pub fn suelta_hojas(&self) -> Res<()> {
@@ -676,8 +701,8 @@ impl Historial {
         let mut q = self.db.prepare("SELECT datos FROM extras WHERE datos LIKE '%\"clave\":\"_%'")?;
         let mut usadas = std::collections::HashSet::new();
         for t in q.query_map([], |r| r.get::<_, String>(0))? {
-            if let Ok(Extra::Botones(b)) = serde_json::from_str(&t?) {
-                usadas.extend(b.hojas.into_iter().map(|h| h.clave));
+            if let Ok(x) = serde_json::from_str::<Extra>(&t?) {
+                usadas.extend(x.hojas().into_iter().map(|h| h.clave.clone()));
             }
         }
         for a in v {
@@ -736,9 +761,9 @@ impl Historial {
                     e.votos.retain(|x| !x.1.is_empty());
                     e.mios = e.votos.iter().find(|x| x.0 == self.yo).map(|x| x.1.clone()).unwrap_or_default();
                 }
-                Extra::Botones(b) => {
-                    for h in b.hojas.iter_mut().filter(|h| !h.clave.is_empty()) {
-                        h.archivo = Some(self.foto_hoja(&h.clave)).filter(|a| a.is_file());
+                x @ (Extra::Botones(_) | Extra::Rico(_)) => {
+                    for h in x.hojas_mut().into_iter().filter(|h| !h.clave.is_empty()) {
+                        h.archivo = Some(self.archivo_hoja(h)).filter(|a| a.is_file());
                     }
                 }
                 Extra::UnaVez { estado, .. } if *estado == UnaVez::Telefono && self.por_abrir(&m.chat, &m.id).is_some() => *estado = UnaVez::Aqui,
@@ -958,6 +983,35 @@ impl Historial {
         if si {
             self.db.execute("DELETE FROM menciones WHERE chat=? AND id=?", [chat, id])?;
             self.anota_menciones(chat, id, texto, nombra, false)?;
+            // Si era Rich, ahora es solo el texto.
+            if matches!(self.extra(chat, id)?, Extra::Rico(_) | Extra::Html) {
+                self.db.execute("DELETE FROM extras WHERE chat=? AND id=?", [chat, id])?;
+            }
+        }
+        Ok(si)
+    }
+    /// Un mensaje Rich cambia entero. Los bots lo mandan otra vez sin cambios
+    /// para que el teléfono lo abra: eso no cuenta como editarlo.
+    pub fn rehace(&self, chat: &str, id: &str, c: &Contenido) -> Res<bool> {
+        let Some(m) = self.mensaje(chat, id)?.filter(|m| matches!(m.tipo, Tipo::Interactivo | Tipo::Texto | Tipo::Desconocido)) else { return Ok(false) };
+        if !matches!(m.extra, Extra::Rico(_) | Extra::Html | Extra::Nada) || (m.texto == c.texto && m.extra == c.extra && self.reserva(chat, id)?.unwrap_or_default() == c.reserva) {
+            return Ok(false);
+        }
+        self.db.execute("DELETE FROM extras WHERE chat=? AND id=?", [chat, id])?;
+        if c.extra != Extra::Nada {
+            let datos = serde_json::to_string(&c.extra).unwrap_or_default();
+            self.db.execute("INSERT INTO extras VALUES(?,?,?,?)", params![chat, id, datos, (!c.reserva.is_empty()).then_some(&c.reserva)])?;
+        }
+        self.db.execute("UPDATE mensajes SET tipo=?3,texto=?4,editado=1 WHERE chat=?1 AND id=?2", params![chat, id, c.tipo.clave(), c.texto])?;
+        self.db.execute("DELETE FROM menciones WHERE chat=? AND id=?", [chat, id])?;
+        self.anota_menciones(chat, id, &c.texto, c.nombra.as_deref().unwrap_or_default(), c.a_todos)?;
+        Ok(true)
+    }
+    /// Lo que va escribiendo Meta AI: cambia sin que se note que se editó.
+    pub fn va_diciendo(&self, chat: &str, id: &str, c: &Contenido) -> Res<bool> {
+        let si = self.rehace(chat, id, c)?;
+        if si {
+            self.db.execute("UPDATE mensajes SET editado=0 WHERE chat=? AND id=?", [chat, id])?;
         }
         Ok(si)
     }
@@ -989,6 +1043,10 @@ impl Historial {
     /// Un envío que no salió. No toca lo que ya llegó al servidor.
     pub fn fallo(&self, chat: &str, id: &str) -> Res<()> {
         self.db.execute("UPDATE mensajes SET entrega=0 WHERE chat=? AND id=? AND entrega=1", [chat, id]).map(|_| ())
+    }
+    /// WhatsApp lo rechazó después de recibirlo. No toca lo ya entregado.
+    pub fn rechazado(&self, chat: &str, id: &str) -> Res<bool> {
+        Ok(self.db.execute("UPDATE mensajes SET entrega=0 WHERE chat=? AND id=? AND mio AND entrega IN(1,2)", [chat, id])? > 0)
     }
     pub fn a_pendiente(&self, chat: &str, id: &str) -> Res<bool> {
         Ok(self.db.execute("UPDATE mensajes SET entrega=1 WHERE chat=? AND id=? AND mio AND entrega=0", [chat, id])? > 0)
@@ -1565,6 +1623,36 @@ mod pruebas {
             v.execute("UPDATE mensajes SET tipo='eliminado',texto='' WHERE id='A'", []).unwrap();
             v.execute("DELETE FROM mensajes WHERE id='B'", []).unwrap();
         }
+    }
+
+    #[test]
+    fn lo_dicho_al_telefono_de_meta_pasa_a_su_chat() {
+        let h = Historial::en_memoria().unwrap();
+        h.guarda(&msj(META_TEL, "A", 5, "hola")).unwrap();
+        h.toca(META_TEL, 5).unwrap();
+        assert!(h.muda(META_TEL, META).unwrap() && !h.muda(META_TEL, META).unwrap());
+        let c = h.chats().unwrap();
+        assert_eq!((c.len(), c[0].jid.as_str(), c[0].nombre.as_str()), (1, META, "Meta AI"));
+        assert_eq!(h.pagina(META, None, 9).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn un_rich_se_edita_entero() {
+        const G: &str = "120363@g.us";
+        let h = Historial::en_memoria().unwrap();
+        // Un Rich cambia entero, pero repetido no cuenta como editado.
+        let rico = |t: &str, p: &str| Contenido { tipo: Tipo::Interactivo, texto: t.into(), extra: Extra::Rico(crate::especial::Rico { bloques: vec![crate::especial::Bloque::Estado(t.into(), false)], pagina: Some("Juego".into()) }), reserva: p.into(), ..Default::default() };
+        let mut n = msj(G, "R", 9, "");
+        n.contenido = rico("0 %", "<p>uno");
+        h.guarda(&n).unwrap();
+        assert!(!h.rehace(G, "R", &rico("0 %", "<p>uno")).unwrap());
+        assert!(!h.mensaje(G, "R").unwrap().unwrap().editado);
+        assert!(h.rehace(G, "R", &rico("100 %", "<p>dos")).unwrap());
+        let m = h.mensaje(G, "R").unwrap().unwrap();
+        assert_eq!((m.texto.as_str(), m.editado, m.extra), ("100 %", true, rico("100 %", "").extra));
+        assert_eq!(h.reserva(G, "R").unwrap().unwrap(), b"<p>dos");
+        h.edita(G, "R", "solo texto", &[]).unwrap();
+        assert_eq!(h.mensaje(G, "R").unwrap().unwrap().extra, Extra::Nada);
     }
 
     #[test]

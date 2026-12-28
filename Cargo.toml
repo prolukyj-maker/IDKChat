@@ -1,14 +1,15 @@
 [workspace]
 resolver = "3"
 members = ["motor", "app"]
+exclude = ["terceros"]
 
 [workspace.package]
 version = "1.1.1"
 edition = "2024"
 
-# Para usar tu propio fork de whatsapp-rust más adelante, descomenta y ajusta:
-# [patch.crates-io]
-# whatsapp-rust = { path = "../whatsapp-rust-idk" }
+# La de crates.io con un cambio pequeño: ver terceros/LEEME.md.
+[patch.crates-io]
+whatsapp-rust = { path = "terceros/whatsapp-rust" }
 
 # Las dependencias optimizadas aun en desarrollo: sin esto el cifrado y las
 # imágenes van lentísimos con `cargo run`.

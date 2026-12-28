@@ -5,10 +5,10 @@
 //! escribe desde dos sitios a la vez y los mensajes conservan su orden.
 
 use crate::TOPE_ARCHIVO;
-use crate::decodifica::{Decodificado, contesta, contesta_lista, decodifica, foto_de, recorta};
+use crate::decodifica::{Asistente, Decodificado, contesta, contesta_lista, decodifica, foto_de, recorta};
 use crate::especial::{Extra, Hace, UnaVez};
 use crate::fotos::Cola;
-use crate::historial::{FUERA, Historial, Marca, NO_LEIDO, Nuevo, Origen};
+use crate::historial::{CON_META_AI, FUERA, Historial, Marca, NO_LEIDO, Nuevo, Origen};
 use crate::modelo::*;
 use std::cell::RefCell;
 use crate::{Emisor, ahora, chat_admitido, externo};
@@ -22,7 +22,8 @@ use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::LazyHistorySync;
 use whatsapp_rust::wacore;
-use whatsapp_rust::wacore_binary::JidExt as _;
+use whatsapp_rust::wacore_binary::{JidExt as _, Node};
+use whatsapp_rust::NodeBuilder;
 use whatsapp_rust::{ContactError, IqError, PresencePolicy, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, UploadOptions};
 
 /// Tope de los archivos que se bajan o se envían.
@@ -40,7 +41,8 @@ enum Interno {
     Enviado { chat: String, id: String, res: Result<Option<Vec<u8>>, String> },
     Descargado { chat: String, id: String, res: Result<PathBuf, String> },
     /// La foto completa de una tarjeta, por su clave.
-    Hoja { clave: String, res: Result<PathBuf, String> },
+    /// `segundos`: lo que dura, si era un video.
+    Hoja { clave: String, segundos: u32, res: Result<PathBuf, String> },
     Foto { jid: String, grande: bool, res: Result<Option<PathBuf>, SinFoto> },
     Grupo(Box<GrupoCrudo>),
     /// Ya se hizo algo en un grupo: hay que volver a mirarlo.
@@ -59,6 +61,8 @@ enum Interno {
     /// Mis grupos: (JID, nombre, su lugar en una comunidad).
     Asuntos(Vec<(String, Option<String>, Option<Puesto>)>),
     Aviso(String),
+    /// Con qué identidad atiende Meta AI a esta cuenta.
+    Asistente(String),
     ReaccionFallida { chat: String, id: String },
     /// WhatsApp aceptó mi voto.
     Votado { chat: String, id: String, opciones: Vec<usize> },
@@ -158,9 +162,9 @@ enum Fin {
     Reconectar,
 }
 
-pub(crate) async fn corre(carpeta: PathBuf, tx: Emisor, mut ordenes: mpsc::UnboundedReceiver<Orden>) {
+pub(crate) async fn corre(carpeta: PathBuf, mut android: bool, tx: Emisor, mut ordenes: mpsc::UnboundedReceiver<Orden>) {
     loop {
-        let fin = match sesion(&carpeta, &tx, &mut ordenes).await {
+        let fin = match sesion(&carpeta, &mut android, &tx, &mut ordenes).await {
             Ok(f) => f,
             Err(e) => {
                 log::error!("sesión: {e}");
@@ -170,6 +174,7 @@ pub(crate) async fn corre(carpeta: PathBuf, tx: Emisor, mut ordenes: mpsc::Unbou
                 loop {
                     match tokio::time::timeout_at(hasta, ordenes.recv()).await {
                         Ok(Some(Orden::Salir)) | Ok(None) => return,
+                        Ok(Some(Orden::ComoAndroid(si))) => android = si,
                         Ok(Some(_)) => {}
                         Err(_) => break,
                     }
@@ -184,13 +189,30 @@ pub(crate) async fn corre(carpeta: PathBuf, tx: Emisor, mut ordenes: mpsc::Unbou
                 for s in ["", "-wal", "-shm"] {
                     let _ = std::fs::remove_file(carpeta.join(format!("sesion.db{s}")));
                 }
+                let _ = std::fs::remove_file(carpeta.join(NEGOCIO));
                 tx.manda(Evento::Chats(vec![]));
             }
         }
     }
 }
 
-async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiver<Orden>) -> Result<Fin, String> {
+/// Está si la cuenta vinculada es de WhatsApp Business. Se va con la sesión.
+const NEGOCIO: &str = "sesion.db-negocio";
+
+/// WhatsApp no entrega lo de una sola vista a los clientes web: a un Android
+/// sí. Se vincula siempre como web, y ya vinculado se entra como diga la
+/// persona. La librería no lo guarda: se le dice en cada arranque.
+async fn elige_perfil(cli: &Client, carpeta: &Path, android: bool) {
+    use whatsapp_rust::ClientProfile;
+    cli.set_client_profile(match android && cli.pn().is_some() {
+        false => ClientProfile::web(),
+        true if carpeta.join(NEGOCIO).exists() => ClientProfile::smb_android("13"),
+        true => ClientProfile::android("13"),
+    })
+    .await;
+}
+
+async fn sesion(carpeta: &Path, android: &mut bool, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiver<Orden>) -> Result<Fin, String> {
     tx.manda(Evento::Conexion(Conexion::Iniciando));
     let ruta = carpeta.join("sesion.db");
     let almacen = SqliteStore::open(&ruta.to_string_lossy()).await.map_err(|e| format!("No se pudo abrir la sesión: {e}"))?;
@@ -213,6 +235,7 @@ async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiv
         .await
         .map_err(|e| format!("No se pudo iniciar WhatsApp: {e}"))?;
     let cli = bot.client();
+    elige_perfil(&cli, carpeta, *android).await;
     let mango = bot.spawn();
 
     let (itx, mut irx) = mpsc::unbounded_channel();
@@ -221,6 +244,7 @@ async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiv
     let envios = tokio::spawn(manda_en_orden(cli.clone(), erx, mira, itx.clone()));
 
     let mut n = Nucleo {
+        android: *android,
         tx: tx.clone(),
         itx,
         etx,
@@ -239,6 +263,7 @@ async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiv
         bajadas: Arc::new(Semaphore::new(3)),
         fotos: Arc::new(Semaphore::new(3)),
         en_curso: HashSet::new(),
+        rechazados: HashSet::new(),
         hojas: Default::default(),
         hojas_sucias: true,
         por_leer: VecDeque::new(),
@@ -268,6 +293,11 @@ async fn sesion(carpeta: &Path, tx: &Emisor, ordenes: &mut mpsc::UnboundedReceiv
                     let r = n.cli.logout().await;
                     log::info!("desvinculado: {:?}", r.deregistration);
                     break Fin::SesionCerrada;
+                }
+                Some(Orden::ComoAndroid(si)) => {
+                    *android = si;
+                    n.como_android(si).await;
+                    Ok(())
                 }
                 Some(o) => n.orden(o),
             },
@@ -358,8 +388,205 @@ async fn despacha(cli: &Arc<Client>, destino: &Jid, id: &str, mut m: wa::Message
     if temporal > 0 {
         op = op.with_ephemeral_expiration(temporal);
     }
-    let m = crate::decodifica::prepara_sonido(m);
-    cli.send(SendRequest::new(destino, m).with_options(op)).await.map_err(|e| e.to_string()).map(|_| ())
+    // A Meta AI no se le escribe como a los demás.
+    let en_grupo = destino.is_group() && crate::decodifica::llama_a_meta(&m);
+    let mut destino = destino.clone();
+    if en_grupo || destino.server == Server::Bot {
+        // De integrante es siempre la misma, sea cual sea la de esta cuenta.
+        let integrante = en_grupo && meta_es_integrante(cli, &destino).await;
+        let quien = if integrante { Asistente::default() } else { asistente(cli, false).await };
+        quien.dirige(&mut m);
+        let secreto = wacore::reporting_token::generate_message_secret();
+        if !en_grupo {
+            destino = quien.jid.parse().map_err(|_| "WhatsApp dio una dirección rara para Meta AI")?;
+        }
+        guarda_secreto(cli, &destino, id, secreto).await?;
+        if en_grupo {
+            // Lo de temporal se pone antes: puede ir envuelto, y son dos copias.
+            if temporal > 0 {
+                m.set_ephemeral_expiration(temporal);
+                op.ephemeral_expiration = None;
+            }
+            let (todos, copia) = para_todos_y_meta(cli, m, &quien, integrante, &secreto).await?;
+            m = todos;
+            op = op.with_extra_stanza_nodes(copia);
+        } else {
+            if temporal > 0 {
+                m.set_ephemeral_expiration(temporal);
+            }
+            return a_meta(cli, &destino, id, &crate::decodifica::para_meta(m, &quien, &secreto)).await;
+        }
+    }
+    let m = crate::decodifica::envuelve_premium(crate::decodifica::prepara_sonido(m), temporal);
+    // Va envuelto: la librería no sabría dónde poner lo de temporal.
+    if m.lottie_sticker_message.is_set() {
+        op.ephemeral_expiration = None;
+    }
+    cli.send(SendRequest::new(&destino, m).with_options(op)).await.map_err(|e| e.to_string()).map(|_| ())
+}
+
+/// En qué grupos es integrante Meta AI, y cuándo se supo. Sin hora: lo dijo un
+/// mensaje de otro día y conviene preguntarlo otra vez.
+static CON_META: std::sync::Mutex<BTreeMap<String, (Option<std::time::Instant>, bool)>> = std::sync::Mutex::new(BTreeMap::new());
+fn sabe_de_meta(grupo: String, reciente: bool, si: bool) {
+    CON_META.lock().unwrap_or_else(|e| e.into_inner()).insert(grupo, (reciente.then(std::time::Instant::now), si));
+}
+
+/// Si Meta AI es integrante de un grupo. La lista de siempre no la trae: hay que
+/// hacer otra consulta, y WhatsApp no se la contesta a todas las cuentas. Si no,
+/// vale lo que dijeron los mensajes de los demás.
+async fn meta_es_integrante(cli: &Arc<Client>, grupo: &Jid) -> bool {
+    let g = grupo.to_non_ad_string();
+    let antes = CON_META.lock().unwrap_or_else(|e| e.into_inner()).get(&g).copied();
+    if let Some((Some(t), si)) = antes
+        && t.elapsed() < Duration::from_secs(600)
+    {
+        return si;
+    }
+    // La de WhatsApp Web de diciembre de 2026: la que trae la librería es otra.
+    let consulta = whatsapp_rust::MexDoc { name: "WAWebMexFetchGroupInfoIncludBotsJobQuery", id: "28851008657931674" };
+    let v = serde_json::json!({ "id": g, "query_context": "INTERACTIVE", "include_username": false, "include_membership_form": false, "include_group_keys": false });
+    let r = tokio::time::timeout(Duration::from_secs(10), cli.mex().execute(whatsapp_rust::features::MexRequest::new_raw(consulta, &[], v))).await;
+    let r = match r {
+        Err(_) => Err("WhatsApp tardó demasiado".to_owned()),
+        Ok(Err(e)) => Err(con_causas(&e)),
+        Ok(Ok(r)) => r.data.as_ref().and_then(crate::decodifica::bots_del_grupo).ok_or_else(|| "la respuesta no trae integrantes".to_owned()),
+    };
+    let si = match r {
+        Ok(bots) => {
+            log::info!(target: "meta_ai", "bots que son integrantes del grupo: {bots:?}");
+            bots.iter().any(|b| b == META)
+        }
+        Err(e) => {
+            let si = antes.is_some_and(|(_, si)| si);
+            log::warn!(target: "meta_ai", "no se supo qué bots hay en el grupo ({e}); por los mensajes, Meta {}", if si { "está" } else { "no parece estar" });
+            si
+        }
+    };
+    sabe_de_meta(g, true, si);
+    si
+}
+/// Un error y lo que lo causó, que es donde suele venir el código.
+fn con_causas(e: &dyn std::error::Error) -> String {
+    let mut t = e.to_string();
+    let mut e = e.source();
+    while let Some(x) = e {
+        t.push_str(&format!(": {x}"));
+        e = x.source();
+    }
+    t
+}
+
+/// Al nombrarla en un grupo, Meta AI recibe solo ese mensaje, cifrado aparte:
+/// lo demás del grupo no se le manda, aunque sea integrante.
+async fn para_todos_y_meta(cli: &Arc<Client>, m: wa::Message, quien: &Asistente, integrante: bool, secreto: &[u8]) -> Result<(wa::Message, Vec<Node>), String> {
+    let mal = |e: &dyn std::fmt::Display| format!("No se pudo llamar a Meta AI: {e}");
+    let mut clave = [0u8; 32];
+    wacore::crypto::hkdf_sha256_into(secreto, None, b"Bot Message", &mut clave).map_err(|e| mal(&e))?;
+    let (todos, suya) = if integrante { crate::decodifica::para_meta_integrante(m, secreto, &clave) } else { crate::decodifica::para_meta_en_grupo(m, quien, secreto, &clave) };
+    log::info!(target: "meta_ai", "mando al grupo: {}", crate::decodifica::forma(&todos));
+    log::info!(target: "meta_ai", "mando a Meta: {}", crate::decodifica::forma(&suya));
+    let meta: Jid = quien.jid.parse().map_err(|_| mal(&"dirección rara"))?;
+    let s = cli.signal();
+    s.assert_sessions(std::slice::from_ref(&meta)).await.map_err(|e| mal(&e))?;
+    let (tipo, datos) = s.encrypt_message(&meta, &wacore::messages::MessageUtils::encode_and_pad(&suya)).await.map_err(|e| mal(&e))?;
+    log::info!(target: "meta_ai", "su copia va como {}; persona de siempre: {}", tipo.as_wire_str(), *quien == Asistente::default());
+    let enc = NodeBuilder::new("enc").attr("v", "2").attr("type", tipo.as_wire_str()).bytes(datos).build();
+    let para = NodeBuilder::new("to").attr("jid", meta).children([enc]).build();
+    let mut nodos = vec![NodeBuilder::new("bot").children([para]).build()];
+    // El primer cifrado solo se abre con la credencial de este dispositivo. La
+    // librería la pone para la gente del grupo, pero no sabe de esta copia.
+    if tipo == wacore::message_processing::EncType::PreKeyMessage {
+        let yo = cli.persistence_manager().get_device_snapshot();
+        let cuenta = yo.account.as_ref().ok_or_else(|| mal(&"falta la credencial de este dispositivo"))?;
+        nodos.push(NodeBuilder::new("device-identity").bytes(cuenta.encode_to_vec()).build());
+    }
+    Ok((todos, nodos))
+}
+
+/// El mensaje al chat de Meta AI, armado a mano: la librería les manda las
+/// copias a mis otros dispositivos con mi teléfono, y WhatsApp devuelve (400) lo
+/// que mezcla teléfonos con identidades nuevas, como la de Meta AI.
+async fn a_meta(cli: &Arc<Client>, meta: &Jid, id: &str, m: &wa::Message) -> Result<(), String> {
+    let mal = |e: &dyn std::fmt::Display| format!("No se pudo escribir a Meta AI: {e}");
+    let yo = cli.persistence_manager().get_device_snapshot();
+    let lid = yo.lid.as_ref().ok_or_else(|| mal(&"WhatsApp todavía no dio tu identidad nueva"))?;
+    let s = cli.signal();
+    let mios = mis_otros(lid, &s.get_user_devices(std::slice::from_ref(&lid.to_non_ad())).await.map_err(|e| mal(&e))?);
+    let mut quienes = mios.clone();
+    quienes.push(meta.clone());
+    s.assert_sessions(&quienes).await.map_err(|e| mal(&e))?;
+    use wacore::messages::MessageUtils as U;
+    let mut copias = vec![(meta.clone(), s.encrypt_message(meta, &U::encode_and_pad(m)).await.map_err(|e| mal(&e))?)];
+    let mia = U::encode_own_device_plaintext(m, None, meta);
+    for j in mios {
+        // Si falla uno de mis dispositivos, que al menos le llegue a ella.
+        match s.encrypt_message(&j, &mia).await {
+            Ok(c) => copias.push((j, c)),
+            Err(e) => log::warn!("copia para otro dispositivo: {e}"),
+        }
+    }
+    let credencial = yo.account.as_ref().map(|c| c.encode_to_vec());
+    let sobre = sobre(meta, id, m, copias, credencial).ok_or_else(|| mal(&"falta la credencial de este dispositivo"))?;
+    cli.send_node(sobre).await.map_err(|e| mal(&e))
+}
+/// Mis dispositivos menos este, todos con la identidad nueva.
+fn mis_otros(yo: &Jid, todos: &[Jid]) -> Vec<Jid> {
+    let mut v: Vec<u16> = todos.iter().filter(|j| !j.is_hosted()).map(|j| j.device).filter(|d| *d != yo.device).collect();
+    v.sort_unstable();
+    v.dedup();
+    v.into_iter().map(|d| yo.with_device(d)).collect()
+}
+/// `None` si hace falta la credencial y no está: sin ella no lo podrían abrir.
+fn sobre(para: &Jid, id: &str, m: &wa::Message, copias: Vec<(Jid, (wacore::message_processing::EncType, Vec<u8>))>, credencial: Option<Vec<u8>>) -> Option<Node> {
+    use wacore::message_processing::EncType;
+    let primero = copias.iter().any(|(_, (t, _))| *t == EncType::PreKeyMessage);
+    let clase = wacore::send::media_type_from_message(m);
+    let copias: Vec<Node> = copias.into_iter().map(|(j, (tipo, datos))| {
+        let mut e = NodeBuilder::new("enc").attr("v", "2").attr("type", tipo.as_wire_str());
+        if let Some(c) = clase {
+            e = e.attr("mediatype", c);
+        }
+        NodeBuilder::new("to").attr("jid", j).children([e.bytes(datos).build()]).build()
+    }).collect();
+    let mut dentro = vec![NodeBuilder::new("participants").children(copias).build()];
+    if primero {
+        dentro.push(NodeBuilder::new("device-identity").bytes(credencial?).build());
+    }
+    Some(NodeBuilder::new("message").attr("to", para).attr("id", id).attr("type", wacore::send::stanza_type_from_message(m)).children(dentro).build())
+}
+
+/// Otro asistente, con un cifrado propio que la librería no deja usar aquí.
+const MUSE: &str = "1807055946647697";
+
+/// A qué Meta AI escribirle: WhatsApp da una a cada cuenta. Se pregunta al
+/// conectar y, si no contestó, al escribirle.
+async fn asistente(cli: &Arc<Client>, otra_vez: bool) -> Asistente {
+    static SABIDO: tokio::sync::Mutex<Option<(Jid, Asistente)>> = tokio::sync::Mutex::const_new(None);
+    let Some(yo) = cli.pn() else { return Asistente::default() };
+    let mut sabido = SABIDO.lock().await;
+    if let Some((_, a)) = sabido.as_ref().filter(|(de, _)| !otra_vez && *de == yo) {
+        return a.clone();
+    }
+    match tokio::time::timeout(Duration::from_secs(15), cli.bots().list()).await {
+        Ok(Ok(l)) => {
+            let a = l.default_bot.filter(|d| d.jid.server == Server::Bot && d.jid.user != MUSE).map(|d| Asistente { jid: d.jid.to_non_ad_string(), persona: d.persona_id }).unwrap_or_default();
+            *sabido = Some((yo, a.clone()));
+            a
+        }
+        r => {
+            log::warn!("lista de asistentes: {:?}", r.map(|r| r.err()));
+            sabido.as_ref().filter(|(de, _)| *de == yo).map(|(_, a)| a.clone()).unwrap_or_default()
+        }
+    }
+}
+
+/// Con esto se abre después la respuesta. La librería lo guarda sola, pero no
+/// cuando el mensaje va envuelto, como en los grupos.
+async fn guarda_secreto(cli: &Arc<Client>, chat: &Jid, id: &str, secreto: [u8; 32]) -> Result<(), String> {
+    let yo = cli.lid().or_else(|| cli.pn()).ok_or("todavía no hay cuenta")?;
+    let e = wacore::store::traits::MsgSecretEntry::new(chat, &yo, id, secreto, ahora() + 30 * 86400, ahora());
+    cli.persistence_manager().backend().put_msg_secrets(vec![e]).await.map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Como lo hace idkbot: primero se sube todo, para no anunciar cuatro fotos y
@@ -560,7 +787,7 @@ async fn sube(cli: &Arc<Client>, ruta: &Path, texto: &str, como: Como) -> Result
         Tipo::Video | Tipo::Gif | Tipo::Audio => externo::ficha(&ruta).await.unwrap_or_default(),
         _ => Default::default(),
     };
-    let mini_video = if matches!(tipo, Tipo::Video | Tipo::Gif) { externo::miniatura_de_video(&ruta).await } else { None };
+    let mini_video = if matches!(tipo, Tipo::Video | Tipo::Gif) { externo::miniatura_de_video(&ruta, 96).await } else { None };
     let mut datos = tokio::fs::read(&ruta).await.map_err(leer)?;
     drop(paso);
     let mut mini = None;
@@ -588,8 +815,9 @@ async fn sube(cli: &Arc<Client>, ruta: &Path, texto: &str, como: Como) -> Result
     };
     let dura_dibujo = con_sonido.as_ref().and_then(|_| crate::pega::dura_webp(&datos)).map(|ms| ms.div_ceil(1000));
     let sticker = (tipo == Tipo::Sticker).then(|| ficha_webp(&datos)).flatten();
-    if tipo == Tipo::Sticker && sticker.is_none() {
-        return Err("Ese archivo no es un sticker WebP".into());
+    let premium = if tipo == Tipo::Sticker && sticker.is_none() { Some(crate::was::ficha(&datos).ok_or("Ese archivo no es un sticker")?) } else { None };
+    if premium.is_some() {
+        mime = crate::was::MIME.into();
     }
     let clase = match tipo {
         Tipo::Imagen => MediaType::Image,
@@ -653,6 +881,11 @@ async fn sube(cli: &Arc<Client>, ruta: &Path, texto: &str, como: Como) -> Result
             let (a, b, animado) = sticker.unwrap_or((512, 512, false));
             (x.width, x.height, x.is_animated) = (Some(a), Some(b), Some(animado));
             x.sticker_sent_ts = Some(ahora() * 1000);
+            if let Some(f) = premium {
+                (x.width, x.height, x.is_animated, x.is_lottie) = (Some(f.ancho), Some(f.alto), Some(true), Some(true));
+                (x.premium, x.emojis, x.accessibility_label) = (f.premium, f.emojis, f.dice);
+                (x.is_avatar, x.is_ai_sticker) = (Some(false), Some(false));
+            }
             if let Some(d) = con_sonido {
                 let segundos = dura_dibujo.or_else(|| dura_ogg(&d));
                 let s = cli.upload(d, MediaType::Audio, UploadOptions::default()).await.map_err(|e| format!("No se pudo subir el sonido: {e}"))?;
@@ -707,6 +940,7 @@ fn extension(mime: &str, nombre: &str) -> String {
         "image/png" => "png",
         "image/webp" => "webp",
         "image/gif" => "gif",
+        crate::was::MIME => "was",
         "video/mp4" => "mp4",
         "audio/ogg" => "ogg",
         "audio/mpeg" => "mp3",
@@ -737,7 +971,17 @@ async fn descarga(cli: Arc<Client>, crudo: Vec<u8>, destino: PathBuf) -> Result<
     } else {
         return Err("Este mensaje no tiene archivo".into());
     };
-    let datos = trae(&cli, d, TOPE_ARCHIVO).await?;
+    // Sin llave, y si es un video.
+    let suelta = |u: &Option<String>, llave: bool| u.clone().filter(|u| !llave && crate::decodifica::va_cifrada(u));
+    let suelta = match (b.image_message.as_option(), b.video_message.as_option()) {
+        (Some(x), _) => suelta(&x.url, x.media_key.is_some()).map(|u| (u, false)),
+        (_, Some(x)) => suelta(&x.url, x.media_key.is_some()).map(|u| (u, true)),
+        _ => None,
+    };
+    let datos = match suelta {
+        Some((u, video)) => trae_tal_cual(u, video).await?,
+        None => trae(&cli, d, TOPE_ARCHIVO).await?,
+    };
     guarda_archivo(&destino, &datos).await?;
     // Si el sonido no baja, el sticker se ve igual: al tocarlo se vuelve a pedir.
     if let Some(a) = b.sticker_message.as_option().and_then(crate::decodifica::sonido) {
@@ -754,6 +998,42 @@ async fn descarga(cli: Arc<Client>, crudo: Vec<u8>, destino: PathBuf) -> Result<
 
 /// Lo más que se baja del sonido de un sticker: se baja sin tocarlo.
 const TOPE_SONIDO: u64 = 16 * 1024 * 1024;
+
+/// Una imagen o un video que vino sin llave. Si baja otra cosa, el registro dice
+/// qué parece, sin su dirección.
+async fn trae_tal_cual(url: String, video: bool) -> Result<Vec<u8>, String> {
+    let que = if video { "video" } else { "imagen" };
+    let r = tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>), ureq::Error> {
+        let agente: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).https_only(true).build().into();
+        let mut r = agente.get(&url).call()?;
+        let tipo = r.headers().get("content-type").and_then(|t| t.to_str().ok()).unwrap_or("").to_owned();
+        Ok((tipo, r.body_mut().with_config().limit(if video { 64 } else { 16 } * 1024 * 1024).read_to_vec()?))
+    });
+    let (tipo, d) = r.await.map_err(|e| e.to_string())?.map_err(|e| {
+        let e = if let ureq::Error::StatusCode(n) = e { format!("WhatsApp contestó {n}") } else { "no hubo conexión o tardó demasiado".to_owned() };
+        log::warn!(target: "meta_ai", "{que} sin llave: {e}");
+        e
+    })?;
+    let bien = if video { es_video(&d) } else { image::guess_format(&d).is_ok() };
+    log::info!(target: "meta_ai", "{que} sin llave: {} bytes (sobran {} de 16), tipo {tipo:?}, {}", d.len(), d.len() % 16, if bien { "se ve" } else { "no es lo que dice: vendrá cifrado" });
+    if bien { Ok(d) } else { Err(format!("lo que llegó no es {}", if video { "un video" } else { "una imagen" })) }
+}
+/// MP4 o WebM.
+fn es_video(d: &[u8]) -> bool {
+    d.get(4..8) == Some(b"ftyp") || d.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+}
+
+/// El video de una hoja. El mensaje lo enseña al verlo en su sitio, así que se
+/// pone al final, cuando ya está su primer cuadro.
+async fn descarga_video(cli: Arc<Client>, crudo: Vec<u8>, destino: PathBuf) -> Result<(PathBuf, u32), String> {
+    let r = descarga(cli, crudo, destino.with_extension("nuevo")).await?;
+    let dura = externo::ficha(&r).await.map_or(0, |f| f.segundos);
+    if let Some(c) = externo::miniatura_de_video(&r, 960).await {
+        guarda_archivo(&destino.with_extension("jpg"), &c).await?;
+    }
+    tokio::fs::rename(&r, &destino).await.map_err(|e| format!("No se pudo guardar el archivo: {e}"))?;
+    Ok((destino, dura))
+}
 
 async fn trae(cli: &Client, d: &dyn Downloadable, tope: u64) -> Result<Vec<u8>, String> {
     cli.download(d, DownloadLimits::new(tope + 1024, tope)).await.map_err(|e| {
@@ -963,6 +1243,8 @@ fn un_viejo(l: &mut Lote, chat: &str, w: &wa::WebMessageInfo, yo: &str) {
 }
 
 struct Nucleo {
+    /// Entrar como Android, para recibir lo de una sola vista.
+    android: bool,
     tx: Emisor,
     itx: mpsc::UnboundedSender<Interno>,
     etx: mpsc::UnboundedSender<Envio>,
@@ -984,6 +1266,8 @@ struct Nucleo {
     bajadas: Arc<Semaphore>,
     fotos: Arc<Semaphore>,
     en_curso: HashSet<String>,
+    /// Lo que WhatsApp acaba de rechazar.
+    rechazados: HashSet<String>,
     /// Las fotos de tarjetas que se están bajando, y qué mensajes las esperan.
     hojas: HashMap<String, Vec<(String, String)>>,
     /// Se borró algo: quizá sobra alguna de esas fotos.
@@ -1031,12 +1315,17 @@ impl Nucleo {
             h.une(&lid.to_non_ad_string(), &self.yo).map_err(e)?;
         }
         self.importa(&mut h);
+        // Lo que se guardó cuando Meta AI se tomaba por un teléfono.
+        h.muda(META_TEL, META).map_err(e)?;
         // Una sola vez: los que llegaron cuando todavía se guardaban mudos.
         if h.ajuste("stickers_con_sonido").ok().flatten().is_none() {
             match h.marca_sonidos(dura_crudo) {
                 Ok(n) => drop(h.pon_ajuste("stickers_con_sonido", &n.to_string())),
                 Err(e) => log::warn!("stickers con sonido: {e}"),
             }
+        }
+        for g in h.marcados(CON_META_AI).map_err(|e| e.to_string())? {
+            sabe_de_meta(g, false, true);
         }
         self.h = Some(h);
         let _ = self.manda_contactos();
@@ -1259,9 +1548,12 @@ impl Nucleo {
             }
             Orden::Sticker { chat, ruta, cita } => {
                 h.usa_sticker(&ruta, ahora())?;
-                let animado = std::fs::read(&ruta).ok().and_then(|d| ficha_webp(&d)).is_some_and(|f| f.2);
+                let d = std::fs::read(&ruta).unwrap_or_default();
+                let premium = crate::was::es(&d);
+                let animado = premium || ficha_webp(&d).is_some_and(|f| f.2);
+                let mime = if premium { crate::was::MIME } else { "image/webp" };
                 let segundos = std::fs::read(sonido_de(&ruta)).map_or(0, |d| dura_ogg(&d).unwrap_or(1));
-                let c = crate::decodifica::Contenido { tipo: Tipo::Sticker, medio: Some(Medio { mime: "image/webp".into(), animado, segundos, ..Default::default() }), ..Default::default() };
+                let c = crate::decodifica::Contenido { tipo: Tipo::Sticker, medio: Some(Medio { mime: mime.into(), animado, segundos, ..Default::default() }), ..Default::default() };
                 self.nuevo_envio(chat, c, Some(ruta.clone()), Que::Subir { ruta, texto: String::new(), como: Como::Sticker }, cita)?;
             }
             Orden::Editar { chat, id, texto, menciones } => self.edita(chat, id, texto, menciones)?,
@@ -1331,7 +1623,7 @@ impl Nucleo {
             Orden::Votar { chat, id, opciones } => self.vota(chat, id, opciones)?,
             Orden::Html { chat, id } => {
                 if let Some(html) = h.reserva(&chat, &id)?.and_then(|b| String::from_utf8(b).ok())
-                    && matches!(h.mensaje(&chat, &id)?.map(|m| m.extra), Some(Extra::Html))
+                    && matches!(h.mensaje(&chat, &id)?.map(|m| m.extra), Some(Extra::Html | Extra::Rico(_)))
                 {
                     self.tx.manda(Evento::Html { chat, id, html });
                 }
@@ -1346,9 +1638,26 @@ impl Nucleo {
                     });
                 }
             }
-            Orden::PedirCodigo(_) | Orden::Foco(_) | Orden::Desvincular | Orden::Salir => {}
+            Orden::PedirCodigo(_) | Orden::Foco(_) | Orden::ComoAndroid(_) | Orden::Desvincular | Orden::Salir => {}
         }
         Ok(())
+    }
+
+    /// Vale desde la siguiente conexión, así que se conecta otra vez. Lo que se
+    /// escriba mientras tanto espera su turno.
+    async fn como_android(&mut self, si: bool) {
+        if std::mem::replace(&mut self.android, si) == si {
+            return;
+        }
+        elige_perfil(&self.cli, &self.carpeta, si).await;
+        if self.cli.pn().is_none() {
+            return;
+        }
+        if self.conectado.send_replace(false) {
+            self.tx.manda(Evento::Conexion(Conexion::Conectando));
+        }
+        let cli = self.cli.clone();
+        tokio::spawn(async move { cli.reconnect_immediately().await });
     }
 
     fn pide_codigo(&mut self, numero: &str) {
@@ -1378,7 +1687,11 @@ impl Nucleo {
     /// La dirección real de un chat, para enviar.
     fn destino(&self, chat: &str) -> Db<Option<Jid>> {
         let Some(h) = &self.h else { return Ok(None) };
-        Ok(h.envio(chat)?.parse().ok())
+        let j = h.envio(chat)?;
+        if chat == META && !j.ends_with("@bot") {
+            return Ok(META.parse().ok());
+        }
+        Ok(j.parse().ok())
     }
 
     fn cita(&self, chat: &str, id: Option<String>) -> Db<Option<(Cita, wa::ContextInfo)>> {
@@ -1740,8 +2053,8 @@ impl Nucleo {
     fn baja_hoja(&mut self, chat: String, id: String, hoja: usize) -> Db {
         let h = self.h.as_ref().expect("solo se llama con historial");
         let Some(m) = h.mensaje(&chat, &id)? else { return Ok(()) };
-        let Extra::Botones(b) = &m.extra else { return Ok(()) };
-        let Some(j) = b.hojas.get(hoja).filter(|j| !j.clave.is_empty()) else { return Ok(()) };
+        let v = m.extra.hojas();
+        let Some(j) = v.get(hoja).filter(|j| !j.clave.is_empty()) else { return Ok(()) };
         if j.archivo.is_some() {
             self.tx.manda(Evento::Mensaje(Box::new(m)));
             return Ok(());
@@ -1750,7 +2063,7 @@ impl Nucleo {
         if !*self.conectado.borrow() {
             return Ok(());
         }
-        let (clave, destino) = (j.clave.clone(), h.foto_hoja(&j.clave));
+        let (clave, destino, video) = (j.clave.clone(), h.archivo_hoja(j), j.video);
         let esperan = self.hojas.entry(clave.clone()).or_default();
         esperan.push((chat, id));
         if esperan.len() > 1 {
@@ -1759,8 +2072,10 @@ impl Nucleo {
         let (cli, itx, turno) = (self.cli.clone(), self.itx.clone(), self.bajadas.clone());
         tokio::spawn(async move {
             let _t = turno.acquire().await;
-            let res = tokio::time::timeout(Duration::from_secs(120), descarga(cli, crudo, destino)).await.unwrap_or_else(|_| Err("tardó demasiado".into()));
-            let _ = itx.send(Interno::Hoja { clave, res });
+            let baja = async { if video { descarga_video(cli, crudo, destino).await } else { descarga(cli, crudo, destino).await.map(|a| (a, 0)) } };
+            let r = tokio::time::timeout(Duration::from_secs(120), baja).await.unwrap_or_else(|_| Err("tardó demasiado".into()));
+            let segundos = r.as_ref().map_or(0, |r| r.1);
+            let _ = itx.send(Interno::Hoja { clave, segundos, res: r.map(|r| r.0) });
         });
         Ok(())
     }
@@ -1987,6 +2302,10 @@ impl Nucleo {
 
     fn chat_nuevo(&mut self, numero: &str) {
         let numero: String = numero.chars().filter(char::is_ascii_digit).collect();
+        if META_TEL.split('@').next() == Some(&numero) {
+            self.tx.manda(Evento::ChatListo { jid: META.into() });
+            return;
+        }
         if !(8..=15).contains(&numero.len()) {
             self.tx.manda(Evento::Aviso("Escribe el número con el código de país".into()));
             return;
@@ -2407,7 +2726,14 @@ impl Nucleo {
                     return Ok(Some(Fin::Reconectar));
                 }
             }
-            Event::PairSuccess(_) => {
+            Event::PairSuccess(p) => {
+                // Antes que nada: enseguida se conecta otra vez, ya vinculado.
+                if !p.business_name.is_empty() || p.platform.eq_ignore_ascii_case("smba") {
+                    let _ = std::fs::write(self.carpeta.join(NEGOCIO), "");
+                } else {
+                    let _ = std::fs::remove_file(self.carpeta.join(NEGOCIO));
+                }
+                elige_perfil(&self.cli, &self.carpeta, self.android).await;
                 self.abre();
                 self.tx.manda(Evento::Conexion(Conexion::Conectando));
                 self.tx.manda(Evento::Sincronizando(Some(0)));
@@ -2419,6 +2745,8 @@ impl Nucleo {
                 self.tx.manda(Evento::Conexion(Conexion::Conectado));
                 self.presencia(self.foco);
                 self.pide_asuntos();
+                let (cli, itx) = (self.cli.clone(), self.itx.clone());
+                tokio::spawn(async move { itx.send(Interno::Asistente(asistente(&cli, true).await.jid)) });
                 // Lo que quedó por averiguar mientras no había red.
                 let v = self.sin_nombre.borrow().clone();
                 self.averigua(v.into_iter().collect());
@@ -2450,11 +2778,28 @@ impl Nucleo {
             }
             Event::Messages(b) => {
                 for m in b {
+                    self.anota_meta(m);
+                    self.aprende_de_meta(m)?;
                     self.recibe(m).await?;
                 }
             }
             Event::UndecryptableMessage(u) if u.unavailable_type == whatsapp_rust::types::events::UnavailableType::ViewOnce => self.recibe_vacio(&u.info).await?,
-            Event::Receipt(r) => self.confirmacion(r)?,
+            Event::UndecryptableMessage(u) if !u.info.is_offline && u.info.source.sender.server == Server::Bot => {
+                log::info!(target: "meta_ai", "no se abrió: grupo {}, falta {} ({:?}, {:?})", u.info.source.is_group, u.is_unavailable, u.unavailable_type, u.decrypt_fail_mode);
+                self.tx.manda(Evento::Aviso("Meta AI contestó, pero no se pudo abrir su respuesta. Mírala en el teléfono.".into()));
+            }
+            Event::ServerAck(a) if a.class.as_deref() == Some("message") => {
+                log::info!(target: "meta_ai", "WhatsApp recibió un mensaje; error {:?}", a.error);
+                if let (Some(codigo), Some(de)) = (&a.error, &a.from) {
+                    self.rechazado(&de.to_non_ad_string(), &a.id, codigo)?;
+                }
+            }
+            Event::Receipt(r) => {
+                if r.source.sender.server == Server::Bot {
+                    log::info!(target: "meta_ai", "Meta confirmó: {:?}", r.r#type);
+                }
+                self.confirmacion(r)?;
+            }
             Event::HistorySync(x) => {
                 let (x, yo, itx) = ((**x).clone(), self.yo.clone(), self.itx.clone());
                 tokio::task::spawn_blocking(move || lee_historial(&x, &yo, &itx));
@@ -2477,6 +2822,15 @@ impl Nucleo {
                 }
             }
             Event::GroupUpdate(g) => {
+                use wacore::stanza::groups::GroupNotificationAction as A;
+                let (quienes, si) = match &*g.action {
+                    A::Add { participants, .. } => (&participants[..], true),
+                    A::Remove { participants, .. } => (&participants[..], false),
+                    _ => (&[][..], false),
+                };
+                if quienes.iter().any(|p| p.jid.to_non_ad_string() == META) {
+                    self.pon_meta(&g.group_jid, si)?;
+                }
                 self.pide_grupo(g.group_jid.to_non_ad_string(), false)?;
             }
             Event::PinUpdate(p) => self.marca(&p.jid, Marca::Fijado, p.action.pinned == Some(true))?,
@@ -2599,7 +2953,7 @@ impl Nucleo {
         if chat == ESTADOS {
             return self.recibe_estado(m);
         }
-        if !chat_admitido(&chat) || m.info.is_status_stanza {
+        if !chat_admitido(&h.canonico(&chat)?) || m.info.is_status_stanza {
             return Ok(());
         }
         // ¿Quién es quién? El mismo contacto puede venir como @lid o teléfono.
@@ -2626,11 +2980,33 @@ impl Nucleo {
         self.chats_sucios |= self.resuelve()?;
         let Some(h) = &self.h else { return Ok(()) };
         let hora = m.info.timestamp.as_secs();
-        match decodifica(&m.message) {
+        let mut id = m.info.id.to_string();
+        let mut dice = decodifica(&m.message);
+        if quien == META {
+            use wacore::types::message::BotEditType as E;
+            let cambia = m.info.bot_info.as_ref().filter(|b| matches!(b.edit_type, Some(E::Inner | E::Last))).and_then(|b| b.edit_target_id.as_ref()).map(|i| i.to_string());
+            if let Some((cual, c)) = crate::decodifica::de_meta(&m.message, &id, cambia.as_deref()) {
+                if h.mensaje(&chat, &cual)?.is_some() {
+                    if c.tipo.tiene_archivo() {
+                        // Pasó de texto a una imagen: es otro mensaje.
+                        h.quita(&chat, &cual)?;
+                    } else {
+                        if h.va_diciendo(&chat, &cual, &c)? {
+                            let v: Vec<Mensaje> = h.mensaje(&chat, &cual)?.into_iter().collect();
+                            self.manda_nombres(&v)?;
+                            self.manda_mensaje(&chat, &cual)?;
+                        }
+                        return Ok(());
+                    }
+                }
+                // Si el primer trozo se perdió, este hace de primero.
+                (id, dice) = (cual, Decodificado::Contenido(c));
+            }
+        }
+        match dice {
             Decodificado::Contenido(mut c) => {
                 c.expira = c.expira.max(m.ephemeral_expiration.unwrap_or(0));
                 let temporal = c.expira;
-                let id = m.info.id.to_string();
                 let nuevo = h.guarda(&Nuevo {
                     chat: chat.clone(),
                     id: id.clone(),
@@ -2671,6 +3047,16 @@ impl Nucleo {
                 if let Some(x) = h.mensaje(&chat, &id)?
                     && h.canonico(&x.autor)? == quien
                     && h.edita(&chat, &id, &texto, &nombra)?
+                {
+                    let v: Vec<Mensaje> = h.mensaje(&chat, &id)?.into_iter().collect();
+                    self.manda_nombres(&v)?;
+                    self.manda_mensaje(&chat, &id)?;
+                }
+            }
+            Decodificado::Rehace { id, contenido } => {
+                if let Some(x) = h.mensaje(&chat, &id)?
+                    && h.canonico(&x.autor)? == quien
+                    && h.rehace(&chat, &id, &contenido)?
                 {
                     let v: Vec<Mensaje> = h.mensaje(&chat, &id)?.into_iter().collect();
                     self.manda_nombres(&v)?;
@@ -2746,6 +3132,55 @@ impl Nucleo {
         Ok(())
     }
 
+    /// WhatsApp recibió el mensaje y no lo quiso: que no parezca enviado.
+    fn rechazado(&mut self, de: &str, id: &str, codigo: &str) -> Db {
+        let Some(h) = &self.h else { return Ok(()) };
+        let chat = h.canonico(de)?;
+        if h.rechazado(&chat, id)? {
+            self.rechazados.insert(id.to_owned());
+            self.tx.manda(Evento::Aviso(format!("WhatsApp rechazó el mensaje (código {codigo})")));
+            self.manda_mensaje(&chat, id)?;
+        }
+        Ok(())
+    }
+
+    /// Los mensajes de un grupo donde está Meta AI lo dicen, aunque no sean para
+    /// ella. Los de un bot no cuentan.
+    fn aprende_de_meta(&mut self, m: &InboundMessage) -> Db {
+        let s = &m.info.source;
+        if s.is_group && s.sender.server != Server::Bot && crate::decodifica::dice_que_esta_meta(&m.message) {
+            self.pon_meta(&s.chat, true)?;
+        }
+        Ok(())
+    }
+    fn pon_meta(&mut self, grupo: &Jid, si: bool) -> Db {
+        let g = grupo.to_non_ad_string();
+        if let Some(h) = &self.h
+            && h.pon_marca(&g, CON_META_AI, si)?
+        {
+            log::info!(target: "meta_ai", "Meta {} en el grupo, según WhatsApp", if si { "está" } else { "ya no está" });
+        }
+        sabe_de_meta(g, true, si);
+        Ok(())
+    }
+
+    /// Con `RUST_LOG=meta_ai=info`, cómo vienen armados los mensajes para Meta AI
+    /// y los suyos. Nada de lo que dicen.
+    fn anota_meta(&self, m: &InboundMessage) {
+        if !log::log_enabled!(target: "meta_ai", log::Level::Info) {
+            return;
+        }
+        let s = &m.info.source;
+        let suyo = s.sender.server == Server::Bot;
+        let b = m.message.get_base_message();
+        let nombra = b.context_info().is_some_and(|x| x.participant.iter().chain(&x.mentioned_jid).any(|j| j.ends_with("@bot")));
+        if !suyo && !nombra {
+            return;
+        }
+        let de = if suyo { "Meta" } else if s.is_from_me { "mi otro dispositivo" } else { "otra persona" };
+        log::info!(target: "meta_ai", "llega de {de}, grupo {}, edición {:?}: {}", s.is_group, m.info.bot_info.as_ref().map(|b| &b.edit_type), crate::decodifica::forma(&m.message));
+    }
+
     fn confirmacion(&mut self, r: &whatsapp_rust::types::events::Receipt) -> Db {
         use wacore::types::presence::ReceiptType as T;
         let Some(h) = &self.h else { return Ok(()) };
@@ -2805,7 +3240,10 @@ impl Nucleo {
                 let Some(h) = &self.h else { return Ok(()) };
                 match res {
                     Ok(crudo) => {
-                        h.entrega(&chat, &id, Entrega::Enviado)?;
+                        // El rechazo puede llegar antes que esto.
+                        if !self.rechazados.remove(&id) {
+                            h.entrega(&chat, &id, Entrega::Enviado)?;
+                        }
                         if let Some(c) = crudo {
                             h.pon_crudo(&chat, &id, &c)?;
                             if let Ok(m) = protobuf_codec::message_decode(&c[..])
@@ -2824,6 +3262,11 @@ impl Nucleo {
                 }
                 self.manda_mensaje(&chat, &id)?;
             }
+            Interno::Asistente(jid) => {
+                if let Some(h) = &self.h {
+                    self.chats_sucios |= h.asistente(&jid)?;
+                }
+            }
             Interno::Descargado { chat, id, res } => {
                 self.en_curso.remove(&format!("{chat}|{id}"));
                 let Some(h) = &self.h else { return Ok(()) };
@@ -2837,7 +3280,7 @@ impl Nucleo {
                     Err(motivo) => self.tx.manda(Evento::DescargaFallida { chat, id, motivo }),
                 }
             }
-            Interno::Hoja { clave, res } => {
+            Interno::Hoja { clave, segundos, res } => {
                 let esperan = self.hojas.remove(&clave).unwrap_or_default();
                 let Some(h) = &self.h else { return Ok(()) };
                 if let Err(e) = res {
@@ -2846,8 +3289,12 @@ impl Nucleo {
                 }
                 let mut hay = false;
                 for (chat, id) in esperan {
-                    if let Some(m) = h.mensaje(&chat, &id)?.filter(|m| m.extra != Extra::Nada) {
+                    if let Some(mut m) = h.mensaje(&chat, &id)?.filter(|m| m.extra != Extra::Nada) {
                         hay = true;
+                        if segundos > 0 {
+                            m.extra.hojas_mut().into_iter().filter(|h| h.clave == clave).for_each(|h| h.segundos = segundos);
+                            h.cambia_extra(&chat, &id, &m.extra)?;
+                        }
                         self.tx.manda(Evento::Mensaje(Box::new(m)));
                     }
                 }
@@ -3292,7 +3739,8 @@ fn guarda_sticker(a: &Path, dir: &Path) -> std::io::Result<PathBuf> {
     let d = std::fs::read(a)?;
     let sonido = std::fs::read(sonido_de(a)).ok();
     crate::crear_privada(dir)?;
-    let r = dir.join(format!("{}.webp", crate::huella(&[&d[..], sonido.as_deref().unwrap_or_default()].concat())));
+    let ext = if crate::was::es(&d) { "was" } else { "webp" };
+    let r = dir.join(format!("{}.{ext}", crate::huella(&[&d[..], sonido.as_deref().unwrap_or_default()].concat())));
     if let Some(s) = sonido {
         std::fs::write(sonido_de(&r), s)?;
     }
@@ -3317,6 +3765,21 @@ mod pruebas {
     const ANA_LID: &str = "999@lid";
     const GRUPO: &str = "120363@g.us";
 
+    #[tokio::test]
+    async fn se_sabe_en_que_grupos_esta_meta_ai() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, ..) = nucleo(d.path()).await;
+        let (g, otro): (Jid, Jid) = ("120363777@g.us".parse().unwrap(), "120363778@g.us".parse().unwrap());
+        n.pon_meta(&g, true).unwrap();
+        assert_eq!(n.h.as_ref().unwrap().marcados(CON_META_AI).unwrap(), ["120363777@g.us"], "se recuerda al volver a abrir");
+        assert!(meta_es_integrante(&n.cli, &g).await && !meta_es_integrante(&n.cli, &otro).await);
+        // De otro día se pregunta; si WhatsApp no contesta, vale lo que se sabía.
+        sabe_de_meta(g.to_string(), false, true);
+        assert!(meta_es_integrante(&n.cli, &g).await);
+        n.pon_meta(&g, false).unwrap();
+        assert!(!meta_es_integrante(&n.cli, &g).await && n.h.as_ref().unwrap().marcados(CON_META_AI).unwrap().is_empty());
+    }
+
     /// Un núcleo completo, con cliente real pero sin conectar.
     async fn nucleo(dir: &Path) -> (Nucleo, std::sync::mpsc::Receiver<Evento>, mpsc::UnboundedReceiver<Interno>, mpsc::UnboundedReceiver<Envio>) {
         let almacen = SqliteStore::open(&dir.join("s.db").to_string_lossy()).await.unwrap();
@@ -3327,6 +3790,7 @@ mod pruebas {
         let mut h = Historial::en_memoria().unwrap();
         h.yo = YO.into();
         let n = Nucleo {
+            android: false,
             tx: Emisor { tx, despierta: Default::default() },
             itx,
             etx,
@@ -3345,6 +3809,7 @@ mod pruebas {
             bajadas: Arc::new(Semaphore::new(1)),
             fotos: Arc::new(Semaphore::new(1)),
             en_curso: HashSet::new(),
+            rechazados: HashSet::new(),
             hojas: Default::default(),
             hojas_sucias: false,
             por_leer: VecDeque::new(),
@@ -3386,6 +3851,99 @@ mod pruebas {
         // Contestar desde el teléfono lo da por leído.
         n.recibe(&llega(ANA_LID, YO, None, true, "C", wa::Message::text("voy"))).await.unwrap();
         assert_eq!(n.h.as_ref().unwrap().chats().unwrap()[0].sin_leer, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn meta_ai_contesta_por_trozos() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, _rx, _i, mut erx) = nucleo(d.path()).await;
+        let cambia = |id: &str, t: &str| {
+            let mut p = wa::message::ProtocolMessage::default();
+            let mut k = wa::MessageKey::default();
+            k.id = Some(id.into());
+            (p.key, p.r#type) = (MessageField::some(k), Some(wa::message::protocol_message::Type::MESSAGE_EDIT));
+            p.edited_message = MessageField::some(wa::Message::text(t));
+            let mut m = wa::Message::default();
+            m.protocol_message = MessageField::some(p);
+            m
+        };
+        // En su chat y en un grupo, donde no está pero contesta.
+        for (chat, id) in [(META, "A"), (GRUPO, "B")] {
+            n.recibe(&llega(chat, META, None, false, id, wa::Message::text("La cap"))).await.unwrap();
+            n.recibe(&llega(chat, META, None, false, "x", cambia(id, "La capital es"))).await.unwrap();
+            n.recibe(&llega(chat, META, None, false, "y", cambia(id, "La capital es Bogotá"))).await.unwrap();
+            // Y si el primer trozo no llegó, basta con el último.
+            n.recibe(&llega(chat, META, None, false, "z", cambia(&format!("{id}2"), "Otra"))).await.unwrap();
+            let v = n.h.as_ref().unwrap().pagina(chat, None, 9).unwrap();
+            assert_eq!(v.iter().map(|m| (m.texto.as_str(), m.autor.as_str(), m.editado)).collect::<Vec<_>>(), [("La capital es Bogotá", META, false), ("Otra", META, false)]);
+        }
+        let h = n.h.as_ref().unwrap();
+        assert_eq!((h.nombre(META).unwrap(), h.nombre(META_TEL).unwrap()), ("Meta AI".into(), "Meta AI".into()));
+        n.orden(Orden::Texto { chat: META.into(), texto: "hola".into(), cita: None, menciones: vec![] }).unwrap();
+        assert_eq!(erx.try_recv().unwrap().destino.to_string(), META);
+        // Si WhatsApp asigna otra, es la misma conversación.
+        assert!(!chat_admitido("42@bot"));
+        n.interno(Interno::Asistente("42@bot".into())).unwrap();
+        n.recibe(&llega("42@bot", "42@bot", None, false, "N", wa::Message::text("soy la nueva"))).await.unwrap();
+        let v = n.h.as_ref().unwrap().pagina(META, None, 9).unwrap();
+        assert!(v.iter().any(|m| m.texto == "soy la nueva"));
+        assert_eq!(n.h.as_ref().unwrap().nombre("42@bot").unwrap(), "Meta AI");
+        assert_eq!(n.destino(META).unwrap().unwrap().to_string(), "42@bot");
+    }
+
+    #[test]
+    fn el_sobre_para_meta_no_mezcla_identidades() {
+        use wacore::message_processing::EncType;
+        let yo: Jid = "999:3@lid".parse().unwrap();
+        // La lista puede venir con el teléfono, y trae también este dispositivo.
+        let todos: Vec<Jid> = ["573009@s.whatsapp.net", "573009:3@s.whatsapp.net", "573009:7@s.whatsapp.net", "999:7@lid"].iter().map(|j| j.parse().unwrap()).collect();
+        let mios = mis_otros(&yo, &todos);
+        assert_eq!(mios.iter().map(|j| j.to_string()).collect::<Vec<_>>(), ["999@lid", "999:7@lid"]);
+        let meta: Jid = META.parse().unwrap();
+        let copias = |t: EncType| std::iter::once(meta.clone()).chain(mios.clone()).map(|j| (j, (t, vec![1]))).collect::<Vec<_>>();
+        let m = wa::Message::text("hola");
+        let n = sobre(&meta, "A", &m, copias(EncType::PreKeyMessage), Some(vec![2])).unwrap();
+        let quien = |n: &Node| n.attrs.get("jid").unwrap().to_string();
+        assert_eq!((n.attrs.get("to").unwrap().to_string(), n.attrs.get("type").unwrap().to_string()), (META.to_owned(), "text".to_owned()));
+        let van = n.get_optional_child("participants").unwrap().children().unwrap();
+        assert_eq!(van.iter().map(quien).collect::<Vec<_>>(), [META, "999@lid", "999:7@lid"]);
+        assert!(n.get_optional_child("device-identity").is_some());
+        assert!(sobre(&meta, "A", &m, copias(EncType::PreKeyMessage), None).is_none(), "sin credencial no se manda");
+        assert!(sobre(&meta, "A", &m, copias(EncType::Message), None).unwrap().get_optional_child("device-identity").is_none());
+    }
+
+    /// La librería de crates.io se niega; la de `terceros/`, no.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn la_credencial_para_meta_viaja_en_el_grupo_y_una_vez() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, ..) = nucleo(d.path()).await;
+        let nodo = |t: &'static str| NodeBuilder::new(t).bytes(vec![1]).build();
+        let op = SendOptions::default().with_extra_stanza_nodes(vec![nodo("bot"), nodo("device-identity")]);
+        let grupo: Jid = GRUPO.parse().unwrap();
+        let e = n.cli.send(SendRequest::new(&grupo, wa::Message::text("hola")).with_options(op)).await.unwrap_err().to_string();
+        assert!(!e.contains("reserved"), "aquí solo falla por no haber cuenta: {e}");
+        let m = NodeBuilder::new("message").children([nodo("device-identity"), nodo("enc"), nodo("bot"), nodo("device-identity")]).build();
+        let m = whatsapp_rust::send::una_sola_credencial(m);
+        assert_eq!(m.children().unwrap().iter().map(|n| n.tag.to_string()).collect::<Vec<_>>(), ["device-identity", "enc", "bot"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lo_que_whatsapp_rechaza_no_parece_enviado() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, _rx, _i, mut erx) = nucleo(d.path()).await;
+        for antes in [true, false] {
+            n.orden(Orden::Texto { chat: ANA.into(), texto: "hola".into(), cita: None, menciones: vec![] }).unwrap();
+            let id = erx.try_recv().unwrap().id;
+            // El rechazo llega antes o después de que la librería diga «listo».
+            if antes {
+                n.rechazado(ANA, &id, "479").unwrap();
+            }
+            n.interno(Interno::Enviado { chat: ANA.into(), id: id.clone(), res: Ok(None) }).unwrap();
+            if !antes {
+                n.rechazado(ANA, &id, "479").unwrap();
+            }
+            assert_eq!(n.h.as_ref().unwrap().mensaje(ANA, &id).unwrap().unwrap().entrega, Entrega::Fallo);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3779,6 +4337,42 @@ mod pruebas {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn entra_como_android_solo_si_se_pide_y_ya_vinculado() {
+        use wa::client_payload::user_agent::Platform;
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, ..) = nucleo(d.path()).await;
+        let dice = |n: &Nucleo| {
+            let p = n.cli.persistence_manager().get_device_snapshot().get_client_payload();
+            (p.user_agent.platform, p.web_info.is_set())
+        };
+        let web = (Some(Platform::WEB), true);
+        n.como_android(true).await;
+        assert_eq!(dice(&n), web, "se vincula como web");
+        assert!(*n.conectado.borrow(), "sin vincular no corta nada");
+        n.como_android(false).await;
+        n.cli.persistence_manager().process_command(wacore::store::commands::DeviceCommand::SetId(Some(YO.parse().unwrap()))).await;
+        elige_perfil(&n.cli, d.path(), false).await;
+        assert_eq!(dice(&n), web, "de fábrica sigue siendo web");
+        n.como_android(true).await;
+        assert_eq!(dice(&n), (Some(Platform::ANDROID), false));
+        assert!(!*n.conectado.borrow(), "se conecta otra vez");
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::Conexion(Conexion::Conectando))));
+        // Una cuenta Business entra como tal, también al volver a abrir.
+        let vincula = |negocio: &str| {
+            let p = whatsapp_rust::types::events::PairSuccess::builder().id(YO.parse().unwrap()).lid(ANA_LID.parse().unwrap()).business_name(negocio.into()).platform("android".into()).build();
+            Event::PairSuccess(p)
+        };
+        for (negocio, que) in [("Pan de Ana", Platform::SMB_ANDROID), ("", Platform::ANDROID)] {
+            n.evento(&vincula(negocio)).await.unwrap();
+            assert_eq!(dice(&n), (Some(que), false));
+            elige_perfil(&n.cli, d.path(), true).await;
+            assert_eq!(dice(&n), (Some(que), false));
+        }
+        n.como_android(false).await;
+        assert_eq!(dice(&n), web, "al apagarlo vuelve a ser web");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn una_sola_vista_se_abre_una_vez_y_no_se_guarda() {
         let d = tempfile::tempdir().unwrap();
         let (mut n, rx, _i, _e) = nucleo(d.path()).await;
@@ -4068,6 +4662,11 @@ mod pruebas {
         let con = guarda_sticker(&a, &dir).unwrap();
         assert_ne!(mudo, con);
         assert_eq!(std::fs::read(sonido_de(&con)).unwrap(), b"sonido");
+        // Uno premium se guarda tal cual: va firmado.
+        let p = medios.join("p.was");
+        std::fs::write(&p, crate::was::de_muestra()).unwrap();
+        let g = guarda_sticker(&p, &dir).unwrap();
+        assert_eq!((g.extension().unwrap().to_str(), std::fs::read(&g).unwrap()), (Some("was"), crate::was::de_muestra()));
         // Al borrarse el mensaje se van los dos; los guardados se quedan.
         borra_medio(d.path(), Some(a.clone()));
         assert!(!a.exists() && !sonido_de(&a).exists() && con.exists() && sonido_de(&con).exists());
@@ -4196,12 +4795,12 @@ mod pruebas {
         }
         let clave = "09".repeat(32);
         assert_eq!((n.hojas.len(), n.hojas[&clave].len()), (1, 2), "la misma imagen, una sola descarga");
-        let a = n.h.as_ref().unwrap().foto_hoja(&clave);
+        let a = n.h.as_ref().unwrap().archivo_hoja(&crate::especial::Hoja { clave: clave.clone(), ..Default::default() });
         std::fs::create_dir_all(a.parent().unwrap()).unwrap();
         std::fs::write(&a, b"foto").unwrap();
         while rx.try_recv().is_ok() {}
-        n.interno(Interno::Hoja { clave: clave.clone(), res: Ok(a.clone()) }).unwrap();
-        let con = rx.try_iter().filter(|e| matches!(e, Evento::Mensaje(m) if matches!(&m.extra, Extra::Botones(b) if b.hojas[0].archivo.as_ref() == Some(&a)))).count();
+        n.interno(Interno::Hoja { clave: clave.clone(), segundos: 7, res: Ok(a.clone()) }).unwrap();
+        let con = rx.try_iter().filter(|e| matches!(e, Evento::Mensaje(m) if matches!(&m.extra, Extra::Botones(b) if b.hojas[0].archivo.as_ref() == Some(&a) && b.hojas[0].segundos == 7))).count();
         assert_eq!(con, 2, "los dos mensajes la reciben");
         // Mientras alguno la use, se queda.
         n.interno(Interno::Borrado { chat: ANA.into(), id: "A".into() }).unwrap();

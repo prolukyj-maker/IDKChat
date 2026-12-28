@@ -350,6 +350,10 @@ pub struct Aspecto {
     pub figura_tam: u8,
     /// Título y frase de la bienvenida; vacíos, los de fábrica.
     pub saludo: [String; 2],
+    /// Si se ven; sin ellos queda solo el fondo, y quien esté puesto.
+    pub con_saludo: bool,
+    /// El icono de la app, si no es IDK. No viaja al exportar.
+    pub icono: String,
 }
 impl Default for Aspecto {
     fn default() -> Self {
@@ -499,6 +503,8 @@ impl Aspecto {
             figura: v["figura"].as_str().filter(|t| es_foto(t)).unwrap_or_default().to_owned(),
             figura_tam: num(&v["figura_tam"], (f32::from(FIGURA.0), f32::from(FIGURA.1), f32::from(FIGURA.2))) as u8,
             saludo: [0, 1].map(|i| v["saludo"][i].as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).take(TOPE_SALUDO).collect()),
+            con_saludo: v["con_saludo"].as_bool().unwrap_or(true),
+            icono: v["icono"].as_str().filter(|t| es_foto(t)).unwrap_or_default().to_owned(),
         }
     }
     pub fn guarda(&self) -> Value {
@@ -516,6 +522,8 @@ impl Aspecto {
             "figura": self.figura,
             "figura_tam": self.figura_tam,
             "saludo": self.saludo,
+            "con_saludo": self.con_saludo,
+            "icono": self.icono,
         })
     }
     pub fn paleta(&self, m: Modo) -> Paleta {
@@ -691,6 +699,7 @@ impl Paquete {
         let mut aspecto = Aspecto::de(&v["aspecto"]);
         aspecto.foto = FOTO.into();
         aspecto.figura.clear();
+        aspecto.icono.clear();
         let abre = |v: &Value| v.as_str().map(|t| base64::engine::general_purpose::STANDARD.decode(t).map_err(|_| "la foto viene dañada".to_owned())).transpose();
         let foto = if aspecto.tapiz == Tapiz::Foto { abre(&v["foto"])?.map(|d| revisa(d, false)).transpose()? } else { None };
         let figura = if aspecto.personaje == Personaje::Propio { abre(&v["figura"])?.map(|d| revisa(d, true)).transpose()? } else { None };
@@ -719,6 +728,8 @@ pub enum Traido {
     Franja(String, Result<Vec<u8>, String>),
     /// El fondo de la conversación con ese chat.
     FondoDe(String, Result<Vec<u8>, String>),
+    /// El icono de la app.
+    Icono(Result<Vec<u8>, String>),
     Cancion(PathBuf),
     /// Donde están los fondos.
     Carpeta(PathBuf),
@@ -730,6 +741,13 @@ pub enum Traido {
     /// Para las notas de voz: el programa y el modelo.
     Programa(PathBuf),
     Modelo(PathBuf),
+}
+pub fn lee_icono(r: &Path) -> Result<Vec<u8>, String> {
+    let d = lee(r, TOPE_FOTO)?;
+    if matches!(crate::imagenes::clase(&d), Clase::Video(_)) {
+        return Err("tiene que ser una imagen".into());
+    }
+    crate::imagenes::para_icono(&d)
 }
 pub fn lee_colores(r: &Path) -> Result<Vec<Colores>, String> {
     let d = lee(r, TOPE_FOTO)?;
@@ -905,7 +923,7 @@ mod pruebas {
 
     #[test]
     fn exportar_e_importar_da_lo_mismo() {
-        let a = Aspecto { propio: Some(MUESTRAS[4].1), letra: Some("Lora".into()), tam: 17.5, zoom: 120, densidad: Densidad::Compacta, globo: Globo::Recto, tapiz: Tapiz::Foto, nota: 60, saludo: ["Hola".into(), String::new()], ..Default::default() };
+        let a = Aspecto { propio: Some(MUESTRAS[4].1), letra: Some("Lora".into()), tam: 17.5, zoom: 120, densidad: Densidad::Compacta, globo: Globo::Recto, tapiz: Tapiz::Foto, nota: 60, saludo: ["Hola".into(), String::new()], con_saludo: false, ..Default::default() };
         let p = Paquete { modo: Modo::Propio, aspecto: a.clone(), atajos: json!({"tema": ["Ctrl+T"]}), foto: Some(jpg(400)), figura: None };
         let q = Paquete::lee(p.escribe().as_bytes()).ok().expect("se entiende");
         assert_eq!((q.aspecto, q.modo, q.atajos), (a, Modo::Propio, p.atajos));
@@ -930,6 +948,7 @@ mod pruebas {
         // Sin su archivo, vuelve IDK.
         let q = Paquete::lee(r#"{"idkchat":"aspecto","version":1,"aspecto":{"personaje":"propio","figura":"../../x.gif","saludo":["a\nb",7]}}"#.as_bytes()).ok().unwrap();
         assert_eq!((q.aspecto.personaje, q.aspecto.figura.as_str(), q.aspecto.dice()), (Personaje::Idk, "", ["ab", SALUDO[1]]));
+        assert!(q.aspecto.con_saludo, "lo guardado antes de esta opción lo sigue enseñando");
     }
 
     #[test]

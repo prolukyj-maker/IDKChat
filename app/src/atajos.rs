@@ -68,6 +68,7 @@ cosas! {
     DePantalla "tema_pantalla" "Sacar los colores del fondo de pantalla" General [];
     Galeria "galeria" "Fondos: elegir de tu carpeta o bajar de internet" General [];
     Personaje "personaje" "Cambiar a IDK por una imagen o un GIF" General [];
+    Icono "icono" "Cambiar el icono de IDKChat" General [];
     Musica "musica" "Música de fondo" General [];
     Agrandar "agrandar" "Agrandar todo" General ["Ctrl+Plus" "Ctrl+Equals" "Ctrl+Shift+Plus"];
     Achicar "achicar" "Achicar todo" General ["Ctrl+Minus"];
@@ -86,6 +87,7 @@ cosas! {
     Dictado "dictado" "Notas de voz a texto: programa y modelo" General [];
     Desvincular "desvincular" "Desvincular este equipo" General [];
     SegundoPlano "segundo_plano" "Seguir recibiendo al cerrar la ventana" General [];
+    UnaVez "una_vez" "Abrir aquí lo de una sola vista" General [];
     InicioSolo "inicio_solo" "Iniciar con el sistema" General [];
     CerrarVentana "cerrar_ventana" "Cerrar la ventana" General ["Ctrl+Shift+W"];
     Salir "salir" "Salir de IDKChat" General ["Ctrl+Q"];

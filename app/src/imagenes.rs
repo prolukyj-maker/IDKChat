@@ -13,6 +13,8 @@ const TOPE: usize = 48 * 1024 * 1024;
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Fuente {
     Archivo(PathBuf),
+    /// El primer cuadro de un archivo, que también puede ser un video.
+    Quieta(PathBuf),
     /// Una miniatura que viene en el mensaje; la clave es el mensaje.
     Dentro(String),
     /// Lo que va detrás de un chat en la lista: recortado a lo largo, con esa
@@ -87,6 +89,10 @@ pub struct Cinta {
     cada: u32,
 }
 impl Cinta {
+    /// `puntos` son cuadros enteros, seguidos; `colores`, siempre 256.
+    pub fn nueva(tam: [usize; 2], colores: Vec<Color32>, puntos: Vec<u8>, cada: u32) -> Cinta {
+        Cinta { tam, colores, puntos, cada }
+    }
     pub fn de_gif(r: impl std::io::Read, cada: u32, tope: usize) -> Option<Cinta> {
         let mut o = gif::DecodeOptions::new();
         o.set_color_output(gif::ColorOutput::Indexed);
@@ -153,6 +159,25 @@ impl Imagenes {
         let (pide, rx) = channel::<Pedido>();
         let (tx, listas) = channel();
         let ctx2 = ctx.clone();
+        // Dibujar un sticker premium o sacar el cuadro de un video toma más: va
+        // aparte para no atrasar las fotos.
+        let (lentas, rx2) = channel::<(Fuente, u32, Vec<u8>)>();
+        let (tx2, ctx3) = (tx.clone(), ctx.clone());
+        std::thread::Builder::new()
+            .name("lentas".into())
+            .spawn(move || {
+                while let Ok((fuente, lado, d)) = rx2.recv() {
+                    let cuadros = match &fuente {
+                        Fuente::Quieta(r) => miniatura(r, lado).map(|i| Cuadros::Sueltos(vec![(i, 0)])),
+                        _ => crate::premium::cinta(&d, lado).inspect_err(|e| log::info!("sticker premium: {e}")).map(Cuadros::Cinta),
+                    };
+                    if tx2.send(Lista { fuente, lado, cuadros }).is_err() {
+                        return;
+                    }
+                    ctx3.request_repaint();
+                }
+            })
+            .expect("hilo de imágenes lentas");
         std::thread::Builder::new()
             .name("imagenes".into())
             .spawn(move || {
@@ -165,10 +190,21 @@ impl Imagenes {
                         ctx.request_repaint();
                         continue;
                     }
+                    if matches!(p.fuente, Fuente::Quieta(_)) {
+                        let _ = lentas.send((p.fuente, p.lado, vec![]));
+                        continue;
+                    }
                     let datos = match (&p.fuente, p.datos) {
                         (_, Some(d)) => Ok(d),
                         (Fuente::Archivo(r), _) => std::fs::read(r).map_err(|e| e.to_string()),
                         _ => Err("sin datos".into()),
+                    };
+                    let datos = match datos {
+                        Ok(d) if idkchat_motor::was::es(&d) => {
+                            let _ = lentas.send((p.fuente, p.lado, d));
+                            continue;
+                        }
+                        d => d,
                     };
                     let cuadros = datos.and_then(|d| decodifica(&d, p.lado)).map(Cuadros::Sueltos);
                     if tx.send(Lista { fuente: p.fuente, lado: p.lado, cuadros }).is_err() {
@@ -236,10 +272,24 @@ impl Imagenes {
     pub fn archivo(&mut self, r: &std::path::Path, lado: f32) -> Option<&Imagen> {
         self.pide(Fuente::Archivo(r.to_owned()), lado, || None)
     }
+    /// Ese archivo ya se intentó leer y no se puede.
+    pub fn mala(&self, r: &std::path::Path) -> bool {
+        self.todas.iter().any(|(k, e)| matches!(e, Estado::Mala) && matches!(&k.0, Fuente::Archivo(a) | Fuente::Quieta(a) if a == r))
+    }
     /// Ya hay alguna versión de ese archivo lista para dibujar.
     #[cfg(test)]
     pub fn lista(&self, r: &std::path::Path) -> bool {
         self.todas.iter().any(|(k, e)| k.0 == Fuente::Archivo(r.to_owned()) && k.1 >= 1024 && matches!(e, Estado::Lista(_)))
+    }
+    /// Ya está listo su primer cuadro.
+    #[cfg(test)]
+    pub fn quieta(&self, r: &std::path::Path) -> bool {
+        self.todas.iter().any(|(k, e)| k.0 == Fuente::Quieta(r.to_owned()) && matches!(e, Estado::Lista(_)))
+    }
+    /// Los cuadros de un archivo que va en cinta; 0 si no está listo.
+    #[cfg(test)]
+    pub fn cuantos(&self, r: &std::path::Path) -> usize {
+        self.todas.iter().find_map(|(k, e)| if let (Fuente::Archivo(a), Estado::Lista(i)) = (&k.0, e) { (a == r).then(|| i.cinta.as_ref().map_or(0, |c| c.0.len())) } else { None }).unwrap_or(0)
     }
     /// Cuántos cuadros tiene cada imagen de la lista ya cargada.
     #[cfg(test)]
@@ -247,7 +297,7 @@ impl Imagenes {
         self.todas.iter().filter_map(|(k, e)| if let (Fuente::Franja(..), Estado::Lista(i)) = (&k.0, e) { Some(i.cinta.as_ref().map_or(1, |c| c.0.len())) } else { None }).collect()
     }
     pub fn olvida(&mut self, r: &std::path::Path) {
-        self.todas.retain(|k, _| k.0 != Fuente::Archivo(r.to_owned()));
+        self.todas.retain(|k, _| !matches!(&k.0, Fuente::Archivo(a) | Fuente::Quieta(a) if a == r));
     }
 }
 
@@ -283,6 +333,34 @@ pub fn para_figura(d: &[u8]) -> Result<Vec<u8>, String> {
     let mut i = image::DynamicImage::from(entera(d)?);
     if i.width().max(i.height()) > 1024 {
         i = i.thumbnail(1024, 1024);
+    }
+    let mut v = std::io::Cursor::new(vec![]);
+    i.write_to(&mut v, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    Ok(v.into_inner())
+}
+
+/// Una imagen para el icono de la app. Una foto se recorta al centro, con las
+/// esquinas redondas del de IDK; un dibujo con partes transparentes va entero.
+pub fn para_icono(d: &[u8]) -> Result<Vec<u8>, String> {
+    use image::imageops::{FilterType::Lanczos3, overlay};
+    const L: u32 = crate::icono::LADO;
+    let i = image::DynamicImage::from(entera(d)?);
+    let calada = i.as_rgba8().is_some_and(|i| i.pixels().any(|p| p.0[3] < 250));
+    let mut i = if calada {
+        let chica = i.resize(L, L, Lanczos3).into_rgba8();
+        let mut todo = image::RgbaImage::new(L, L);
+        overlay(&mut todo, &chica, i64::from((L - chica.width()) / 2), i64::from((L - chica.height()) / 2));
+        todo
+    } else {
+        i.resize_to_fill(L, L, Lanczos3).into_rgba8()
+    };
+    if !calada {
+        let (medio, radio) = (L as f32 / 2.0, L as f32 * 0.2);
+        for (x, y, p) in i.enumerate_pixels_mut() {
+            let fuera = |v: u32| ((v as f32 + 0.5 - medio).abs() - (medio - radio)).max(0.0);
+            let borde = radio - fuera(x).hypot(fuera(y)) + 0.5;
+            p.0[3] = (f32::from(p.0[3]) * borde.clamp(0.0, 1.0)) as u8;
+        }
     }
     let mut v = std::io::Cursor::new(vec![]);
     i.write_to(&mut v, image::ImageFormat::Png).map_err(|e| e.to_string())?;
@@ -382,6 +460,9 @@ fn a_medida(i: image::RgbaImage, lado: u32) -> ColorImage {
 /// La imagen a tamaño completo, para copiarla. De un sticker que se mueve, el
 /// primer cuadro.
 pub fn entera(d: &[u8]) -> Result<image::RgbaImage, String> {
+    if idkchat_motor::was::es(d) {
+        return crate::premium::quieto(d, 1024);
+    }
     if d.len() > 12 && &d[..4] == b"RIFF" && &d[8..12] == b"WEBP" {
         let dec = webp_animation::Decoder::new(d).map_err(|e| format!("{e:?}"))?;
         let (a, b) = dec.dimensions();
@@ -399,7 +480,7 @@ pub fn entera(d: &[u8]) -> Result<image::RgbaImage, String> {
 /// El primer cuadro de una imagen, a ese tamaño como mucho.
 pub fn primera(d: &[u8], lado: u32) -> Result<ColorImage, String> {
     // De un WebP que se mueve no hace falta leer lo demás.
-    if clase(d) == Clase::WebpAnimado {
+    if clase(d) == Clase::WebpAnimado || idkchat_motor::was::es(d) {
         return Ok(a_medida(entera(d)?, lado));
     }
     decodifica(d, lado)?.into_iter().next().map(|c| c.0).ok_or_else(|| "la imagen está vacía".into())

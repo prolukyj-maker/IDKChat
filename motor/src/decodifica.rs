@@ -5,9 +5,10 @@ mod ficha;
 
 pub use especial::{contesta, contesta_lista};
 pub use ficha::foto_de;
+pub(crate) use especial::va_cifrada;
 
 use crate::especial::{Extra, UnaVez};
-use crate::modelo::{Cita, Medio, Tipo};
+use crate::modelo::{Cita, META, Medio, Tipo};
 use whatsapp_rust::prelude::*;
 
 /// Lo que significa un mensaje recibido.
@@ -18,6 +19,8 @@ pub enum Decodificado {
     Elimina { id: String },
     /// El autor cambió el texto de otro mensaje.
     Edita { id: String, texto: String, nombra: Vec<String> },
+    /// Lo mismo con un mensaje Rich: cambia entero.
+    Rehace { id: String, contenido: Box<Contenido> },
     /// Emoji vacío = quitó su reacción.
     Reacciona { id: String, emoji: String },
     /// Un voto cifrado en una encuesta; `hora` en milisegundos.
@@ -110,6 +113,21 @@ pub fn decodifica(m: &wa::Message) -> Decodificado {
             (Some(Type::REVOKE), Some(id)) => Decodificado::Elimina { id },
             (_, Some(id)) if p.edited_message.is_set() => {
                 let nuevo = p.edited_message.as_option().expect("comprobado arriba");
+                // Las llaves de las fotos de un bot pueden venir por fuera.
+                let mut suyo;
+                let nuevo = match m.message_context_info.as_option().map(|x| &x.bot_metadata) {
+                    Some(d) if especial::trae_llaves(m) && !especial::trae_llaves(nuevo) && !especial::trae_llaves(nuevo.get_base_message()) => {
+                        suyo = nuevo.clone();
+                        suyo.message_context_info.get_or_insert_default().bot_metadata = d.clone();
+                        &suyo
+                    }
+                    _ => nuevo,
+                };
+                if nuevo.get_base_message().rich_response_message.is_set()
+                    && let Decodificado::Contenido(contenido) = decodifica(nuevo)
+                {
+                    return Decodificado::Rehace { id, contenido };
+                }
                 let texto = primero([nuevo.text_content(), nuevo.get_caption()]);
                 if texto.is_empty() { Decodificado::Nada } else { Decodificado::Edita { id, texto, nombra: nuevo.context_info().map(|x| x.mentioned_jid.clone()).unwrap_or_default() } }
             }
@@ -280,6 +298,235 @@ pub fn prepara_sonido(mut m: wa::Message) -> wa::Message {
     m
 }
 
+/// Un sticker premium va dentro de otro mensaje, con la clave del archivo
+/// también en el contexto, como lo manda WhatsApp. Es lo último antes de enviar:
+/// ya envuelto, no se le puede añadir nada.
+pub fn envuelve_premium(mut m: wa::Message, temporal: u32) -> wa::Message {
+    let Some(s) = m.sticker_message.as_option_mut().filter(|s| s.is_lottie == Some(true)) else { return m };
+    let clave = s.media_key.clone();
+    let x = s.context_info.get_or_insert_default();
+    if temporal > 0 {
+        x.expiration = Some(temporal);
+    }
+    let mut d = wa::MediaDomainInfo::default();
+    (d.media_key_domain, d.e2_ee_media_key) = (Some(wa::MediaKeyDomain::MEDIA_KEY_DOMAIN_E2EE), clave);
+    x.media_domain_info = MessageField::some(d);
+    let mut dentro = wa::Message::default();
+    dentro.sticker_message = std::mem::take(&mut m.sticker_message);
+    let mut f = wa::message::FutureProofMessage::default();
+    f.message = MessageField::some(dentro);
+    m.lottie_sticker_message = MessageField::some(f);
+    m
+}
+
+/// Lo que dice Meta AI, y en qué mensaje va. Contesta por trozos: manda uno y
+/// lo va cambiando entero hasta terminar.
+pub fn de_meta(m: &wa::Message, id: &str, cambia: Option<&str>) -> Option<(String, Box<Contenido>)> {
+    let p = m.get_base_message().protocol_message.as_option();
+    let (id, m) = match p.and_then(|p| Some((p.key.as_option()?.id.clone()?, p.edited_message.as_option()?))) {
+        Some(x) => x,
+        None => (cambia.unwrap_or(id).to_owned(), m),
+    };
+    match decodifica(m) {
+        Decodificado::Contenido(c) => Some((id, c)),
+        _ => None,
+    }
+}
+
+/// Qué piezas trae un mensaje, por sus números en el protocolo: ni textos, ni
+/// teléfonos, ni claves. Para comparar lo que se le manda a Meta AI con lo que
+/// le manda el teléfono (`RUST_LOG=meta_ai=info`).
+pub fn forma(m: &wa::Message) -> String {
+    let mut t = piezas(&m.encode_to_vec(), "");
+    // Meta AI va editando su respuesta: lo que importa está dentro.
+    let b = m.get_base_message();
+    let b = b.protocol_message.as_option().and_then(|p| p.edited_message.as_option()).map_or(b, |e| e.get_base_message());
+    let c = b.extended_text_message.as_option().and_then(|t| t.context_info.as_option());
+    // De un bot, cuál: su dirección es la misma para todo el mundo.
+    let sitio = |j: &str| if j.ends_with("@bot") { j.to_owned() } else { j.rsplit('@').next().unwrap_or("").to_owned() };
+    if let Some(x) = b.rich_response_message.as_option() {
+        for d in [&x.unified_response, &x.original_recipient_metadata].into_iter().filter_map(|d| d.as_option()?.data.as_deref()) {
+            let mut v = std::collections::BTreeSet::new();
+            if let Ok(j) = serde_json::from_slice(d) {
+                nombres(&j, "", 0, &mut v);
+            }
+            t.push_str(&format!("\n  JSON: {}", v.into_iter().take(150).collect::<Vec<_>>().join(" ")));
+        }
+    }
+    if let Some(c) = c {
+        t.push_str(&format!(" nombra={:?} cita_a={:?}", c.mentioned_jid.iter().map(|j| sitio(j)).collect::<Vec<_>>(), c.participant.as_deref().map(sitio)));
+    }
+    t
+}
+/// Cómo se llaman los datos de un JSON y cuánto miden, sin lo que valen.
+fn nombres(j: &serde_json::Value, ruta: &str, hondo: usize, v: &mut std::collections::BTreeSet<String>) {
+    use serde_json::Value as V;
+    match j {
+        _ if hondo > 18 => {}
+        V::Object(o) => o.iter().for_each(|(k, x)| nombres(x, &format!("{ruta}.{}", recorta(k, 40)), hondo + 1, v)),
+        V::Array(a) => a.iter().for_each(|x| nombres(x, &format!("{ruta}[]"), hondo + 1, v)),
+        V::String(s) => drop(v.insert(format!("{ruta}:{}", s.len()))),
+        _ => drop(v.insert(ruta.to_owned())),
+    }
+}
+/// Solo se entra en lo que se sabe que es otra parte del mensaje.
+fn piezas(mut b: &[u8], ruta: &str) -> String {
+    fn numero(b: &mut &[u8]) -> Option<u64> {
+        let mut n = 0u64;
+        for i in 0..10 {
+            let (x, r) = b.split_first()?;
+            *b = r;
+            n |= u64::from(x & 127) << (7 * i);
+            if x & 128 == 0 {
+                return Some(n);
+            }
+        }
+        None
+    }
+    let mut v = vec![];
+    while !b.is_empty() {
+        let Some(k) = numero(&mut b) else { break };
+        let (campo, largo) = (k >> 3, match k & 7 {
+            0 => {
+                numero(&mut b);
+                0
+            }
+            1 => 8,
+            5 => 4,
+            2 => numero(&mut b).unwrap_or(0) as usize,
+            _ => break,
+        });
+        let Some((dentro, resto)) = b.split_at_checked(largo) else { break };
+        b = resto;
+        let aqui = if ruta.is_empty() { campo.to_string() } else { format!("{ruta}.{campo}") };
+        // Los envoltorios llevan un mensaje entero en su campo 1 (o el 2, si
+        // viene de otro de mis dispositivos).
+        let mensaje = match aqui.rsplit_once('.') {
+            Some((padre, h)) => (h == "1" && ["40", "62", "67", "100", "104", "137"].contains(&padre)) || (padre == "31" && h == "2") || (padre == "12" && h == "14"),
+            None => false,
+        };
+        let abre = mensaje || ["6", "6.17", "12", "31", "35", "35.7", "35.7.28", "35.7.28.2", "35.7.28.2.2", "35.7.28.2.3", "35.7.35", "97", "97.2", "97.3", "97.5", "40", "62", "67", "100", "104", "137"].contains(&aqui.as_str());
+        v.push(match (mensaje, abre) {
+            (true, _) => format!("{campo}[{}]", piezas(dentro, "")),
+            (_, true) => format!("{campo}({})", piezas(dentro, &aqui)),
+            // De lo que hace falta para una foto, cuánto mide.
+            _ if aqui.starts_with("35.7.28") => format!("{campo}:{largo}"),
+            _ => campo.to_string(),
+        });
+    }
+    v.join(" ")
+}
+
+/// La Meta AI que atiende a esta cuenta. Aquí dentro siempre se llama `META`;
+/// por fuera, WhatsApp dice a cuál escribirle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asistente {
+    pub jid: String,
+    pub persona: String,
+}
+impl Default for Asistente {
+    /// La de siempre, por si WhatsApp no contesta.
+    fn default() -> Self {
+        Asistente { jid: META.into(), persona: "867051314767696$760019659443059".into() }
+    }
+}
+impl Asistente {
+    /// Lo que lleva un mensaje para que Meta AI lo entienda.
+    fn datos(&self) -> wa::BotMetadata {
+        let mut d = wa::BotMetadata::default();
+        d.persona_id = Some(self.persona.clone());
+        if self.jid != META {
+            d.capability_metadata = MessageField::some(Default::default());
+        }
+        d
+    }
+    /// Cambia el nombre de dentro por el de fuera en lo que nombra o cita.
+    pub fn dirige(&self, m: &mut wa::Message) {
+        let Some(t) = m.extended_text_message.as_option_mut().filter(|_| self.jid != META) else { return };
+        let arroba = |j: &str| format!("@{}", j.split('@').next().unwrap_or_default());
+        if let Some(x) = &mut t.text {
+            *x = x.replace(&arroba(META), &arroba(&self.jid));
+        }
+        if let Some(x) = t.context_info.as_option_mut() {
+            for j in x.mentioned_jid.iter_mut().chain(&mut x.participant).filter(|j| *j == META) {
+                *j = self.jid.clone();
+            }
+        }
+    }
+}
+/// En su chat: el secreto es con lo que después se lee su respuesta.
+pub fn para_meta(mut m: wa::Message, quien: &Asistente, secreto: &[u8]) -> wa::Message {
+    let x = m.message_context_info.get_or_insert_default();
+    x.message_secret = Some(secreto.to_vec());
+    x.bot_metadata = MessageField::some(quien.datos());
+    m
+}
+/// Si un texto le habla a Meta AI en un grupo: la nombra o le responde.
+pub fn llama_a_meta(m: &wa::Message) -> bool {
+    m.extended_text_message.as_option().and_then(|t| t.context_info.as_option()).is_some_and(|x| x.participant.as_deref() == Some(META) || x.mentioned_jid.iter().any(|j| j == META))
+}
+/// Los bots de un grupo, según la consulta que sí los trae. `None` si la
+/// respuesta no es la que se espera.
+pub fn bots_del_grupo(v: &serde_json::Value) -> Option<Vec<String>> {
+    let l = v["xwa2_group_query_by_id"]["participants"]["edges"].as_array()?;
+    let jid = |e: &serde_json::Value| ["participant", "node"].iter().find_map(|k| e[*k]["jid"].as_str().or(e[*k]["id"].as_str())).map(String::from);
+    Some(l.iter().filter_map(jid).filter(|j| j.ends_with("@bot")).collect())
+}
+/// Si un mensaje de un grupo dice que Meta AI es integrante.
+pub fn dice_que_esta_meta(m: &wa::Message) -> bool {
+    [m, m.get_base_message()].into_iter().any(|m| {
+        let g = m.message_context_info.as_option().and_then(|x| x.bot_metadata.as_option()?.bot_group_metadata.as_option());
+        g.is_some_and(|g| g.participants_metadata.iter().any(|p| p.bot_fbid.as_deref().is_some_and(|b| META.strip_suffix("@bot") == Some(b))))
+    })
+}
+/// En un grupo donde Meta AI es integrante no se la invoca: va un mensaje como
+/// cualquiera que dice que ella está, y su copia, que lleva la clave en vez del
+/// secreto y su nombre en vez del número.
+pub fn para_meta_integrante(mut m: wa::Message, secreto: &[u8], clave: &[u8]) -> (wa::Message, wa::Message) {
+    let numero = META.trim_end_matches("@bot");
+    let mut ella = wa::BotGroupParticipantMetadata::default();
+    ella.bot_fbid = Some(numero.into());
+    let mut g = wa::BotGroupMetadata::default();
+    g.participants_metadata = vec![ella];
+    let x = m.message_context_info.get_or_insert_default();
+    x.bot_metadata.get_or_insert_default().bot_group_metadata = MessageField::some(g);
+    let mut suya = m.clone();
+    m.message_context_info.get_or_insert_default().message_secret = Some(secreto.to_vec());
+    suya.message_context_info.get_or_insert_default().bot_message_secret = Some(clave.to_vec());
+    if let Some(t) = suya.extended_text_message.as_option_mut() {
+        if let Some(x) = &mut t.text {
+            *x = x.replace(&format!("@{numero}"), "@Meta AI");
+        }
+        // De lo que se cita, como WhatsApp: ni de quién era ni otra cosa que texto.
+        if let Some(c) = t.context_info.as_option_mut().filter(|c| c.quoted_message.is_set()) {
+            let texto = c.quoted_message.as_option().is_some_and(|q| q.text_content().is_some());
+            if !texto {
+                c.quoted_message = Default::default();
+            }
+            if !texto || c.participant.as_ref().is_some_and(|p| !p.ends_with("@bot")) {
+                (c.participant, c.remote_jid, c.stanza_id) = (None, None, None);
+            }
+        }
+    }
+    (m, suya)
+}
+/// En un grupo donde no está: lo que ve el grupo y la copia que solo abre Meta
+/// AI. Ella no recibe el secreto, sino la clave que sale de él.
+pub fn para_meta_en_grupo(m: wa::Message, quien: &Asistente, secreto: &[u8], clave: &[u8]) -> (wa::Message, wa::Message) {
+    let mut dentro = wa::Message::default();
+    dentro.extended_text_message = m.extended_text_message;
+    dentro.message_context_info.get_or_insert_default().bot_metadata = MessageField::some(quien.datos());
+    let mut f = wa::message::FutureProofMessage::default();
+    f.message = MessageField::some(dentro);
+    let mut suya = wa::Message::default();
+    suya.bot_invoke_message = MessageField::some(f);
+    let todos = para_meta(suya.clone(), quien, secreto);
+    let x = suya.message_context_info.get_or_insert_default();
+    x.bot_metadata = MessageField::some(quien.datos());
+    x.bot_message_secret = Some(clave.to_vec());
+    (todos, suya)
+}
+
 fn contenido(b: &wa::Message) -> Contenido {
     if let Some(t) = b.text_content() {
         return Contenido { tipo: Tipo::Texto, texto: t.trim_end().to_owned(), ..Default::default() };
@@ -404,6 +651,37 @@ mod pruebas {
         let c = como(&wa::Message::text_with_context("respuesta", x));
         let q = c.cita.unwrap();
         assert_eq!((q.id.as_str(), q.autor.as_str(), q.texto.as_str()), ("ABC", "1@s.whatsapp.net", "lo de antes"));
+    }
+
+    #[test]
+    fn un_sticker_premium_va_y_vuelve() {
+        let mut s = wa::message::StickerMessage::default();
+        (s.mimetype, s.width, s.height, s.media_key) = (Some(crate::was::MIME.into()), Some(512), Some(512), Some(vec![9; 32]));
+        (s.is_animated, s.is_lottie, s.premium, s.emojis) = (Some(true), Some(true), Some(1), Some("👍".into()));
+        let mut m = wa::Message::default();
+        m.sticker_message = MessageField::some(s);
+        let mut x = wa::ContextInfo::default();
+        x.stanza_id = Some("ABC".into());
+        m.set_context_info(x);
+        let m = envuelve_premium(m, 86_400);
+        assert!(!m.sticker_message.is_set());
+        let s = m.get_base_message().sticker_message.as_option().unwrap();
+        let x = s.context_info.as_option().unwrap();
+        assert_eq!((x.stanza_id.as_deref(), x.expiration), (Some("ABC"), Some(86_400)), "lleva la cita y lo de temporal");
+        assert_eq!(x.media_domain_info.as_option().unwrap().e2_ee_media_key, Some(vec![9; 32]));
+        // Al llegar se ve como cualquier sticker, y lo guardado basta para
+        // reenviarlo igual.
+        let c = como(&protobuf_codec::message_decode(&m.encode_to_vec()[..]).unwrap());
+        let medio = c.medio.unwrap();
+        assert_eq!((c.tipo, medio.mime.as_str(), medio.animado), (Tipo::Sticker, crate::was::MIME, true));
+        let g = envuelve_premium(protobuf_codec::message_decode(&c.crudo[..]).unwrap(), 0);
+        let s = g.get_base_message().sticker_message.as_option().unwrap();
+        assert_eq!((s.is_lottie, s.premium, s.emojis.as_deref()), (Some(true), Some(1), Some("👍")));
+        assert!(s.context_info.as_option().unwrap().stanza_id.is_none(), "sin la cita de antes");
+        // Los demás salen sin envolver.
+        let mut n = wa::Message::default();
+        n.sticker_message = MessageField::some(Default::default());
+        assert!(!envuelve_premium(n, 5).lottie_sticker_message.is_set());
     }
 
     #[test]
@@ -532,5 +810,90 @@ mod pruebas {
 
     fn waproto_decodifica(b: &[u8]) -> wa::Message {
         protobuf_codec::message_decode(b).unwrap()
+    }
+
+    #[test]
+    fn a_meta_ai_integrante_se_le_habla_como_a_uno_mas() {
+        let mut x = wa::ContextInfo::default();
+        x.mentioned_jid = vec![META.into()];
+        let con = |x: &wa::ContextInfo| para_meta_integrante(wa::Message::text_with_context("@867051314767696 hola", x.clone()), &[7; 32], &[9; 32]);
+        let (todos, suya) = con(&x);
+        // La misma forma que manda el teléfono.
+        assert_eq!(forma(&todos), r#"6(1 17(15)) 35(3 7(35(1))) nombra=["867051314767696@bot"] cita_a=None"#);
+        assert_eq!(forma(&suya), r#"6(1 17(15)) 35(6 7(35(1))) nombra=["867051314767696@bot"] cita_a=None"#);
+        assert_eq!((todos.text_content(), suya.text_content()), (Some("@867051314767696 hola"), Some("@Meta AI hola")));
+        // Con uno así, de cualquiera, se sabe que está; con una invitación, no.
+        assert!(dice_que_esta_meta(&todos) && !dice_que_esta_meta(&wa::Message::text("hola")));
+        assert!(!dice_que_esta_meta(&para_meta_en_grupo(todos.clone(), &Asistente::default(), &[7; 32], &[9; 32]).0));
+        // Al editar, se ve cómo es lo de dentro.
+        let mut p = wa::message::ProtocolMessage::default();
+        p.edited_message = MessageField::some(todos.clone());
+        let mut e = wa::Message::default();
+        e.protocol_message = MessageField::some(p);
+        assert!(forma(&e).starts_with("12(14[6(1 17(15)) 35("), "{}", forma(&e));
+        let de = |m: &wa::Message| m.message_context_info.as_option().unwrap().clone();
+        assert_eq!((de(&todos).message_secret, de(&suya).bot_message_secret), (Some(vec![7; 32]), Some(vec![9; 32])));
+        let g = de(&todos).bot_metadata.as_option().unwrap().bot_group_metadata.as_option().unwrap().clone();
+        assert_eq!(g.participants_metadata[0].bot_fbid.as_deref(), Some("867051314767696"));
+        // Al citar a alguien, ella lee el texto pero no de quién es.
+        let cita = |suya: &wa::Message| suya.extended_text_message.as_option().unwrap().context_info.as_option().unwrap().clone();
+        (x.participant, x.stanza_id, x.quoted_message) = (Some("1@lid".into()), Some("A".into()), MessageField::some(wa::Message::text("la cita")));
+        let (todos, suya) = con(&x);
+        assert_eq!((cita(&todos).participant.as_deref(), cita(&todos).stanza_id.as_deref()), (Some("1@lid"), Some("A")));
+        assert_eq!((cita(&suya).participant, cita(&suya).stanza_id, cita(&suya).quoted_message.is_set()), (None, None, true));
+        // Una foto citada no se le manda.
+        let mut foto = wa::Message::default();
+        foto.image_message = MessageField::some(Default::default());
+        x.quoted_message = MessageField::some(foto);
+        assert!(cita(&con(&x).0).quoted_message.is_set() && !cita(&con(&x).1).quoted_message.is_set());
+        // A ella misma sí se le dice qué se le responde.
+        (x.participant, x.quoted_message) = (Some(META.into()), MessageField::some(wa::Message::text("antes")));
+        assert_eq!(cita(&con(&x).1).stanza_id.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn los_bots_de_un_grupo() {
+        let v = serde_json::json!({"xwa2_group_query_by_id":{"participants":{"edges":[
+            {"participant":{"id":"1@lid","pn":"2@s.whatsapp.net"},"role":"MEMBER"},
+            {"participant":{"jid":"867051314767696@bot"}},
+            {"node":{"jid":"5@bot"}}, {"participant":null}
+        ]}}});
+        assert_eq!(bots_del_grupo(&v), Some(vec![META.to_owned(), "5@bot".to_owned()]));
+        assert_eq!(bots_del_grupo(&serde_json::json!({"xwa2_group_query_by_id":null})), None);
+    }
+
+    #[test]
+    fn a_meta_ai_se_le_habla_aparte() {
+        let mut x = wa::ContextInfo::default();
+        x.mentioned_jid = vec![META.into()];
+        let m = wa::Message::text_with_context("@867051314767696 hola", x);
+        assert!(llama_a_meta(&m) && !llama_a_meta(&wa::Message::text("hola")));
+        let mut r = wa::ContextInfo::default();
+        r.participant = Some(META.into());
+        assert!(llama_a_meta(&wa::Message::text_with_context("¿y mañana?", r)), "también al responderle");
+        let una = Asistente::default();
+        let (todos, suya) = para_meta_en_grupo(m.clone(), &una, &[7; 32], &[9; 32]);
+        assert_eq!(forma(&todos), r#"35(3 7(2)) 67(1[6(1 17(15)) 35(7(2))]) nombra=["867051314767696@bot"] cita_a=None"#);
+        assert_eq!(forma(&suya), r#"35(6 7(2)) 67(1[6(1 17(15)) 35(7(2))]) nombra=["867051314767696@bot"] cita_a=None"#);
+        let de = |m: &wa::Message| m.message_context_info.as_option().unwrap().clone();
+        assert_eq!((de(&todos).message_secret, de(&todos).bot_message_secret), (Some(vec![7; 32]), None));
+        assert_eq!((de(&suya).message_secret, de(&suya).bot_message_secret), (None, Some(vec![9; 32])), "el secreto no se le da");
+        for m in [&todos, &suya] {
+            assert!(de(m).bot_metadata.is_set() && llama_a_meta(m.get_base_message()));
+            let Decodificado::Contenido(c) = decodifica(m) else { panic!("se lee como cualquier texto") };
+            assert_eq!((c.tipo, c.texto.as_str(), c.nombra), (Tipo::Texto, "@867051314767696 hola", Some(vec![META.to_owned()])));
+        }
+        let sola = para_meta(wa::Message::text("hola"), &una, &[7; 32]);
+        assert_eq!((de(&sola).message_secret, sola.text_content()), (Some(vec![7; 32]), Some("hola")));
+        // Si WhatsApp dice que es otra, todo va dirigido a esa.
+        let otra = Asistente { jid: "42@bot".into(), persona: "42$1".into() };
+        let mut m = m;
+        otra.dirige(&mut m);
+        let t = m.extended_text_message.as_option().unwrap();
+        assert_eq!((t.text.as_deref(), t.context_info.as_option().unwrap().mentioned_jid.as_slice()), (Some("@42 hola"), &["42@bot".to_owned()][..]));
+        let (todos, suya) = para_meta_en_grupo(m, &otra, &[7; 32], &[9; 32]);
+        for m in [&todos, &suya] {
+            assert_eq!(de(m).bot_metadata.as_option().unwrap().persona_id.as_deref(), Some("42$1"));
+        }
     }
 }

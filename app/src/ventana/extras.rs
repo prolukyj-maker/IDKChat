@@ -496,6 +496,10 @@ impl Ventana {
             v.truncate(5);
             v.insert(if q.is_empty() { v.len() } else { 0 }, (String::new(), "todos".into()));
         }
+        // Meta AI no está en el grupo, pero se la puede llamar con un texto.
+        if self.editando.is_none() && self.adjuntos.is_empty() && ["meta ai", "ai"].iter().any(|n| n.starts_with(&q)) {
+            v.insert(if q.is_empty() { v.len() } else { 0 }, (idkchat_motor::META.into(), "Meta AI".into()));
+        }
         if v.is_empty() {
             return false;
         }
@@ -738,7 +742,11 @@ impl Ventana {
         }
         let coincide = |n: &str, j: &str| sin_tildes(n).contains(&q) || (digitos.len() >= 3 && es_num_en(j, &digitos));
         let chats: Vec<Chat> = self.chats.iter().filter(|c| coincide(&c.nombre, &c.jid)).take(40).cloned().collect();
-        let gente: Vec<(String, String)> = self.contactos.iter().filter(|(j, n)| coincide(n, j) && !self.chats.iter().any(|c| c.jid == *j)).take(25).cloned().collect();
+        let mut gente: Vec<(String, String)> = self.contactos.iter().filter(|(j, n)| coincide(n, j) && !self.chats.iter().any(|c| c.jid == *j)).take(25).cloned().collect();
+        // Meta AI no es un contacto, pero se busca como si lo fuera.
+        if coincide("Meta AI", "") && !self.chats.iter().any(|c| c.jid == idkchat_motor::META) {
+            gente.insert(0, (idkchat_motor::META.into(), "Meta AI".into()));
+        }
         let mensajes = self.hallados.clone();
         let mut abre: Option<(String, Option<String>)> = None;
         // El renglón elegido: cuenta de corrido chats, contactos y mensajes.
@@ -786,7 +794,7 @@ impl Ventana {
             if !gente.is_empty() {
                 titulo(ui, "Contactos");
                 for (j, n) in &gente {
-                    let c = Chat { jid: j.clone(), nombre: n.clone(), resumen: idkchat_motor::nombre_de_jid(j), hora: 0, ..Default::default() };
+                    let c = Chat { jid: j.clone(), nombre: n.clone(), resumen: if j == idkchat_motor::META { "La inteligencia artificial de WhatsApp".into() } else { idkchat_motor::nombre_de_jid(j) }, hora: 0, ..Default::default() };
                     let si = marca(ui);
                     if self.un_chat(ui, &c, "p", si) || (si && entra) {
                         abre = Some((j.clone(), None));
@@ -982,6 +990,14 @@ impl Ventana {
         if matches!(tipo, Some(Tipo::Video | Tipo::Gif)) {
             let dura = self.charla.filas.iter().find(|f| f.m.archivo.as_ref() == Some(&ruta)).and_then(|f| f.m.medio.as_ref()).map(|m| f64::from(m.segundos)).unwrap_or(0.0);
             self.visor.as_mut().expect("recién puesto").video = Some(Video::nuevo(&self.imagenes.ctx, ruta, dura, 1280, tipo == Some(Tipo::Gif)));
+        }
+    }
+
+    /// Un video que no es un mensaje de video: lo que dura se dice aparte.
+    pub(super) fn ve_video(&mut self, ruta: PathBuf, segundos: u32) {
+        self.ve(ruta, Some(Tipo::Video));
+        if let Some(v) = self.visor.as_mut().and_then(|v| v.video.as_mut()) {
+            v.dura = f64::from(segundos);
         }
     }
 

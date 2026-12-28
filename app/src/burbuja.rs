@@ -343,8 +343,46 @@ fn una_linea(ui: &Ui, t: &str, f: egui::FontId, ancho: f32, filas: usize) -> Arc
     ui.fonts_mut(|x| x.layout_job(j))
 }
 
+/// Un texto con sus negritas, su código y sus enlaces subrayados.
+pub fn con_formato(x: &formato::Texto, k: f32, ancho: f32) -> LayoutJob {
+    let mut j = LayoutJob { wrap: egui::text::TextWrapping { max_width: ancho, ..Default::default() }, ..Default::default() };
+    let base = egui::TextFormat { font_id: tema::normal(14.5 * k), color: Color32::PLACEHOLDER, line_height: Some(20.0 * k), ..Default::default() };
+    let mut i = 0;
+    for (t, e) in &x.tramos {
+        let mut f = base.clone();
+        if e & formato::CODIGO != 0 {
+            f.font_id = egui::FontId::monospace(13.0 * k);
+        } else if e & formato::NEGRITA != 0 {
+            f.font_id = tema::fuerte(14.5 * k);
+        }
+        f.italics = e & (formato::CURSIVA | formato::CITA) != 0;
+        if e & formato::TACHADO != 0 {
+            f.strikethrough = Stroke::new(1.2, Color32::PLACEHOLDER);
+        }
+        // Cada tramo se parte donde empieza y termina un enlace.
+        let car: Vec<char> = t.chars().collect();
+        let mut k = 0;
+        while k < car.len() {
+            let aqui = x.enlaces.iter().find(|(r, _)| r.contains(&(i + k)));
+            let fin = match aqui {
+                Some((r, _)) => r.end - i,
+                None => x.enlaces.iter().map(|(r, _)| r.start).find(|s| *s > i + k).map(|s| s - i).unwrap_or(car.len()),
+            }
+            .min(car.len());
+            let mut g = f.clone();
+            if aqui.is_some() {
+                g.underline = Stroke::new(1.0, Color32::PLACEHOLDER);
+            }
+            j.append(&car[k..fin].iter().collect::<String>(), 0.0, g);
+            k = fin;
+        }
+        i += car.len();
+    }
+    j
+}
+
 /// Lo que ocupan esas letras, un rectángulo por renglón.
-fn renglones(g: &Galley, r: &Range<usize>) -> Vec<Rect> {
+pub fn renglones(g: &Galley, r: &Range<usize>) -> Vec<Rect> {
     let mut v = vec![];
     let mut i = 0;
     for f in &g.rows {
@@ -463,43 +501,13 @@ impl Fila {
                 j.append(&cuerpo, 0.0, base);
             } else {
                 let x = formato::lee(&cuerpo, &|n| nombres.mencion(n, &m.nombra));
+                j = con_formato(&x, k, ancho_texto);
                 (enl, menciones) = (x.enlaces, x.menciones);
-                let mut i = 0;
-                for (t, e) in x.tramos {
-                    let mut f = base.clone();
-                    if e & formato::CODIGO != 0 {
-                        f.font_id = egui::FontId::monospace(13.0 * k);
-                    } else if e & formato::NEGRITA != 0 {
-                        f.font_id = tema::fuerte(14.5 * k);
-                    }
-                    f.italics = e & (formato::CURSIVA | formato::CITA) != 0;
-                    if e & formato::TACHADO != 0 {
-                        f.strikethrough = Stroke::new(1.2, Color32::PLACEHOLDER);
-                    }
-                    // Cada tramo se parte donde empieza y termina un enlace.
-                    let car: Vec<char> = t.chars().collect();
-                    let mut k = 0;
-                    while k < car.len() {
-                        let aqui = enl.iter().find(|(r, _)| r.contains(&(i + k)));
-                        let fin = match aqui {
-                            Some((r, _)) => r.end - i,
-                            None => enl.iter().map(|(r, _)| r.start).find(|s| *s > i + k).map(|s| s - i).unwrap_or(car.len()),
-                        }
-                        .min(car.len());
-                        let mut g = f.clone();
-                        if aqui.is_some() {
-                            g.underline = Stroke::new(1.0, Color32::PLACEHOLDER);
-                        }
-                        j.append(&car[k..fin].iter().collect::<String>(), 0.0, g);
-                        k = fin;
-                    }
-                    i += car.len();
-                }
             }
             ui.fonts_mut(|f| f.layout_job(j))
         });
 
-        let partes = especial::mide(ui, m, util, texto.as_ref().map(|t| t.size().x).unwrap_or(0.0), self.hoja, k, &|j| nombres.de(j));
+        let partes = especial::mide(ui, m, util, texto.as_ref().map(|t| t.size().x).unwrap_or(0.0), self.hoja, k, &|j| nombres.de(j), &|n| nombres.mencion(n, &m.nombra));
         let cita = m.cita.as_ref().map(|c| {
             let foto = !c.mini.is_empty() || c.archivo.is_some();
             // Junto a un sticker, una cita muy ancha se ve enorme.
@@ -948,7 +956,7 @@ fn pinta_medio(ui: &Ui, p: &Painter, r: Rect, m: &Mensaje, detalle: &Option<(Arc
         return;
     }
     if m.tipo == Tipo::Sticker {
-        if m.archivo.is_none() && cx.fallo.is_some() {
+        if m.archivo.as_ref().map_or(cx.fallo.is_some(), |a| cx.imagenes.mala(a)) {
             p.rect_stroke(r.shrink(20.0), 6, Stroke::new(1.0, cx.pal.linea), StrokeKind::Inside);
             p.text(r.center(), egui::Align2::CENTER_CENTER, "Sticker", tema::normal(12.0), cx.pal.tenue);
         }
@@ -1130,6 +1138,18 @@ pub fn pinta_foto(p: &Painter, r: Rect, t: egui::TextureId, tam: Vec2, redondo: 
         (r, Rect::from_center_size(pos2(0.5, 0.5), v))
     };
     p.add(egui::epaint::RectShape::filled(r, CornerRadius::same(redondo), Color32::WHITE).with_texture(t, uv));
+}
+
+/// Sobre el cuadro de un video: que se toca para verlo y cuánto dura.
+pub fn pinta_tocar(p: &Painter, r: Rect, segundos: u32) {
+    p.circle_filled(r.center(), 24.0, Color32::from_black_alpha(165));
+    triangulo(p, r.center() + vec2(1.0, 0.0), 10.0, Color32::WHITE);
+    if segundos > 0 {
+        let g = p.layout_no_wrap(duracion(segundos), tema::fuerte(11.0), Color32::WHITE);
+        let c = Rect::from_min_size(r.left_bottom() + vec2(6.0, -23.0), g.size() + vec2(10.0, 4.0));
+        p.rect_filled(c, 4, Color32::from_black_alpha(175));
+        p.galley(c.min + vec2(5.0, 2.0), g, Color32::WHITE);
+    }
 }
 
 fn triangulo(p: &Painter, c: Pos2, t: f32, color: Color32) {

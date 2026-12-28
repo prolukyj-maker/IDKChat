@@ -13,8 +13,9 @@ use whatsapp_rust::prelude::*;
 const HOJAS: usize = 20;
 const BOTONES: usize = 20;
 const FILAS: usize = 200;
-/// Una página más grande no se guarda.
-const TOPE_HTML: usize = 1024 * 1024;
+/// Una página más grande no se guarda. Hay juegos de casi dos megas.
+const TOPE_HTML: usize = 4 * 1024 * 1024;
+const BLOQUES: usize = 60;
 
 pub(super) fn corto(t: Option<&str>) -> String {
     recorta(&limpio(t), 200)
@@ -140,7 +141,7 @@ pub(super) fn contenido(b: &wa::Message, afuera: &wa::Message) -> Option<Conteni
             c.texto = "Respondió a un mensaje interactivo".into();
         }
     } else if let Some(x) = b.rich_response_message.as_option() {
-        rico(&mut c, x);
+        rico(&mut c, x, [b, afuera]);
     } else {
         return None;
     }
@@ -392,53 +393,227 @@ fn tarjeta(nombre: Option<&str>, vcard: &str) -> Tarjeta {
 
 // ── HTML Rich ────────────────────────────────────────────────────────────
 
-fn rico(c: &mut Contenido, x: &wa::AIRichResponseMessage) {
+/// Una imagen cifrada de un mensaje Rich: su sitio entre los bloques y lo que
+/// sirve para encontrar su llave, que viene aparte.
+struct Cifrada {
+    en: usize,
+    url: String,
+    id: Option<String>,
+    mime: String,
+    ancho: u32,
+    alto: u32,
+}
+/// Un archivo de los servidores de WhatsApp: como enlace no sirve, porque suele
+/// estar cifrado.
+pub(crate) fn va_cifrada(u: &str) -> bool {
+    let Some(r) = u.trim().strip_prefix("https://") else { return false };
+    let (sitio, ruta) = r.split_once('/').unwrap_or((r, ""));
+    (sitio == "whatsapp.net" || sitio.ends_with(".whatsapp.net")) && sin_datos(ruta).ends_with(".enc")
+}
+fn sin_datos(u: &str) -> &str {
+    u.split(['?', '#']).next().unwrap_or(u)
+}
+fn pon_imagen(u: &str, v: &Value, video: bool, partes: &mut Vec<Bloque>, cifradas: &mut Vec<Cifrada>) {
+    let mime = v["mime_type"].as_str().unwrap_or("");
+    let video = video || mime.starts_with("video");
+    let Some(b) = aparte(if video { "Video" } else { "Imagen" }, u) else { return };
+    if va_cifrada(u) {
+        let mide = |k: &str| v[k].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| (1..=20_000).contains(n)).unwrap_or(0);
+        let id = ["id", "media_id"].iter().find_map(|k| v[*k].as_str()).map(String::from);
+        cifradas.push(Cifrada { en: partes.len(), url: u.trim().into(), id, mime: if video && !mime.starts_with("video") { "video/mp4".into() } else { recorta(mime, 100) }, ancho: mide("width"), alto: mide("height") });
+    }
+    partes.push(b);
+}
+
+type Llaves = wa::bot_unified_response_mutation::MediaDetailsMetadata;
+fn llaves(m: &wa::Message) -> &[Llaves] {
+    let x = m.message_context_info.as_option().and_then(|x| x.bot_metadata.as_option()?.unified_response_mutation.as_option());
+    x.map(|x| &x.media_details_metadata_list[..]).unwrap_or_default()
+}
+pub(super) fn trae_llaves(m: &wa::Message) -> bool {
+    !llaves(m).is_empty()
+}
+
+/// Los bytes de una llave, que en estos mensajes va escrita: en base 64 o en
+/// hexadecimal.
+fn treinta_y_dos(t: Option<&str>) -> Option<Vec<u8>> {
+    use base64::{Engine, alphabet, engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig}};
+    const LEE: GeneralPurpose = GeneralPurpose::new(&alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
+    let t = t?.trim();
+    if t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (0..64).step_by(2).map(|i| u8::from_str_radix(&t[i..i + 2], 16).ok()).collect();
+    }
+    let t = t.replace('-', "+").replace('_', "/");
+    LEE.decode(t).ok().filter(|b| b.len() == 32)
+}
+
+/// Lo que hace falta para bajarla, como si fuera una foto normal.
+fn como_foto(k: &wa::BotMediaMetadata, x: &Cifrada) -> Option<wa::message::ImageMessage> {
+    let ruta = k.direct_path.clone().filter(|r| r.starts_with('/')).or_else(|| x.url.strip_prefix("https://")?.split_once('/').map(|r| format!("/{}", r.1)))?;
+    let mut i = wa::message::ImageMessage::default();
+    let cifrada = treinta_y_dos(k.file_enc_sha256.as_deref());
+    (i.media_key, i.direct_path) = (Some(treinta_y_dos(k.media_key.as_deref())?), Some(ruta));
+    // Su huella solo le da nombre al guardarla: si no vino, sirve la otra.
+    i.file_sha256 = Some(treinta_y_dos(k.file_sha256.as_deref()).or_else(|| cifrada.clone())?);
+    i.file_enc_sha256 = cifrada;
+    (i.media_key_timestamp, i.mimetype) = (k.media_key_timestamp, k.mimetype.clone().or_else(|| Some(x.mime.clone())));
+    (i.width, i.height) = (Some(x.ancho), Some(x.alto));
+    Some(i)
+}
+
+/// Meta AI manda las suyas sin llave, solo con la dirección: se piden tal cual.
+fn sin_llave(x: &Cifrada) -> wa::message::ImageMessage {
+    use sha2::{Digest, Sha256};
+    let mut i = wa::message::ImageMessage::default();
+    (i.url, i.mimetype) = (Some(x.url.clone()), Some(x.mime.clone()));
+    (i.width, i.height) = (Some(x.ancho), Some(x.alto));
+    // No dice su huella: esta solo le da nombre al guardarla.
+    i.file_sha256 = Some(Sha256::digest(sin_datos(&x.url)).to_vec());
+    i
+}
+
+/// Cambia el enlace de cada imagen cifrada por la imagen.
+fn descifra(r: &mut Rico, c: &mut Contenido, cifradas: Vec<Cifrada>, donde: [&wa::Message; 2]) {
+    let hay = donde.into_iter().map(llaves).find(|l| !l.is_empty()).unwrap_or_default();
+    let archivo = |u: &str| sin_datos(u).rsplit('/').next().unwrap_or("").to_owned();
+    let todas = cifradas.len();
+    let mut fotos = Fotos::default();
+    let mut van = 0;
+    for (n, x) in cifradas.into_iter().enumerate() {
+        let de = |l: &Llaves| [&l.high_res_media, &l.preview_media].into_iter().filter_map(|k| k.as_option()).any(|k| k.direct_path.as_deref().is_some_and(|r| archivo(r) == archivo(&x.url)));
+        let suya = hay.iter().find(|l| de(l)).or_else(|| hay.iter().find(|l| x.id.is_some() && l.id == x.id)).or_else(|| hay.get(n).filter(|_| hay.len() == todas));
+        // Si la grande no trae lo necesario, la de muestra.
+        let foto = suya.and_then(|l| [&l.high_res_media, &l.preview_media].into_iter().filter_map(|k| k.as_option()).find_map(|k| como_foto(k, &x))).or_else(|| suya.is_none().then(|| sin_llave(&x)));
+        let video = foto.as_ref().map_or(x.mime.as_str(), |f| f.mimetype.as_deref().unwrap_or("")).starts_with("video");
+        r.bloques[x.en] = match foto {
+            // La reserva es una sola: si trae página, es para ella.
+            Some(f) if r.pagina.is_none() => {
+                let mut h = Hoja { video, ..Default::default() };
+                fotos.pon(&mut h, van, &f);
+                van += 1;
+                Bloque::Foto(Box::new(h))
+            }
+            f => {
+                log::warn!(target: "meta_ai", "imagen de un bot que no se puede bajar: {} llaves para {todas}, la suya {}, sirve {}", hay.len(), suya.is_some(), f.is_some());
+                Bloque::Texto(format!("_{}: se ve en tu teléfono_", if video { "Video" } else { "Imagen" }))
+            }
+        };
+    }
+    if van > 0 {
+        c.reserva = fotos.reserva();
+    }
+}
+
+fn rico(c: &mut Contenido, x: &wa::AIRichResponseMessage, donde: [&wa::Message; 2]) {
     c.tipo = Tipo::Interactivo;
+    let mut r = Rico::default();
+    let mut cifradas = vec![];
     for d in [&x.unified_response, &x.original_recipient_metadata] {
+        // Dentro de un JSON cada comilla ocupa el doble.
         let Some(d) = d.as_option().and_then(|d| d.data.as_deref()).filter(|d| !d.is_empty() && d.len() <= 2 * TOPE_HTML) else { continue };
         let crudo = String::from_utf8_lossy(d);
-        let v = serde_json::from_str::<Value>(&crudo).ok();
-        let html = if parece_html(&crudo) { Some(crudo.trim().to_owned()) } else { v.as_ref().and_then(|v| busca_html(v, 0)) };
-        if let Some(h) = html.filter(|h| h.len() <= TOPE_HTML) {
-            c.texto = recorta(&texto_de_html(&h), 700);
-            c.extra = Extra::Html;
-            c.reserva = h.into_bytes();
+        if parece_html(&crudo) {
+            pon_pagina(c, &mut r, crudo.trim(), None, true);
+        } else if let Ok(v) = serde_json::from_str::<Value>(&crudo) {
+            bloques(&v, 0, &mut r.bloques, &mut cifradas);
+            let sola = r.bloques.is_empty();
+            // La página va a la vista o en una hoja que se abre aparte.
+            if let Some((h, t)) = busca_html(&v["sections"], 0, None) {
+                pon_pagina(c, &mut r, h, t, sola);
+            } else if let Some((h, t)) = busca_html(&v["embedded_screens"], 0, None) {
+                pon_pagina(c, &mut r, h, t, false);
+            } else if let Some((h, t)) = busca_html(&v, 0, None) {
+                pon_pagina(c, &mut r, h, t, sola);
+            }
+        }
+        if r != Rico::default() {
             break;
         }
-        if let Some(v) = v {
-            let mut partes = vec![];
-            nativo_a_texto(&v, 0, &mut partes);
-            if !partes.is_empty() {
-                c.texto = recorta(&partes.join("\n"), 4000);
-                break;
-            }
-        }
     }
-    if c.texto.is_empty() {
+    if r == Rico::default() {
         // Las partes sueltas, que traen lo mismo en versiones viejas.
-        let mut partes = vec![];
-        for s in x.submessages.iter().take(60) {
-            if let Some(t) = s.message_text.as_deref().filter(|t| !t.trim().is_empty()) {
-                partes.push(t.trim().to_owned());
+        for s in x.submessages.iter().take(BLOQUES) {
+            if let Some(t) = s.message_text.as_deref() {
+                markdown(t, &mut r.bloques);
             }
             if let Some(k) = s.code_metadata.as_option() {
-                partes.push(format!("```{}```", k.code_blocks.iter().filter_map(|b| b.code_content.as_deref()).collect::<String>()));
+                codigo(k.code_blocks.iter().filter_map(|b| Some((false, b.code_content.as_deref()?))), &mut r.bloques);
             }
             if let Some(l) = s.latex_metadata.as_option() {
-                partes.extend(l.text.clone().filter(|t| !t.trim().is_empty()));
+                r.bloques.extend(l.text.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| Bloque::Texto(recorta(t, 4000))));
             }
             let fotos = s.grid_image_metadata.as_option().map(|g| &g.image_urls[..]).unwrap_or_default().iter().chain(s.image_metadata.as_option().and_then(|i| i.image_url.as_option()));
-            for u in fotos.filter_map(|i| i.image_high_res_url.as_deref().or(i.image_preview_url.as_deref())).filter(|u| matches!(enlace(u), Hace::Enlace(_))).take(8) {
-                partes.push(format!("Imagen: {u}"));
+            for u in fotos.filter_map(|i| i.image_high_res_url.as_deref().or(i.image_preview_url.as_deref())).take(8) {
+                pon_imagen(u, &Value::Null, false, &mut r.bloques, &mut cifradas);
             }
             if let Some(t) = s.table_metadata.as_option() {
-                partes.extend(t.rows.iter().map(|f| f.items.join(" | ")));
+                tabla(t.rows.iter().map(|f| (f.is_heading == Some(true), f.items.iter().map(String::as_str).collect())), &mut r.bloques);
             }
         }
-        c.texto = recorta(&partes.join("\n"), 4000);
     }
+    descifra(&mut r, c, cifradas, donde);
+    r.bloques.truncate(BLOQUES);
+    let partes: Vec<String> = r.bloques.iter().map(Bloque::plano).filter(|t| !t.is_empty()).collect();
+    c.texto = recorta(&partes.join("\n"), 4000);
     if c.texto.is_empty() {
-        c.texto = "Mensaje HTML Rich".into();
+        c.texto = r.pagina.clone().unwrap_or_else(|| "Mensaje HTML Rich".into());
+    }
+    if r != Rico::default() {
+        c.extra = Extra::Rico(r);
+    }
+}
+
+/// Guarda la página para abrirla aparte. `se_lee`: sin nada más que enseñar,
+/// se muestra lo que dice.
+fn pon_pagina(c: &mut Contenido, r: &mut Rico, h: &str, titulo: Option<&str>, se_lee: bool) {
+    let h = h.trim();
+    if h.len() > TOPE_HTML {
+        return;
+    }
+    let suyo = etiqueta(h, "title").or(titulo).map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty());
+    let dice = if se_lee { recorta(&texto_de_html(h), 700) } else { String::new() };
+    if !dice.is_empty() {
+        r.bloques.push(Bloque::Texto(dice));
+    }
+    r.pagina = Some(recorta(suyo.as_deref().unwrap_or("Página"), 60));
+    c.reserva = h.as_bytes().to_vec();
+}
+/// Lo que hay dentro de la primera etiqueta con ese nombre, sin atributos.
+fn etiqueta<'a>(h: &'a str, nombre: &str) -> Option<&'a str> {
+    let i = h.find(&format!("<{nombre}>"))? + nombre.len() + 2;
+    Some(&h[i..i + h[i..].find("</")?])
+}
+
+/// Algo que está en otro sitio: solo se visita si la persona lo toca.
+fn aparte(titulo: &str, u: &str) -> Option<Bloque> {
+    let Hace::Enlace(url) = enlace(u) else { return None };
+    Some(Bloque::Enlace { titulo: recorta(titulo, 200), url })
+}
+fn codigo<'a>(trozos: impl Iterator<Item = (bool, &'a str)>, v: &mut Vec<Bloque>) {
+    let mut queda = 6000usize;
+    let mut t: Vec<(bool, String)> = vec![];
+    for (tenue, x) in trozos {
+        if queda == 0 || t.len() >= 400 {
+            break;
+        }
+        let x = recorta(x, queda);
+        queda = queda.saturating_sub(x.chars().count());
+        match t.last_mut() {
+            Some(u) if u.0 == tenue => u.1.push_str(&x),
+            _ => t.push((tenue, x)),
+        }
+    }
+    if let Some(u) = t.last_mut() {
+        u.1.truncate(u.1.trim_end().len());
+    }
+    if t.iter().any(|x| !x.1.trim().is_empty()) {
+        v.push(Bloque::Codigo(t));
+    }
+}
+fn tabla<'a>(filas: impl Iterator<Item = (bool, Vec<&'a str>)>, v: &mut Vec<Bloque>) {
+    let f: Vec<_> = filas.take(80).filter(|f| !f.1.is_empty()).map(|(si, c)| (si, c.into_iter().take(8).map(|c| recorta(en_linea(c).trim(), 300)).collect::<Vec<_>>())).collect();
+    if !f.is_empty() {
+        v.push(Bloque::Tabla(f));
     }
 }
 
@@ -451,107 +626,223 @@ fn parece_html(t: &str) -> bool {
     ["<!doctype html", "<html", "<head", "<body", "<div", "<main", "<section", "<article", "<style", "<script", "<svg", "<canvas", "<table", "<form", "<button", "<meta", "<link", "<title", "<p", "<h1", "<h2"].iter().any(|p| i.starts_with(p))
 }
 
-fn busca_html(v: &Value, hondo: usize) -> Option<String> {
+/// La primera página que haya, y el título de donde está.
+fn busca_html<'a>(v: &'a Value, hondo: usize, titulo: Option<&'a str>) -> Option<(&'a str, Option<&'a str>)> {
     if hondo > 24 {
         return None;
     }
     match v {
-        Value::String(t) if parece_html(t) => Some(t.clone()),
-        Value::Array(a) => a.iter().find_map(|x| busca_html(x, hondo + 1)),
+        Value::String(t) if parece_html(t) => Some((t, titulo)),
+        Value::Array(a) => a.iter().find_map(|x| busca_html(x, hondo + 1, titulo)),
         Value::Object(o) => {
-            const ANTES: [&str; 7] = ["html", "html_content", "htmlContent", "markup", "content", "body", "data"];
-            ANTES.iter().filter_map(|k| o.get(*k)).chain(o.iter().filter(|x| !ANTES.contains(&x.0.as_str())).map(|x| x.1)).find_map(|x| busca_html(x, hondo + 1))
+            let t = |k: &str| o.get(k).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+            // Aquí va la página diga como diga.
+            if t("__typename").is_some_and(|n| n.to_ascii_lowercase().contains("html"))
+                && let Some(h) = t("payload").or(t("html")).filter(|h| h.contains('<'))
+            {
+                return Some((h, titulo));
+            }
+            let titulo = t("tab_header").or(t("title")).or(titulo);
+            const ANTES: [&str; 8] = ["payload", "html", "html_content", "htmlContent", "markup", "content", "body", "data"];
+            ANTES.iter().filter_map(|k| o.get(*k)).chain(o.iter().filter(|x| !ANTES.contains(&x.0.as_str())).map(|x| x.1)).find_map(|x| busca_html(x, hondo + 1, titulo))
         }
         _ => None,
     }
 }
 
-/// De Markdown a las marcas de WhatsApp, sin tocar lo que va como código.
-fn de_markdown(t: &str) -> String {
-    let mut codigo = false;
-    let mut v = vec![];
-    for l in t.trim().lines() {
-        if l.trim_start().starts_with("```") {
-            codigo = !codigo;
+/// Un texto en Markdown, partido en lo que se dibuja distinto.
+fn markdown(t: &str, v: &mut Vec<Bloque>) {
+    fn suelta(junto: &mut Vec<String>, v: &mut Vec<Bloque>) {
+        let t = junto.join("\n");
+        junto.clear();
+        if !t.trim().is_empty() {
+            v.push(Bloque::Texto(recorta(t.trim_matches('\n').trim_end(), 4000)));
         }
-        if codigo || l.contains('`') {
-            v.push(l.to_owned());
+    }
+    fn celdas(l: &str) -> Option<Vec<&str>> {
+        let l = l.trim();
+        let l = l.strip_prefix('|')?;
+        Some(l.strip_suffix('|').unwrap_or(l).split('|').map(str::trim).collect())
+    }
+    let lineas: Vec<&str> = t.trim().lines().collect();
+    let mut junto: Vec<String> = vec![];
+    let mut i = 0;
+    while i < lineas.len() && v.len() < BLOQUES {
+        let l = lineas[i];
+        let s = l.trim();
+        i += 1;
+        if let Some(x) = s.strip_prefix("```") {
+            suelta(&mut junto, v);
+            // En una sola línea: ```así```
+            if let Some(x) = x.strip_suffix("```").filter(|x| !x.is_empty()) {
+                codigo([(false, x)].into_iter(), v);
+                continue;
+            }
+            let fin = (i..lineas.len()).find(|j| lineas[*j].trim_start().starts_with("```")).unwrap_or(lineas.len());
+            codigo([(false, lineas[i..fin].join("\n").as_str())].into_iter(), v);
+            i = fin + 1;
             continue;
         }
-        let l = l.replace("**", "*").replace("~~", "~");
-        let titulo = l.trim_start_matches('#');
-        v.push(match titulo.strip_prefix(' ') {
-            Some(x) if titulo.len() < l.len() => format!("*{}*", x.replace('*', "").trim()),
-            _ => l,
-        });
+        let marcas = s.len() - s.trim_start_matches('#').len();
+        if (1..=6).contains(&marcas) && s[marcas..].starts_with(' ') {
+            suelta(&mut junto, v);
+            let t = en_linea(&s[marcas..]).replace(['*', '`'], "");
+            if !t.trim().is_empty() {
+                v.push(Bloque::Titulo(marcas as u8, recorta(t.trim(), 300)));
+            }
+            continue;
+        }
+        if s.len() >= 3 && ['-', '*', '_'].iter().any(|c| s.chars().all(|x| x == *c)) {
+            suelta(&mut junto, v);
+            v.push(Bloque::Raya);
+            continue;
+        }
+        let raya = |l: &&str| celdas(l).is_some_and(|c| c.iter().all(|c| c.contains('-') && c.chars().all(|x| matches!(x, '-' | ':'))));
+        if let Some(cabeza) = celdas(s).filter(|_| lineas.get(i).is_some_and(raya)) {
+            suelta(&mut junto, v);
+            let fin = (i + 1..lineas.len()).find(|j| celdas(lineas[*j]).is_none()).unwrap_or(lineas.len());
+            tabla(std::iter::once((true, cabeza)).chain(lineas[i + 1..fin].iter().filter_map(|l| Some((false, celdas(l)?)))), v);
+            i = fin;
+            continue;
+        }
+        junto.push(en_linea(l));
     }
-    // Marcas de los chips de Meta: `{{X}}texto{{/X}}`.
-    let mut s = String::new();
-    let junto = v.join("\n");
-    let mut resto = junto.as_str();
-    while let Some(i) = resto.find("{{") {
-        let Some(f) = resto[i..].find("}}").filter(|f| !resto[i + 2..i + f].contains(char::is_whitespace)) else { break };
-        s.push_str(&resto[..i]);
-        resto = &resto[i + f + 2..];
-    }
-    s + resto
+    suelta(&mut junto, v);
 }
 
-/// Los textos y tablas de una respuesta que no trae HTML.
-fn nativo_a_texto(v: &Value, hondo: usize, partes: &mut Vec<String>) {
-    if hondo > 18 || partes.len() >= 60 {
+/// Una línea de Markdown con las marcas de WhatsApp. Lo que va como código no
+/// se toca.
+fn en_linea(l: &str) -> String {
+    let c: Vec<char> = l.chars().collect();
+    let busca = |desde: usize, que: &[char]| (desde..(c.len() + 1).saturating_sub(que.len())).find(|j| c[*j..].starts_with(que));
+    let junta = |a: usize, b: usize| c[a..b].iter().collect::<String>();
+    let mut s = String::with_capacity(l.len());
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '`' => {
+                let fin = busca(i + 1, &['`']).map_or(c.len(), |f| f + 1);
+                s += &junta(i, fin);
+                i = fin;
+            }
+            '\\' if c.get(i + 1).is_some_and(char::is_ascii_punctuation) => {
+                s.push(c[i + 1]);
+                i += 2;
+            }
+            '*' | '_' if c.get(i + 1) == Some(&c[i]) => {
+                s.push('*');
+                i += 2;
+            }
+            '~' if c.get(i + 1) == Some(&'~') => {
+                s.push('~');
+                i += 2;
+            }
+            // Una sola es cursiva; la viñeta lleva un espacio después.
+            '*' if s.trim().is_empty() && c.get(i + 1) == Some(&' ') => {
+                s += "-";
+                i += 1;
+            }
+            '*' => {
+                s.push('_');
+                i += 1;
+            }
+            // [texto](https://…), y con una ! delante si es una imagen. Se ve
+            // siempre a dónde lleva.
+            '[' | '!' if c[i] == '[' || c.get(i + 1) == Some(&'[') => {
+                let a = i + usize::from(c[i] == '!') + 1;
+                let partes = busca(a, &[']', '(']).and_then(|m| Some((m, busca(m + 2, &[')'])?)));
+                match partes.map(|(m, f)| (junta(a, m), junta(m + 2, f), f)) {
+                    Some((t, u, f)) if matches!(enlace(&u), Hace::Enlace(_)) => {
+                        let t = en_linea(t.trim());
+                        s += &if t.is_empty() || t == u { u } else { format!("{t}: {u}") };
+                        i = f + 1;
+                    }
+                    _ => {
+                        s.push(c[i]);
+                        i += 1;
+                    }
+                }
+            }
+            // Marcas de los chips de Meta: `{{X}}texto{{/X}}`.
+            '{' if c.get(i + 1) == Some(&'{') && busca(i, &['}', '}']).is_some_and(|f| !c[i..f].iter().any(|x| x.is_whitespace())) => {
+                i = busca(i, &['}', '}']).unwrap_or(i) + 2;
+            }
+            x => {
+                s.push(x);
+                i += 1;
+            }
+        }
+    }
+    // Una viñeta de adentro: WhatsApp solo entiende las del borde.
+    let borde = s.len() - s.trim_start().len();
+    match s[borde..].strip_prefix("- ") {
+        Some(x) if borde > 0 => format!("{}• {x}", &s[..borde]),
+        _ => s,
+    }
+}
+
+/// Lo que trae una respuesta fuera de su página.
+fn bloques(v: &Value, hondo: usize, partes: &mut Vec<Bloque>, cifradas: &mut Vec<Cifrada>) {
+    if hondo > 18 || partes.len() >= BLOQUES {
         return;
     }
     match v {
-        Value::Array(a) => a.iter().for_each(|x| nativo_a_texto(x, hondo + 1, partes)),
+        Value::Array(a) => a.iter().for_each(|x| bloques(x, hondo + 1, partes, cifradas)),
         Value::Object(o) => {
             let tipo = o.get("__typename").and_then(Value::as_str).unwrap_or("");
             let t = |k: &str| o.get(k).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
-            let url = |k: &str| o.get(k).and_then(|x| x["url"].as_str().or(x["url_fallback"].as_str())).filter(|u| matches!(enlace(u), Hace::Enlace(_)));
+            let url = |k: &str| o.get(k).and_then(|x| Some((["url", "url_fallback"].iter().find_map(|k| x[*k].as_str().filter(|u| !u.trim().is_empty()))?, x)));
+            let animado = o.get("imagine_type").and_then(Value::as_str) == Some("ANIMATE");
+            let texto = |t: &str| Bloque::Texto(recorta(t, 4000));
             if tipo.contains("CodeUX") {
-                let c: String = o.get("code_blocks").and_then(Value::as_array).into_iter().flatten().filter_map(|b| b["content"].as_str()).collect();
-                if !c.trim().is_empty() {
-                    partes.push(format!("```{}```", c.trim_end()));
-                }
+                let b = o.get("code_blocks").and_then(Value::as_array).into_iter().flatten();
+                codigo(b.filter_map(|b| Some((b["type"].as_str() == Some("COMMENT"), b["content"].as_str()?))), partes);
                 return;
             }
-            // Las fotos están en un sitio cualquiera: se deja el enlace, y solo
-            // se visita si la persona lo toca.
+            if let Some((u, x)) = match tipo {
+                "GenAIImagePrimitive" => url("full_image").or(url("preview_image")),
+                "GenAIImaginePrimitive" => url("media"),
+                _ => None,
+            } {
+                pon_imagen(u, x, animado, partes, cifradas);
+                return;
+            }
             let suelto = match tipo {
-                _ if tipo.contains("Latex") => t("latex_expression").or(o.get("item").and_then(|i| i["latex_expression"].as_str())).map(|x| format!("```{x}```")),
-                _ if tipo.contains("StatusPrimitive") || tipo.contains("ProductItem") => t("title").map(str::to_owned),
-                "FOATextPrimitive" | "GenAIMetadataTextPrimitive" => t("text").map(de_markdown),
-                "GenAITaskPrimitive" => t("title").map(|x| [&format!("• {x}"), t("subtitle").unwrap_or("")].into_iter().filter(|t| !t.is_empty()).map(|t| t.to_string()).collect::<Vec<_>>().join("\n")),
-                "GenAIImagePrimitive" => url("full_image").or(url("preview_image")).map(|u| format!("Imagen: {u}")),
-                "GenAIImaginePrimitive" => url("media").map(|u| format!("Imagen: {u}")),
-                "GenAIReelPrimitive" => t("reels_url").map(|u| [t("reels_title").unwrap_or("Video"), u].join("\n")),
-                "GenAIPostPrimitive" => t("post_url").map(|u| [t("title").or(t("post_caption")).unwrap_or("Publicación"), u].join("\n")),
+                _ if tipo.contains("Latex") => t("latex_expression").or(o.get("item").and_then(|i| i["latex_expression"].as_str())).map(|x| Bloque::Codigo(vec![(false, recorta(x, 2000))])),
+                _ if tipo.contains("StatusPrimitive") => t("title").map(|x| Bloque::Estado(recorta(x, 300), o.get("is_in_progress").and_then(Value::as_bool).unwrap_or(false))),
+                _ if tipo.contains("ProductItem") => t("title").map(texto),
+                _ if tipo.contains("DividerPrimitive") => Some(Bloque::Raya),
+                "GenAITaskPrimitive" => t("title").map(|x| texto(&[&format!("• {x}"), t("subtitle").unwrap_or("")].into_iter().filter(|t| !t.is_empty()).map(|t| t.to_string()).collect::<Vec<_>>().join("\n"))),
+                "GenAIImaginePrimitive" => match o.get("status").and_then(|s| s["status"].as_str()) {
+                    Some("FAILED") => Some(texto(if animado { "No se pudo crear el video." } else { "No se pudo crear la imagen." })),
+                    // Del video primero avisa y después llega su dirección.
+                    _ if animado => Some(Bloque::Estado("Creando el video…".into(), true)),
+                    Some("GENERATING") => Some(Bloque::Estado("Creando la imagen…".into(), true)),
+                    _ => None,
+                },
+                "GenAIReelPrimitive" => t("reels_url").and_then(|u| aparte(t("reels_title").unwrap_or("Video"), u)),
+                "GenAIPostPrimitive" => t("post_url").and_then(|u| aparte(t("title").or(t("post_caption")).unwrap_or("Publicación"), u)),
                 _ => None,
             };
             if let Some(x) = suelto {
                 partes.push(x);
                 return;
             }
-            if (tipo.contains("Markdown") || tipo.contains("TextUX"))
-                && let Some(t) = o.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty())
+            if (tipo.contains("Markdown") || tipo.contains("TextUX") || matches!(tipo, "FOATextPrimitive" | "GenAIMetadataTextPrimitive"))
+                && let Some(t) = t("text")
             {
-                partes.push(de_markdown(t));
+                markdown(t, partes);
                 return;
             }
             if tipo.contains("Table")
                 && let Some(filas) = o.get("rows").and_then(Value::as_array)
             {
-                for f in filas.iter().take(40) {
-                    let f: Vec<&str> = f["cells"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                    if !f.is_empty() {
-                        partes.push(f.join(" | "));
-                    }
-                }
+                tabla(filas.iter().map(|f| (f["is_header"].as_bool().unwrap_or(false), f["cells"].as_array().into_iter().flatten().filter_map(Value::as_str).collect())), partes);
                 return;
             }
             for k in ["sections", "view_model", "primitive", "primitives", "children", "footer_sections"] {
                 if let Some(x) = o.get(k) {
-                    nativo_a_texto(x, hondo + 1, partes);
+                    bloques(x, hondo + 1, partes, cifradas);
                 }
             }
         }
@@ -559,7 +850,6 @@ fn nativo_a_texto(v: &Value, hondo: usize, partes: &mut Vec<String>) {
     }
 }
 
-/// Lo que se leería en la página, sin abrirla.
 fn texto_de_html(h: &str) -> String {
     let mut t = String::new();
     let mut resto = h;
@@ -776,17 +1066,178 @@ mod pruebas {
         let h = "<html><head><title>Menú</title><style>p{color:red}</style></head><body><p>Hola <b>Leo</b> &amp; cía</p><SCRIPT>robar()</SCRIPT></body></html>";
         for d in [h.to_owned(), serde_json::json!({"sections":[{"view_model":{"primitive":{"__typename":"GenAIHTMLPrimitive","html":h}}}]}).to_string()] {
             let c = rica(&d);
-            assert_eq!((c.texto.as_str(), &c.extra), ("Menú\nHola Leo & cía", &Extra::Html));
+            let r = Rico { bloques: vec![Bloque::Texto("Menú\nHola Leo & cía".into())], pagina: Some("Menú".into()) };
+            assert_eq!((c.texto.as_str(), &c.extra), ("Menú\nHola Leo & cía", &Extra::Rico(r)));
             assert_eq!(c.reserva, h.as_bytes());
         }
         let c = rica(r#"{"sections":[{"view_model":{"primitive":{"__typename":"GenAIMarkdownTextUXPrimitive","text":"*Hola*"}}},{"view_model":{"primitive":{"__typename":"GenATableUXPrimitive","rows":[{"cells":["a","b"]}]}}}]}"#);
-        assert_eq!((c.texto.as_str(), c.extra), ("*Hola*\na | b", Extra::Nada));
+        assert_eq!(c.texto, "_Hola_\na | b");
         assert_eq!(rica("¿?").texto, "Mensaje HTML Rich");
+    }
+
+    /// Como manda idkbot sus juegos: en el chat se ve el estado, y la página
+    /// va en una hoja aparte.
+    fn juego(titulo: &str, sigue: bool, html: &str) -> String {
+        let vista = |p: Value| serde_json::json!({"__typename":"GenAIUnifiedResponseSection","view_model":{"__typename":"GenAISingleLayoutViewModel","primitive":p}});
+        let hoja = vista(serde_json::json!({"__typename":"GenAIaeacdsnwHtmlPrimitive","payload":html,"trusted_sources":["example.com"],"url":"https://whatsapp.com"}));
+        serde_json::json!({
+            "response_id": "x",
+            "sections": [vista(serde_json::json!({"__typename":"GenAIBotProgressStatusPrimitive","is_in_progress":sigue,"title":titulo}))],
+            "embedded_screens": [{"title":"IDKBOT","content":[{"__typename":"FOAIDNixelButtonSheets","tabs":[{"id":"tab_0","tab_header":"Ajedrez","sections":[hoja]}]}]}],
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn un_juego_en_hoja_y_sus_ediciones() {
+        // Uno grande, que no empieza como una página.
+        let h = format!("algo <canvas></canvas><script>/*{}*/</script>", "\"".repeat(1_700_000));
+        let c = rica(&juego("Cargando · 0 %", true, &h));
+        assert_eq!(c.extra, Extra::Rico(Rico { bloques: vec![Bloque::Estado("Cargando · 0 %".into(), true)], pagina: Some("Ajedrez".into()) }));
+        assert_eq!((c.texto.as_str(), c.reserva.len()), ("Cargando · 0 %", h.len()));
+
+        // La edición, envuelta como la manda cada modo de idkbot.
+        let mut u = wa::AIRichResponseUnifiedResponse::default();
+        u.data = Some(juego("Listo · 100 %", false, "<p>ya</p><b></b>").into_bytes());
+        let mut r = wa::AIRichResponseMessage::default();
+        r.unified_response = MessageField::some(u);
+        let mut nuevo = wa::Message::default();
+        nuevo.rich_response_message = MessageField::some(r);
+        let envuelve = |m: wa::Message| {
+            let mut f = wa::message::FutureProofMessage::default();
+            f.message = MessageField::some(m);
+            f
+        };
+        let edita = |nuevo: wa::Message| {
+            let mut k = wa::MessageKey::default();
+            k.id = Some("A".into());
+            let mut p = wa::message::ProtocolMessage::default();
+            (p.key, p.r#type) = (MessageField::some(k), Some(wa::message::protocol_message::Type::MESSAGE_EDIT));
+            p.edited_message = MessageField::some(nuevo);
+            let mut m = wa::Message::default();
+            m.protocol_message = MessageField::some(p);
+            m
+        };
+        let mut del_bot = wa::Message::default();
+        del_bot.bot_forwarded_message = MessageField::some(envuelve(nuevo.clone()));
+        let mut a = wa::Message::default();
+        a.bot_forwarded_message = MessageField::some(envuelve(edita(del_bot)));
+        let mut b = wa::Message::default();
+        b.edited_message = MessageField::some(envuelve(edita(nuevo)));
+        for m in [a, b] {
+            let Decodificado::Rehace { id, contenido } = decodifica(&m) else { panic!("se perdió la edición") };
+            assert_eq!((id.as_str(), contenido.texto.as_str()), ("A", "Listo · 100 %"));
+            assert_eq!(contenido.reserva, b"<p>ya</p><b></b>");
+        }
+    }
+
+    #[test]
+    fn las_imagenes_de_meta_ai_se_pueden_bajar() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let url = |n: &str| format!("https://mmg.whatsapp.net/v/t62.7118-24/{n}_n.enc?ccb=11-4&oh=01_x");
+        let llave = |n: &str, k: u8| {
+            let mut b = wa::BotMediaMetadata::default();
+            (b.media_key, b.file_sha256, b.file_enc_sha256) = (Some(STANDARD.encode([k; 32])), Some(STANDARD.encode([k + 1; 32])), Some(STANDARD.encode([k + 2; 32])));
+            b.direct_path = Some(format!("/v/t62.7118-24/{n}_n.enc?ccb=11-4&oh=otra"));
+            let mut l = Llaves::default();
+            l.high_res_media = MessageField::some(b);
+            l
+        };
+        let mensaje = |fotos: &[&str]| {
+            let v: Vec<Value> = fotos.iter().map(|n| serde_json::json!({"view_model":{"primitive":{"__typename":"GenAIImaginePrimitive","media":{"url":url(n),"width":1024,"height":768},"status":{"status":"READY"}}}})).collect();
+            let mut u = wa::AIRichResponseUnifiedResponse::default();
+            u.data = Some(serde_json::json!({ "sections": v }).to_string().into_bytes());
+            let mut x = wa::AIRichResponseMessage::default();
+            x.unified_response = MessageField::some(u);
+            let mut m = wa::Message::default();
+            m.rich_response_message = MessageField::some(x);
+            m
+        };
+        let con = |m: &mut wa::Message, l: Vec<Llaves>| {
+            let mut u = wa::BotUnifiedResponseMutation::default();
+            u.media_details_metadata_list = l;
+            m.message_context_info.get_or_insert_default().bot_metadata.get_or_insert_default().unified_response_mutation = MessageField::some(u);
+        };
+        // Cada una con la suya, aunque lleguen en otro orden.
+        let mut m = mensaje(&["1", "2"]);
+        con(&mut m, vec![llave("2", 20), llave("1", 10)]);
+        let baja = |c: &Contenido, n: usize| {
+            let m: wa::Message = whatsapp_rust::waproto::codec::message_decode(&ficha::foto_de(&c.reserva, n).unwrap()[..]).unwrap();
+            m.image_message.as_option().unwrap().clone()
+        };
+        let revisa = |c: &Contenido| {
+            let h = c.extra.hojas();
+            assert_eq!((h.len(), h[0].ancho, h[0].alto, h[0].clave.as_str()), (2, 1024, 768, "0b".repeat(32).as_str()));
+            assert_eq!((baja(c, 0).media_key, baja(c, 1).media_key), (Some(vec![10; 32]), Some(vec![20; 32])));
+            assert!(baja(c, 0).direct_path.unwrap().starts_with("/v/t62.7118-24/1_n.enc?"));
+            assert_eq!(c.texto, "Imagen\nImagen", "el enlace cifrado no se enseña");
+        };
+        let Decodificado::Contenido(c) = decodifica(&m) else { panic!() };
+        revisa(&c);
+        // Mientras la hace la va editando, y las llaves pueden venir por fuera.
+        let mut k = wa::MessageKey::default();
+        k.id = Some("A".into());
+        let mut p = wa::message::ProtocolMessage::default();
+        (p.key, p.r#type, p.edited_message) = (MessageField::some(k), Some(wa::message::protocol_message::Type::MESSAGE_EDIT), MessageField::some(mensaje(&["1", "2"])));
+        let mut e = wa::Message::default();
+        e.protocol_message = MessageField::some(p);
+        con(&mut e, vec![llave("1", 10), llave("2", 20)]);
+        let Decodificado::Rehace { contenido, .. } = decodifica(&e) else { panic!() };
+        revisa(&contenido);
+        // También escrita en hexadecimal y sin la huella de la foto abierta.
+        let mut l = llave("1", 10);
+        let k = l.high_res_media.as_option_mut().unwrap();
+        (k.media_key, k.file_sha256) = (Some("0a".repeat(32)), None);
+        let mut m = mensaje(&["1"]);
+        con(&mut m, vec![l]);
+        let Decodificado::Contenido(c) = decodifica(&m) else { panic!() };
+        assert_eq!((baja(&c, 0).media_key, c.extra.hojas()[0].clave.as_str()), (Some(vec![10; 32]), "0c".repeat(32).as_str()));
+        // Las de Meta AI vienen sin llave: se piden a su dirección.
+        let Decodificado::Contenido(c) = decodifica(&mensaje(&["1"])) else { panic!() };
+        let (i, h) = (baja(&c, 0), c.extra.hojas()[0]);
+        assert_eq!((i.media_key, i.url, h.clave.len(), h.ancho, c.texto.as_str()), (None, Some(url("1")), 64, 1024, "Imagen"));
+        // Si vino una llave que no sirve, no hay botón a algo que no se abre.
+        let mut m = mensaje(&["1"]);
+        let mut l = llave("1", 10);
+        l.high_res_media.as_option_mut().unwrap().media_key = Some("corta".into());
+        con(&mut m, vec![l]);
+        let Decodificado::Contenido(c) = decodifica(&m) else { panic!() };
+        assert_eq!((c.texto.as_str(), c.reserva.len(), c.extra.hojas().len()), ("_Imagen: se ve en tu teléfono_", 0, 0));
+        // Una de Internet se abre como siempre.
+        assert!(!va_cifrada("https://ejemplo.com/a.enc") && !va_cifrada("https://malwhatsapp.net/a.enc") && !va_cifrada("https://mmg.whatsapp.net/a.jpg"));
+        let p = |x: &str| rica(&format!(r#"{{"sections":[{{"view_model":{{"primitive":{x}}}}}]}}"#)).texto;
+        assert_eq!(p(r#"{"__typename":"GenAIImagePrimitive","full_image":{"url":"https://ejemplo.com/a.jpg"}}"#), "Imagen\nhttps://ejemplo.com/a.jpg");
+        assert_eq!(p(r#"{"__typename":"GenAIImaginePrimitive","media":null,"status":{"status":"GENERATING"}}"#), "Creando la imagen…");
+        // Los videos: primero sin dirección, después para bajarlos como video.
+        let v = |u: &str, mime: &str| rica(&format!(r#"{{"sections":[{{"view_model":{{"primitive":{{"__typename":"GenAIImaginePrimitive","imagine_type":"ANIMATE","media":{{"url":"{u}","mime_type":"{mime}","width":720,"height":1280}},"status":{{"status":"READY"}}}}}}}}]}}"#));
+        assert_eq!(v("", "video/mp4").texto, "Creando el video…");
+        for mime in ["video/mp4", ""] {
+            let c = v(&url("9"), mime);
+            let h = c.extra.hojas()[0];
+            assert_eq!((c.texto.as_str(), h.video, h.ancho, h.alto), ("Video", true, 720, 1280));
+            let m: wa::Message = whatsapp_rust::waproto::codec::message_decode(&ficha::foto_de(&c.reserva, 0).unwrap()[..]).unwrap();
+            assert!(m.image_message.is_unset());
+            let x = m.video_message.as_option().unwrap();
+            assert_eq!((x.url.clone(), x.mimetype.as_deref(), x.media_key.is_none()), (Some(url("9")), Some("video/mp4"), true));
+        }
     }
 
     #[test]
     fn respuestas_de_ia_en_texto() {
-        assert_eq!(de_markdown("## Hola **tú**\nusa `a**b`\n{{X}}Uno{{/X}} y {{ dos }}\n```\n# no **toca**\n```"), "*Hola tú*\nusa `a**b`\nUno y {{ dos }}\n```\n# no **toca**\n```");
+let mut v = vec![];
+        markdown("## Hola **tú**\nusa `a**b`, *así* y ~~no~~\n{{X}}Uno{{/X}} y {{ dos }} \\*tres\\*\n- a\n  - b\n[Canal](https://ejemplo.com/c) [malo](javascript:x)\n---\n```rs\n# no **toca**\n```\n| a | **b** |\n|---|:-:|\n| 1 | 2 |\nfin", &mut v);
+        let t = |t: &str| Bloque::Texto(t.into());
+        assert_eq!(
+            v,
+            [
+                Bloque::Titulo(2, "Hola tú".into()),
+                t("usa `a**b`, _así_ y ~no~\nUno y {{ dos }} *tres*\n- a\n  • b\nCanal: https://ejemplo.com/c [malo](javascript:x)"),
+                Bloque::Raya,
+                Bloque::Codigo(vec![(false, "# no **toca**".into())]),
+                Bloque::Tabla(vec![(true, vec!["a".into(), "*b*".into()]), (false, vec!["1".into(), "2".into()])]),
+                t("fin"),
+            ]
+        );
         let p = |x: &str| rica(&format!(r#"{{"sections":[{{"view_model":{{"primitive":{x}}}}}]}}"#)).texto;
         assert_eq!(p(r#"{"__typename":"GenAICodeUXPrimitive","code_blocks":[{"content":"let a"},{"content":" = 1;\n"}]}"#), "```let a = 1;```");
         assert_eq!(p(r#"{"__typename":"GenAITaskPrimitive","title":"Pan","subtitle":"Hoy"}"#), "• Pan\nHoy");

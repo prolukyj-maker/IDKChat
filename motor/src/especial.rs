@@ -13,9 +13,75 @@ pub enum Extra {
     Encuesta(Encuesta),
     Lugar(Lugar),
     Personas(Vec<Tarjeta>),
-    /// Trae una página: se pide aparte con `Orden::Html`.
+    /// Trae una página: se pide aparte con `Orden::Html`. Así se guardaban
+    /// antes; ahora van en `Rico`.
     Html,
+    /// Un mensaje Rich: títulos, tablas, código y, a veces, una página.
+    Rico(Rico),
     UnaVez { que: Tipo, estado: UnaVez },
+}
+
+impl Extra {
+    /// Lo que puede traer fotos por bajar: las tarjetas, o las imágenes de un
+    /// Rich. Su lugar aquí es el que va en `Orden::FotoHoja`.
+    pub fn hojas(&self) -> Vec<&Hoja> {
+        match self {
+            Extra::Botones(b) => b.hojas.iter().collect(),
+            Extra::Rico(r) => r.bloques.iter().filter_map(|b| if let Bloque::Foto(h) = b { Some(&**h) } else { None }).collect(),
+            _ => vec![],
+        }
+    }
+    pub fn hojas_mut(&mut self) -> Vec<&mut Hoja> {
+        match self {
+            Extra::Botones(b) => b.hojas.iter_mut().collect(),
+            Extra::Rico(r) => r.bloques.iter_mut().filter_map(|b| if let Bloque::Foto(h) = b { Some(&mut **h) } else { None }).collect(),
+            _ => vec![],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rico {
+    pub bloques: Vec<Bloque>,
+    /// Cómo se llama la página que trae, si trae una.
+    pub pagina: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Bloque {
+    /// Con las marcas de WhatsApp.
+    Texto(String),
+    /// Del 1, el más grande, al 6.
+    Titulo(u8, String),
+    Raya,
+    /// Cada fila dice si es la cabeza.
+    Tabla(Vec<(bool, Vec<String>)>),
+    /// En trozos; los marcados son comentarios.
+    Codigo(Vec<(bool, String)>),
+    /// Lo que el bot está haciendo, y si todavía sigue.
+    Estado(String, bool),
+    /// Una foto, un video o una publicación que está en otro sitio.
+    Enlace { titulo: String, url: String },
+    /// Una foto o un video de los servidores de WhatsApp, como los que hace Meta
+    /// AI: se baja y se ve aquí.
+    Foto(Box<Hoja>),
+}
+impl Bloque {
+    /// En texto, para buscarlo, copiarlo y avisar.
+    pub fn plano(&self) -> String {
+        match self {
+            Bloque::Texto(t) | Bloque::Estado(t, _) => t.clone(),
+            Bloque::Titulo(_, t) => format!("*{t}*"),
+            Bloque::Raya => String::new(),
+            Bloque::Tabla(f) => f.iter().map(|f| f.1.join(" | ")).collect::<Vec<_>>().join("\n"),
+            Bloque::Codigo(_) => format!("```{}```", self.codigo()),
+            Bloque::Enlace { titulo, url } => format!("{titulo}\n{url}"),
+            Bloque::Foto(h) => h.que_es().into(),
+        }
+    }
+    pub fn codigo(&self) -> String {
+        if let Bloque::Codigo(v) = self { v.iter().map(|t| t.1.as_str()).collect() } else { String::new() }
+    }
 }
 
 /// Botones, listas, carruseles, cobros, pedidos e invitaciones se parecen
@@ -55,6 +121,9 @@ pub struct Hoja {
     /// La foto completa, si ya está aquí.
     #[serde(skip)]
     pub archivo: Option<PathBuf>,
+    /// Es un video, como los que hace Meta AI, y cuánto dura si ya se sabe.
+    pub video: bool,
+    pub segundos: u32,
     /// Qué es: «Solicitud de pago», «Pedido»… Vacío en los botones de siempre.
     pub rotulo: String,
     pub estado: String,
@@ -63,6 +132,16 @@ pub struct Hoja {
     pub datos: Vec<Dato>,
     /// Acompaña a un mensaje de texto: la vista de un enlace o un anuncio.
     pub adjunta: bool,
+}
+impl Hoja {
+    /// Lo que se dibuja en el chat: la foto o, de un video, su primer cuadro,
+    /// que se guarda al lado.
+    pub fn cuadro(&self) -> Option<PathBuf> {
+        self.archivo.as_ref().map(|a| if self.video { a.with_extension("jpg") } else { a.clone() })
+    }
+    pub fn que_es(&self) -> &'static str {
+        if self.video { "Video" } else { "Imagen" }
+    }
 }
 /// Un renglón de un recibo: `que` a la izquierda y lo demás a la derecha.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

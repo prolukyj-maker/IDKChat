@@ -25,12 +25,14 @@ mod fondo;
 mod especial;
 mod formato;
 mod grafica;
+mod icono;
 mod imagenes;
 mod instancia;
 mod nebula;
 mod notifica;
 mod paneles;
 mod portapapeles;
+mod premium;
 mod puerta;
 mod reglas;
 mod responde;
@@ -117,10 +119,11 @@ fn corre() -> eframe::Result {
             std::process::exit(1);
         }
     };
+    let mut aj = ajustes::Ajustes::abre((!demo).then(|| datos.join("ventana.json")));
     let motor = if demo {
         Motor::demo()
     } else {
-        match Motor::iniciar(datos.clone()) {
+        match Motor::iniciar(datos.clone(), aj.una_vez) {
             Ok(m) => m,
             Err(e) => {
                 dice_error(&format!("No se pudo usar {}: {e}", datos.display()));
@@ -128,8 +131,6 @@ fn corre() -> eframe::Result {
             }
         }
     };
-    let icono = image::load_from_memory(include_bytes!("../recursos/icono.png")).map(|i| i.into_rgba8()).ok().map(|i| egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() });
-    let mut aj = ajustes::Ajustes::abre((!demo).then(|| datos.join("ventana.json")));
     // La demostración también deja probar una letra o una foto, sin guardarlas.
     aj.carpeta = Some(if demo { motor.carpeta_envios() } else { datos.clone() });
     // Y abrir con unos ajustes puestos: se leen, pero no se tocan.
@@ -148,6 +149,11 @@ fn corre() -> eframe::Result {
     }
     #[cfg(windows)]
     win::prepara(&if demo { m.motor.carpeta_envios() } else { datos.clone() });
+    // Con otra carpeta de datos no se toca el del menú, que es uno para todos.
+    if !demo && datos == carpeta() {
+        icono::cambia_menu(&datos);
+    }
+    icono::usa(m.aj.carpeta.as_deref(), &m.aj.aspecto.icono);
     equipo::vigila(m.buzon.clone());
     m.bandeja = bandeja::Bandeja::nueva(m.buzon.clone());
     unica.atiende(m.buzon.clone());
@@ -158,11 +164,8 @@ fn corre() -> eframe::Result {
         let casa: Rc<RefCell<Option<Memoria>>> = Default::default();
         let c = casa.clone();
         let v = egui::ViewportBuilder::default().with_app_id("idkchat");
-        let opciones = |mut v: egui::ViewportBuilder| {
-            if let Some(i) = icono.clone() {
-                v = v.with_icon(i);
-            }
-            eframe::NativeOptions { viewport: v, renderer: eframe::Renderer::Glow, run_and_return: true, ..Default::default() }
+        let opciones = |v: egui::ViewportBuilder| {
+            eframe::NativeOptions { viewport: v.with_icon(icono::para_ventana()), renderer: eframe::Renderer::Glow, run_and_return: true, ..Default::default() }
         };
         match que {
             Sigue::Salir => return Ok(()),

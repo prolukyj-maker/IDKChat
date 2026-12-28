@@ -848,6 +848,57 @@ fn lugares_personas_y_paginas() {
     hasta(&mut h, "abre el chat de esa persona", |v| v.charla.jid.starts_with("573000000016"));
 }
 
+#[test]
+fn las_imagenes_de_meta_se_ven_en_el_chat() {
+    let mut h = abre([1080.0, 860.0], Modo::Tinta);
+    con_chat(&mut h, RAROS);
+    elige(&mut h, |m| m.texto.contains("tu paisaje"));
+    let i = h.state().elegido().unwrap();
+    hasta(&mut h, "baja sola", |v| v.charla.filas[i].m.extra.hojas()[0].archivo.is_some());
+    h.run_steps(8);
+    captura(&mut h, "meta-imagen");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "se ve en grande", |v| v.visor.is_some());
+}
+
+#[test]
+fn los_videos_de_meta_se_ven_en_el_chat() {
+    for modo in [Modo::Tinta, Modo::Papel] {
+        let mut h = abre([1080.0, 860.0], modo);
+        con_chat(&mut h, RAROS);
+        elige(&mut h, |m| m.texto.contains("está animado"));
+        let i = h.state().elegido().unwrap();
+        hasta(&mut h, "baja solo", |v| v.charla.filas[i].m.extra.hojas()[0].archivo.is_some());
+        h.run_steps(8);
+        captura(&mut h, &format!("meta-video-{}", modo.nombre()));
+        let m = h.state().charla.filas[i].m.clone();
+        let hay: Vec<String> = crate::burbuja::opciones(&m).into_iter().map(|o| o.0).collect();
+        assert!(hay.contains(&"Ver el video".to_owned()) && !hay.iter().any(|t| t.contains("la imagen")), "{hay:?}");
+        t(&mut h, Key::Enter);
+        hasta(&mut h, "se reproduce", |v| v.visor.as_ref().is_some_and(|v| v.sonando()));
+    }
+}
+
+#[test]
+fn los_rich_se_ven_por_partes() {
+    use idkchat_motor::especial::{Extra, Rico};
+    for (modo, tam) in [(Modo::Tinta, [1080.0, 860.0]), (Modo::Papel, [1080.0, 860.0]), (Modo::Papel, [420.0, 860.0])] {
+        let mut h = abre(tam, modo);
+        con_chat(&mut h, RAROS);
+        elige(&mut h, |m| matches!(&m.extra, Extra::Rico(Rico { pagina: Some(_), .. })));
+        h.run_steps(4);
+        captura(&mut h, &format!("rich-{}-{}", modo.nombre(), tam[0]));
+    }
+    let mut h = abre([1080.0, 860.0], Modo::Tinta);
+    con_chat(&mut h, RAROS);
+    elige(&mut h, |m| matches!(&m.extra, Extra::Rico(Rico { pagina: Some(_), .. })));
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "abre la página", |v| v.avisos.iter().any(|a| a.0.contains("navegador")));
+    let m = h.state().charla.filas.iter().find(|f| matches!(&f.m.extra, Extra::Rico(Rico { pagina: None, .. }))).unwrap().m.clone();
+    let hay: Vec<String> = crate::burbuja::opciones(&m).into_iter().map(|o| o.0).collect();
+    assert!(hay.contains(&"Copiar el código".to_owned()) && hay.iter().filter(|t| *t == "Copiar enlace").count() == 2, "{hay:?}");
+}
+
 // ── Personalizar ─────────────────────────────────────────────────────────
 use crate::aspecto::{Aspecto, Densidad, Globo, MUESTRAS, Paquete, Personaje, Tapiz, Traido};
 use egui_kittest::kittest::Queryable;
@@ -1529,6 +1580,31 @@ fn del_menu_del_chat_a_la_imagen_puesta() {
     h.run_steps(4);
     assert!(h.state().charla.jid == bruno && h.state().gusto.as_ref().is_some_and(|g| g.solo_chat));
     captura(&mut h, "directo-ajustar");
+}
+
+#[test]
+fn la_bienvenida_puede_no_decir_nada() {
+    let d = tempfile::tempdir().unwrap();
+    let mut h = personaliza(d.path(), Modo::Tinta);
+    let c = h.ctx.clone();
+    let dice = |h: &Banco, q: &str| h.output().shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(q)));
+    h.state_mut().recibe_traido(&c, Traido::Foto(Ok(foto_prueba())));
+    h.state_mut().aj.aspecto.saludo[0] = "Hola, Mora".into();
+    toca(&mut h, "Bienvenida");
+    assert!(dice(&h, "Hola, Mora") && dice(&h, "IDK no te va"));
+    captura(&mut h, "saludo-con");
+    toca(&mut h, "Sin texto");
+    assert!(!dice(&h, "Hola, Mora") && !dice(&h, "IDK no te va"));
+    assert!(!guardado(d.path()).aspecto.con_saludo);
+    captura(&mut h, "saludo-sin");
+    toca(&mut h, "Nadie");
+    captura(&mut h, "saludo-sin-nadie");
+    toca(&mut h, "Deshacer");
+    toca(&mut h, "Deshacer");
+    assert!(dice(&h, "Hola, Mora"), "lo escrito sigue ahí");
+    toca(&mut h, "Sin texto");
+    toca(&mut h, "Con texto");
+    assert!(dice(&h, "Hola, Mora") && guardado(d.path()).aspecto.con_saludo);
 }
 
 #[test]
@@ -2229,6 +2305,29 @@ fn un_sticker_con_sonido_se_oye_se_guarda_y_se_manda() {
 }
 
 #[test]
+fn un_sticker_premium_se_ve_se_guarda_y_se_manda() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, MORA);
+    let es = |m: &idkchat_motor::Mensaje| m.archivo.as_ref().is_some_and(|a| a.extension().is_some_and(|e| e == "was"));
+    let m = h.state().charla.filas.iter().find(|f| es(&f.m)).expect("la demostración trae uno").m.clone();
+    let ruta = m.archivo.clone().unwrap();
+    elige(&mut h, es);
+    hasta(&mut h, "se dibuja", |v| v.imagenes.cuantos(&ruta) == 30);
+    h.run_steps(3);
+    captura(&mut h, "sticker-premium");
+    h.state().motor.manda(Orden::GuardarSticker { chat: m.chat.clone(), id: m.id.clone() });
+    hasta(&mut h, "se guarda", |v| v.selector.stickers.contains(&ruta));
+    h.state_mut().charla.elegido = None;
+    tecla(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::E);
+    h.run_steps(20);
+    captura(&mut h, "sticker-premium-panel");
+    t(&mut h, Key::Escape);
+    let antes = h.state().charla.filas.iter().filter(|f| es(&f.m)).count();
+    h.state().motor.manda(Orden::Sticker { chat: m.chat.clone(), ruta: ruta.clone(), cita: None });
+    hasta(&mut h, "sale", |v| v.charla.filas.iter().filter(|f| es(&f.m)).count() == antes + 1);
+}
+
+#[test]
 fn los_grupos_de_la_comunidad_salen_por_la_derecha() {
     use egui_kittest::kittest::Queryable;
     const MASCOTAS: &str = "1200000000000012@g.us";
@@ -2357,6 +2456,31 @@ fn ultimo(v: &Ventana) -> &Mensaje {
 fn manda(h: &mut Banco, c: &str) {
     escribe(h, c);
     t(h, Key::Enter);
+}
+
+#[test]
+fn hablar_con_meta_ai() {
+    use idkchat_motor::META;
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, GRUPO);
+    hasta(&mut h, "se sabe quién está", |v| v.miembros.contains_key(GRUPO));
+    escribe(&mut h, "@me");
+    captura(&mut h, "meta-lista");
+    t(&mut h, Key::Enter);
+    assert_eq!(h.state().texto, "@Meta AI ");
+    manda(&mut h, "¿cuánto es 2+2?");
+    hasta(&mut h, "contesta en el grupo", |v| v.charla.filas.last().is_some_and(|f| f.m.autor == META));
+    assert_eq!(ultimo(h.state()).nombra.iter().map(|n| n.jid.as_str()).collect::<Vec<_>>(), [META]);
+    captura(&mut h, "meta-grupo");
+    // En privado se busca por su nombre.
+    tecla(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::F);
+    escribe(&mut h, "meta ai");
+    captura(&mut h, "meta-busca");
+    t(&mut h, Key::Enter);
+    hasta(&mut h, "se abre su chat", |v| v.charla.jid == META);
+    manda(&mut h, "hola");
+    hasta(&mut h, "contesta en su chat", |v| v.charla.filas.last().is_some_and(|f| f.m.autor == META));
+    captura(&mut h, "meta-chat");
 }
 
 #[test]
@@ -2520,6 +2644,36 @@ fn un_sticker_con_sonido_sin_salir_del_chat() {
 }
 
 #[test]
+fn para_un_sticker_se_ve_todo_lo_del_chat() {
+    if !crate::sonido::hay("ffmpeg") {
+        return;
+    }
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    con_chat(&mut h, MORA);
+    manda(&mut h, ".sa");
+    hasta(&mut h, "llega lo del chat", |v| v.hechura.as_ref().is_some_and(|x| x.medios.is_some()));
+    // Como si nada estuviera descargado ni trajera miniatura; uno ya no existe.
+    let v = h.state_mut();
+    v.bajando.clear();
+    v.fallos.clear();
+    let medios = v.hechura.as_mut().unwrap().medios.as_mut().unwrap();
+    for m in medios.iter_mut().filter(|m| m.tipo != Tipo::Video) {
+        (m.archivo, m.mini) = (None, vec![]);
+    }
+    let mut perdido = medios.iter().find(|m| m.tipo == Tipo::Sticker).unwrap().clone();
+    perdido.id = "NO ESTA".into();
+    medios.insert(0, perdido);
+    let bajan = |t: Tipo| matches!(t, Tipo::Imagen | Tipo::Sticker | Tipo::Gif);
+    hasta(&mut h, "se bajan solos", |v| v.hechura.as_ref().unwrap().medios.iter().flatten().all(|m| !bajan(m.tipo) || m.archivo.is_some() || v.fallos.contains_key(&(m.chat.clone(), m.id.clone()))));
+    let v = h.state();
+    assert_eq!(v.fallos.keys().filter(|k| k.0 == MORA).map(|k| k.1.as_str()).collect::<Vec<_>>(), ["NO ESTA"]);
+    let hay: Vec<PathBuf> = v.hechura.as_ref().unwrap().medios.iter().flatten().filter(|m| bajan(m.tipo)).filter_map(|m| m.archivo.clone()).collect();
+    assert!(hay.len() > 3 && hay.iter().any(|a| a.extension().is_some_and(|e| e == "mp4")), "{hay:?}");
+    hasta(&mut h, "se ven todos", |v| hay.iter().all(|a| v.imagenes.quieta(a)));
+    captura(&mut h, "hechura-todo");
+}
+
+#[test]
 fn un_album_se_ve_en_una_burbuja() {
     let mut h = abre([1080.0, 860.0], Modo::Tinta);
     con_chat(&mut h, GRUPO);
@@ -2592,6 +2746,43 @@ fn un_album_se_ve_en_una_burbuja() {
     let o = p.orden.unwrap();
     h.state().motor.manda(o);
     hasta(&mut h, "se eliminan las dos", |v| v.charla.filas.iter().filter(|f| f.m.tipo == Tipo::Eliminado).count() == 2);
+}
+
+#[test]
+fn lo_de_una_sola_vista_viene_prendido_y_se_puede_apagar() {
+    let mut h = abre([1080.0, 720.0], Modo::Tinta);
+    assert!(h.state().aj.una_vez);
+    for si in [false, true] {
+        let ctx = h.ctx.clone();
+        h.state_mut().pide(&ctx, Cosa::UnaVez);
+        h.run_steps(8);
+        assert!(h.state().aj.una_vez == si && h.state().pregunta.is_none());
+    }
+}
+
+#[test]
+fn el_icono_se_cambia_y_se_puede_volver_a_idk() {
+    let d = tempfile::tempdir().unwrap();
+    let mut h = personaliza(d.path(), Modo::Tinta);
+    let c = h.ctx.clone();
+    h.state_mut().pide(&c, Cosa::Icono);
+    h.run_steps(8);
+    captura(&mut h, "icono-idk");
+    assert!(h.query_by_label("Volver a IDK").is_none());
+    h.state_mut().recibe_traido(&c, Traido::Icono(crate::imagenes::para_icono(&foto_prueba())));
+    h.run_steps(8);
+    captura(&mut h, "icono-propio");
+    let suyo = guardado(d.path()).aspecto.icono;
+    assert!(suyo.ends_with(".png") && d.path().join(&suyo).is_file());
+    assert!(h.state().paquete().aspecto.icono.is_empty(), "no viaja");
+    toca(&mut h, "Volver a IDK");
+    assert!(guardado(d.path()).aspecto.icono.is_empty());
+    h.state_mut().deshace(&c, false);
+    h.run_steps(4);
+    assert_eq!(guardado(d.path()).aspecto.icono, suyo);
+    // Uno que no se puede leer deja el que había.
+    h.state_mut().recibe_traido(&c, Traido::Icono(Err("tiene que ser una imagen".into())));
+    assert_eq!(h.state().aj.aspecto.icono, suyo);
 }
 
 #[test]

@@ -327,6 +327,12 @@ impl Ventana {
                 t if t != Tipo::Texto && m.extra != Extra::Nada => match &m.extra {
                     Extra::Lugar(l) => si(Accion::Enlace(l.enlace())),
                     Extra::Html => si(Accion::Html),
+                    Extra::Rico(r) if r.pagina.is_some() => si(Accion::Html),
+                    Extra::Rico(_) if m.extra.hojas().len() == 1 => si(Accion::VerHoja(0)),
+                    Extra::Rico(_) => {
+                        let mut e = crate::formato::enlaces(&m.texto);
+                        if e.len() == 1 { e.pop().map(|e| Accion::Enlace(e.1)) } else { None }
+                    }
                     Extra::UnaVez { .. } => si(Accion::AbrirUnaVez),
                     _ => None,
                 },
@@ -368,7 +374,7 @@ impl Ventana {
             self.comunidad = None;
         }
         // Estos se ven mejor con el panel abierto.
-        if !matches!(c, Cosa::Aspecto | Cosa::Tema | Cosa::Agrandar | Cosa::Achicar | Cosa::TamNormal | Cosa::Exportar | Cosa::Importar | Cosa::Temas | Cosa::DePantalla | Cosa::FondoChat | Cosa::Personaje | Cosa::Musica) {
+        if !matches!(c, Cosa::Aspecto | Cosa::Tema | Cosa::Agrandar | Cosa::Achicar | Cosa::TamNormal | Cosa::Exportar | Cosa::Importar | Cosa::Temas | Cosa::DePantalla | Cosa::FondoChat | Cosa::Personaje | Cosa::Icono | Cosa::Musica) {
             self.cierra_gusto();
         }
         if c.grupo() == Grupo::Mensaje {
@@ -426,6 +432,7 @@ impl Ventana {
             }
             Cosa::Temas => self.abre_gusto(),
             Cosa::Personaje => self.abre_gusto_en(Seccion::Bienvenida, false),
+            Cosa::Icono => self.abre_gusto_en(Seccion::Mas, false),
             Cosa::Galeria => {
                 self.abre_gusto_en(Seccion::Fondos, false);
                 self.abre_galeria(ctx, galeria::Para::Fondo);
@@ -458,6 +465,12 @@ impl Ventana {
                 self.aj.segundo_plano = !self.aj.segundo_plano;
                 self.guarda_ajustes();
                 self.avisa(if self.aj.segundo_plano { "Al cerrar la ventana seguirá recibiendo mensajes" } else { "Al cerrar la ventana se cerrará del todo" });
+            }
+            Cosa::UnaVez => {
+                self.aj.una_vez = !self.aj.una_vez;
+                self.guarda_ajustes();
+                self.motor.manda(Orden::ComoAndroid(self.aj.una_vez));
+                self.avisa(if self.aj.una_vez { "Lo de una sola vista que llegue desde ahora se abre aquí" } else { "Lo de una sola vista se verá solo en tu teléfono" });
             }
             Cosa::InicioSolo => {
                 let si = !crate::instancia::inicia_solo().unwrap_or(false);
@@ -686,6 +699,7 @@ impl Ventana {
                         Cosa::Callar => sino(self.aj.callado().is_some()),
                         Cosa::SegundoPlano if !crate::fondo::SE_PUEDE => continue,
                         Cosa::SegundoPlano => sino(self.aj.segundo_plano),
+                        Cosa::UnaVez => sino(self.aj.una_vez),
                         Cosa::InicioSolo => match crate::instancia::inicia_solo() {
                             None => continue,
                             Some(x) => sino(x),
