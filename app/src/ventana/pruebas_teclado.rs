@@ -2399,11 +2399,12 @@ fn los_comandos_con_punto_los_hace_la_ventana() {
     manda(&mut h, ".demote");
     hasta(&mut h, "deja de administrar", |v| admin(v) == Some(false));
     // Aunque aquí se crea que ya administra, se pide igual.
-    h.state_mut().grupos.get_mut(GRUPO).unwrap().gente.iter_mut().find(|p| p.jid == m.autor).unwrap().admin = true;
+    // El nombre de mentira solo se va cuando el motor contesta.
+    let p = h.state_mut().grupos.get_mut(GRUPO).unwrap().gente.iter_mut().find(|p| p.jid == m.autor).unwrap();
+    (p.admin, p.nombre) = (true, "sin contestar".into());
     h.state_mut().cita = Some(m.clone());
     manda(&mut h, ".promote");
-    h.state_mut().grupos.get_mut(GRUPO).unwrap().gente.iter_mut().find(|p| p.jid == m.autor).unwrap().admin = false;
-    hasta(&mut h, "vuelve a administrar", |v| admin(v) == Some(true));
+    hasta(&mut h, "vuelve a administrar", |v| admin(v) == Some(true) && v.grupos[GRUPO].gente.iter().all(|p| p.nombre != "sin contestar"));
     h.state_mut().cita = Some(m.clone());
     manda(&mut h, ".kick");
     assert!(h.state().pregunta.as_ref().is_some_and(|p| p.titulo.contains("Sacar")), "sacar siempre pregunta");
