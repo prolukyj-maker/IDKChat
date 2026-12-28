@@ -2302,8 +2302,17 @@ fn todo_entra_suave_y_luego_se_queda_quieto() {
     let quieta = |h: &mut Banco, que: &str| {
         // Medio segundo basta para que todo termine.
         h.run_steps(12);
-        h.step();
-        let pide = h.output().viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
+        // Un aviso suelto del motor también pide un cuadro, y puede caer justo
+        // aquí. Lo que se anima sin parar no se calma por más que se espere.
+        let mut pide = Duration::ZERO;
+        for _ in 0..30 {
+            h.step();
+            pide = h.output().viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
+            if pide > Duration::from_millis(50) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(pide > Duration::from_millis(50), "sigue dibujando sin motivo: {que}, {pide:?}, {:?}", h.ctx.repaint_causes());
         assert_eq!(crate::suave::cuantas_se_van(&h.ctx), 0, "{que}");
     };
