@@ -31,6 +31,10 @@ async fn corre(prog: &str, args: &[&str], ruta: Option<&Path>, despues: &[&str],
 /// direcciones de internet.
 pub(crate) const SEGURO: [&str; 2] = ["-protocol_whitelist", "file,pipe"];
 
+/// Lo que se le pregunta a ffprobe para `lee_ficha`. El giro va con el nombre
+/// largo: `stream_side_data` no existe en FFmpeg 4.4 y ahí fallaba todo.
+pub(crate) const MEDIDAS: &str = "stream=codec_type,width,height:stream_side_data_list:format=duration";
+
 #[derive(Default, Debug, PartialEq)]
 pub struct Ficha {
     pub ancho: u32,
@@ -41,7 +45,7 @@ pub struct Ficha {
 pub async fn ficha(ruta: &Path) -> Option<Ficha> {
     let s = corre(
         "ffprobe",
-        &["-v", "error", SEGURO[0], SEGURO[1], "-show_entries", "stream=codec_type,width,height:stream_side_data=rotation:format=duration", "-of", "json", "-i"],
+        &["-v", "error", SEGURO[0], SEGURO[1], "-show_entries", MEDIDAS, "-of", "json", "-i"],
         Some(ruta),
         &[],
         10,

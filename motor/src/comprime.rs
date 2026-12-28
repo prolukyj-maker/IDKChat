@@ -1,7 +1,7 @@
 //! Achicar lo que pesa demasiado para enviarse. Lo pide la persona con un
 //! botón, va por su cuenta en otro hilo y se puede cancelar.
 
-use crate::externo::{SEGURO, lee_ficha};
+use crate::externo::{MEDIDAS, SEGURO, lee_ficha};
 use crate::{Emisor, Evento, TOPE_ARCHIVO};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -134,7 +134,7 @@ fn reserva(dir: &Path, ruta: &Path, ext: &str) -> Result<PathBuf, String> {
 
 fn comprime(ruta: &Path, dir: &Path, tope: u64, corte: &Mutex<Corte>, avance: &dyn Fn(u32)) -> Result<PathBuf, String> {
     let s = programa("ffprobe")
-        .args(["-v", "error", SEGURO[0], SEGURO[1], "-show_entries", "stream=codec_type,width,height:stream_side_data=rotation:format=duration", "-of", "json", "-i"])
+        .args(["-v", "error", SEGURO[0], SEGURO[1], "-show_entries", MEDIDAS, "-of", "json", "-i"])
         .arg(ruta)
         .output()
         .map_err(|_| "Para comprimir instala ffmpeg".to_owned())?;
