@@ -863,6 +863,9 @@ fn las_imagenes_de_meta_se_ven_en_el_chat() {
 
 #[test]
 fn los_videos_de_meta_se_ven_en_el_chat() {
+    if !crate::sonido::hay("ffmpeg") {
+        return; // Sin ffmpeg la demostración no trae videos.
+    }
     for modo in [Modo::Tinta, Modo::Papel] {
         let mut h = abre([1080.0, 860.0], modo);
         con_chat(&mut h, RAROS);
