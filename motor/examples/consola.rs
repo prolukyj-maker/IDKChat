@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 fn main() {
     let mut a = std::env::args().skip(1);
     let carpeta = a.next().expect("falta la carpeta");
-    let m = Motor::iniciar(carpeta.into()).unwrap();
+    let m = Motor::iniciar(carpeta.into(), false).unwrap();
     if let Some(n) = a.next() {
         m.manda(Orden::PedirCodigo(n));
     }

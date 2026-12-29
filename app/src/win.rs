@@ -8,6 +8,7 @@ use crate::ajustes::Ajustes;
 use crate::bandeja::{con_punto, sin_leer};
 use crate::fondo::{Buzon, Recado};
 use idkchat_motor::Chat;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
@@ -48,6 +49,8 @@ struct Estado {
     sin_leer: u32,
     avisar: bool,
     callado: String,
+    /// Qué dibujo toca.
+    vez: u64,
 }
 
 pub struct Bandeja {
@@ -58,8 +61,8 @@ pub struct Bandeja {
 struct Hilo {
     buzon: Buzon,
     estado: Arc<Mutex<Estado>>,
-    /// Limpio y con el punto.
-    iconos: [HICON; 2],
+    /// Limpio y con el punto, y de qué dibujo salieron.
+    iconos: Cell<([HICON; 2], u64)>,
     /// Lo manda el escritorio cuando se reinicia y pierde los iconos.
     renace: u32,
 }
@@ -69,7 +72,7 @@ thread_local! {
 
 impl Bandeja {
     pub fn ninguna() -> Self {
-        Bandeja { ventana: Default::default(), estado: Arc::new(Mutex::new(Estado { sin_leer: 0, avisar: true, callado: String::new() })) }
+        Bandeja { ventana: Default::default(), estado: Arc::new(Mutex::new(Estado { sin_leer: 0, avisar: true, callado: String::new(), vez: crate::icono::vez() })) }
     }
     pub fn nueva(buzon: Buzon) -> Self {
         let b = Bandeja::ninguna();
@@ -86,7 +89,7 @@ impl Bandeja {
         b
     }
     pub fn pon(&mut self, chats: &[Chat], aj: &Ajustes) {
-        let ya = Estado { sin_leer: sin_leer(chats), avisar: aj.avisar, callado: aj.callado().unwrap_or_default() };
+        let ya = Estado { sin_leer: sin_leer(chats), avisar: aj.avisar, callado: aj.callado().unwrap_or_default(), vez: crate::icono::vez() };
         {
             let mut e = self.estado.lock().unwrap_or_else(|e| e.into_inner());
             if *e == ya {
@@ -121,7 +124,8 @@ fn atiende(buzon: Buzon, estado: Arc<Mutex<Estado>>, ventana: &AtomicIsize) -> w
         let yo = GetModuleHandleW(None)?.into();
         let clase = WNDCLASSW { lpfnWndProc: Some(oye), hInstance: yo, lpszClassName: CLASE, ..Default::default() };
         RegisterClassW(&clase);
-        let h = Hilo { buzon, estado, iconos: [icono(false)?, icono(true)?], renace: RegisterWindowMessageW(w!("TaskbarCreated")) };
+        let vez = crate::icono::vez();
+        let h = Hilo { buzon, estado, iconos: Cell::new(([icono(false)?, icono(true)?], vez)), renace: RegisterWindowMessageW(w!("TaskbarCreated")) };
         HILO.with(|c| _ = c.set(Rc::new(h)));
         // Normal y sin mostrar: las que son «solo de mensajes» no se enteran de
         // que el escritorio se reinició ni de que se cierra la sesión.
@@ -193,10 +197,19 @@ fn datos(v: HWND) -> NOTIFYICONDATAW {
 fn pinta(v: HWND) {
     let Some(h) = HILO.with(|c| c.get().cloned()) else { return };
     let n = h.estado.lock().unwrap_or_else(|e| e.into_inner()).sin_leer;
+    let vez = crate::icono::vez();
+    let (viejos, de) = h.iconos.get();
+    let mut sobran = None;
+    if vez != de
+        && let (Ok(a), Ok(b)) = (icono(false), icono(true))
+    {
+        h.iconos.set(([a, b], vez));
+        sobran = Some(viejos);
+    }
     let mut d = datos(v);
     d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     d.uCallbackMessage = TOCA;
-    d.hIcon = h.iconos[usize::from(n > 0)];
+    d.hIcon = h.iconos.get().0[usize::from(n > 0)];
     let dice = match n {
         0 => "IDKChat: todo leído".to_owned(),
         1 => "IDKChat: 1 mensaje sin leer".into(),
@@ -213,6 +226,10 @@ fn pinta(v: HWND) {
         // Si no estaba, o el escritorio se reinició, se vuelve a poner.
         if !Shell_NotifyIconW(NIM_MODIFY, &d).as_bool() && Shell_NotifyIconW(NIM_ADD, &d).as_bool() {
             _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
+        }
+        // Ya nadie los usa.
+        for i in sobran.into_iter().flatten() {
+            let _ = DestroyIcon(i);
         }
     }
 }

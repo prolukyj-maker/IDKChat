@@ -7,6 +7,9 @@ use crate::historial::{Historial, Marca, Nuevo, Origen};
 use crate::*;
 use std::collections::VecDeque;
 
+/// Lo que contesta la Meta AI de mentira.
+const DICE_META: &str = "Soy la Meta AI de la demostración";
+
 const YO: &str = "570000000000@s.whatsapp.net";
 const STICKER: &[u8] = include_bytes!("../recursos/demo.webp");
 
@@ -158,6 +161,7 @@ impl Demo {
         self.texto(&m, None, d + 60, "Siii, anoche. El final me dejó pensando un buen rato, no esperaba que la hermana fuera la que escribía las cartas");
         self.texto(&m, Some(&m), d + 120, "SABÍA que te iba a gustar");
         self.archivo(&m, Some(&m), d + 125, Tipo::Sticker, "s.webp", STICKER, Medio { mime: "image/webp".into(), ancho: 256, alto: 256, animado: true, ..Default::default() }, "");
+        self.archivo(&m, None, d + 180, Tipo::Sticker, "bola.was", &crate::was::de_muestra(), Medio { mime: crate::was::MIME.into(), ancho: 512, alto: 512, animado: true, ..Default::default() }, "");
         let h = ya - 700;
         let q = self.texto(&m, Some(&m), h, "¿Vamos hoy al mirador? Dicen que hay luna llena");
         self.archivo(&m, Some(&m), h + 8, Tipo::Imagen, "mirador.jpg", &Self::paisaje(900, 1200), Medio { mime: "image/jpeg".into(), ancho: 900, alto: 1200, ..Default::default() }, "");
@@ -182,6 +186,7 @@ impl Demo {
         self.especiales(ya);
         self.con_estados(ya);
         let _ = self.h.usa_sticker(&self.dir.join("s.webp"), 1);
+        let _ = self.h.usa_sticker(&self.dir.join("bola.was"), 1);
         let _ = self.h.marca(&m, Marca::Fijado, true);
         let _ = self.h.pon_sin_leer(&persona(2), 1);
         let _ = self.h.silencia(&persona(8), Silencio::Siempre);
@@ -292,6 +297,25 @@ impl Demo {
         pon(self, false, Tipo::Contacto, "Nico, el del domicilio, Oficina", Extra::Personas(vec![Tarjeta { nombre: "Nico, el del domicilio".into(), telefonos: vec![tel("+57 300 000 0016", "573000000016")] }, Tarjeta { nombre: "Oficina".into(), telefonos: vec![tel("601 555 0101", "")] }]), &[], vec![]);
         let html = include_str!("../recursos/rich.html");
         pon(self, false, Tipo::Interactivo, "Calculadora de propina\nCuenta\nPropina\nTotal", Extra::Html, html.as_bytes(), vec![]);
+        // Como los de idkbot: uno con tabla y código, y un juego en su hoja.
+        let fila = |c: [&str; 3]| (false, c.map(String::from).to_vec());
+        let bloques = vec![
+            Bloque::Titulo(1, "✦ IDKBOT".into()),
+            Bloque::Texto("Tu inventario, *Leo*. Usa `.usar pico` o mira _todo_ en https://ejemplo.com/tienda".into()),
+            Bloque::Tabla(vec![(true, vec!["Tipo".into(), "Artículo".into(), "Cantidad / restante".into()]), fila(["🎒 Consumible", "Poción de energía", "x3"]), fila(["🛠️ Herramienta", "Pico de diamante", "128 usos"]), fila(["⏳ Efecto", "🌴 Luna de miel", "2 h 15 min"])]),
+            Bloque::Titulo(3, "Para programar".into()),
+            Bloque::Codigo(vec![(false, "package main\n".into()), (true, "// Rich nativo en WhatsApp".into())]),
+            Bloque::Raya,
+            Bloque::Texto("📢 *Canal oficial:* https://ejemplo.com/canal".into()),
+        ];
+        let texto = bloques.iter().map(Bloque::plano).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+        pon(self, false, Tipo::Interactivo, &texto, Extra::Rico(Rico { bloques, pagina: None }), &[], vec![]);
+        pon(self, false, Tipo::Interactivo, "Listo · 100 %", Extra::Rico(Rico { bloques: vec![Bloque::Estado("Listo · 100 %".into(), false)], pagina: Some("Propinas".into()) }), html.as_bytes(), vec![]);
+        // Como las que hace Meta AI.
+        let bloques = vec![Bloque::Texto("Aquí está tu paisaje:".into()), Bloque::Foto(Box::new(Hoja { ancho: 900, alto: 900, clave: "ab".repeat(32), ..Default::default() }))];
+        pon(self, false, Tipo::Interactivo, "Aquí está tu paisaje:\nImagen", Extra::Rico(Rico { bloques, pagina: None }), &[], vec![]);
+        let bloques = vec![Bloque::Texto("Aquí está animado:".into()), Bloque::Foto(Box::new(Hoja { ancho: 1280, alto: 720, clave: "cd".repeat(32), video: true, segundos: 12, ..Default::default() }))];
+        pon(self, false, Tipo::Interactivo, "Aquí está animado:\nVideo", Extra::Rico(Rico { bloques, pagina: None }), &[], vec![]);
         pon(self, false, Tipo::UnaVez, "", Extra::UnaVez { que: Tipo::Imagen, estado: UnaVez::Telefono }, &[1], vec![]);
         pon(self, false, Tipo::UnaVez, "", Extra::UnaVez { que: Tipo::Video, estado: UnaVez::Telefono }, &[], vec![]);
         // Stickers que responden a un enlace con foto.
@@ -457,7 +481,7 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                     }
                     Orden::Texto { chat, texto, menciones, .. } => {
                         let grupo = chat.ends_with("@g.us");
-                        let quien = if grupo { persona(3) } else { chat.clone() };
+                        let quien = if texto == DICE_META { META.to_owned() } else if grupo { persona(3) } else { chat.clone() };
                         let id = d.pon(chat, Some(&quien), ahora(), Contenido { texto: texto.clone(), nombra: Some(menciones.clone()), ..Default::default() });
                         let _ = d.h.suma_sin_leer(chat);
                         d.mensaje(chat, &id);
@@ -533,6 +557,8 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
             Orden::Texto { chat, texto, cita, mut menciones } => {
                 menciones.extend_from_slice(&a_todos);
                 let cita = cita.and_then(|i| d.h.mensaje(&chat, &i).ok().flatten()).map(|m| Cita { id: m.id, autor: m.autor, texto: if m.texto.is_empty() { m.tipo.resumen().into() } else { m.texto }, dichos: Some(m.nombra.iter().map(Nombrado::escrito).collect()), ..Default::default() });
+                let a_meta = chat == META || menciones.iter().any(|j| j == META) || cita.as_ref().is_some_and(|c| c.autor == META);
+                let responde = if a_meta { DICE_META } else { "Esto es una demostración: nadie lo va a leer, pero se ve bonito" };
                 d.n += 1;
                 let id = format!("DEMO{:06}", d.n);
                 let _ = d.h.guarda(&Nuevo { chat: chat.clone(), id: id.clone(), autor: YO.into(), mio: true, hora: ahora(), entrega: Entrega::Pendiente, contenido: Contenido { texto, cita, nombra: Some(menciones), a_todos: !a_todos.is_empty(), ..Default::default() } });
@@ -543,7 +569,7 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                     (900, Orden::Leido { chat: chat.clone() }),
                     (1000, Orden::Escribiendo { chat: chat.clone(), si: true }),
                     (2400, Orden::Escribiendo { chat: chat.clone(), si: false }),
-                    (2410, Orden::Texto { chat, texto: "Esto es una demostración: nadie lo va a leer, pero se ve bonito".into(), cita: None, menciones: vec![] }),
+                    (2410, Orden::Texto { chat, texto: responde.into(), cita: None, menciones: vec![] }),
                 ] {
                     luego.push_back((en(ms), o));
                 }
@@ -749,10 +775,14 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
             }
             Orden::FotoHoja { chat, id, hoja } => {
                 let Some(m) = d.h.mensaje(&chat, &id).ok().flatten() else { continue };
-                let Extra::Botones(b) = &m.extra else { continue };
-                let Some(j) = b.hojas.get(hoja).filter(|j| !j.clave.is_empty()) else { continue };
+                let v = m.extra.hojas();
+                let Some(j) = v.get(hoja).filter(|j| !j.clave.is_empty()) else { continue };
                 let _ = crate::crear_privada(&d.h.hojas);
-                let _ = std::fs::write(d.h.foto_hoja(&j.clave), Demo::paisaje(j.ancho, j.alto));
+                let a = d.h.archivo_hoja(j);
+                let _ = std::fs::write(a.with_extension("jpg"), Demo::paisaje(j.ancho, j.alto));
+                if j.video {
+                    let _ = std::fs::copy(d.dir.join("c.mp4"), a);
+                }
                 if let Ok(Some(m)) = d.h.mensaje(&chat, &id) {
                     tx.manda(Evento::Mensaje(Box::new(m)));
                 }
@@ -813,6 +843,11 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                     tx.manda(Evento::Foto { jid: jid.clone(), archivo: archivo.clone() });
                     tx.manda(Evento::FotoGrande { jid, archivo });
                 }
+            }
+            // Aquí no hay a dónde conectarse: solo se ve el ir y venir.
+            Orden::ComoAndroid(_) => {
+                tx.manda(Evento::Conexion(Conexion::Conectando));
+                tx.manda(Evento::Conexion(Conexion::Conectado));
             }
             _ => {}
         }

@@ -36,13 +36,14 @@ pub(super) enum Bloque {
     Personaje,
     Saludo,
     Musica,
+    Icono,
     Mas,
     Fabrica,
 }
 /// Lo que casi nadie necesita viene plegado, con su título a la vista.
 const PLEGADOS: [Bloque; 3] = [Bloque::Colores, Bloque::Tuyo, Bloque::Imagen];
 /// Dónde va cada cosa, su título y con qué otras palabras se la busca.
-const BLOQUES: [(Bloque, Seccion, &str, &str); 15] = [
+const BLOQUES: [(Bloque, Seccion, &str, &str); 16] = [
     (Bloque::Temas, Seccion::Tema, "Elige un tema", "nuevo crear guardar temas listos tus temas colores tinta papel oscuro claro noche modo muestras periodico cianotipo riso pizarra brasa lluvia sakura"),
     (Bloque::Colores, Seccion::Tema, "Cambiar los colores", "editar guardar nombre colores a mano fondo panel letra resalte hexadecimal propio"),
     (Bloque::Tuyo, Seccion::Tema, "Cambiarle el nombre o borrarlo", "renombrar nombre propio borrar quitar mi tema tus temas"),
@@ -54,8 +55,9 @@ const BLOQUES: [(Bloque, Seccion, &str, &str); 15] = [
     (Bloque::Densidad, Seccion::Mensajes, "Espacio entre mensajes", "densidad aire compacta normal amplia"),
     (Bloque::Globos, Seccion::Mensajes, "Forma de los globos", "esquinas manga redondos rectos mensajes"),
     (Bloque::Personaje, Seccion::Bienvenida, "Quién te recibe", "personaje idk gif imagen figura dibujo muñeco tamaño bienvenida"),
-    (Bloque::Saludo, Seccion::Bienvenida, "Lo que dice", "texto frase titulo bienvenida elige un chat saludo"),
+    (Bloque::Saludo, Seccion::Bienvenida, "Lo que dice", "texto frase titulo bienvenida elige un chat saludo quitar esconder ocultar sin"),
     (Bloque::Musica, Seccion::Musica, "Música de fondo", "cancion audio sonido volumen mp3 ambiente"),
+    (Bloque::Icono, Seccion::Mas, "Icono de la app", "logo imagen foto idk bandeja reloj menu avisos cambiar programa"),
     (Bloque::Mas, Seccion::Mas, "Llevarlo a otro equipo", "atajos exportar importar archivo copia"),
     (Bloque::Fabrica, Seccion::Mas, "Otros", "atajos teclado como venia fabrica restaurar empezar de nuevo"),
 ];
@@ -88,7 +90,7 @@ struct Estado {
 }
 impl Estado {
     fn fotos(&self) -> impl Iterator<Item = String> {
-        [Some(self.aspecto.foto.clone()), Some(self.aspecto.figura.clone())].into_iter().flatten().filter(|f| !f.is_empty()).chain(self.chats.iter().flat_map(|c| DelChat::lee(c.1.as_deref()).fotos().cloned().collect::<Vec<_>>()))
+        [&self.aspecto.foto, &self.aspecto.figura, &self.aspecto.icono].into_iter().cloned().filter(|f| !f.is_empty()).chain(self.chats.iter().flat_map(|c| DelChat::lee(c.1.as_deref()).fotos().cloned().collect::<Vec<_>>()))
     }
 }
 const PASOS: usize = 100;
@@ -214,6 +216,10 @@ impl Ventana {
     pub(super) fn viste(&mut self, ctx: &egui::Context) {
         tema::aplica(ctx, self.pal());
         ctx.set_zoom_factor(self.aj.aspecto.escala());
+        if crate::icono::usa(self.aj.carpeta.as_deref(), &self.aj.aspecto.icono) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(crate::icono::para_ventana()))));
+            self.bandeja.pon(&self.chats, &self.aj);
+        }
         self.charla.filas.iter_mut().for_each(Fila::cambia);
         // Lo que se estaba leyendo sigue a la vista.
         if self.charla.abajo {
@@ -348,7 +354,7 @@ impl Ventana {
         let Some(dir) = self.aj.carpeta.as_ref().filter(|_| !self.chats.is_empty()) else { return };
         for f in v {
             let suya = |c: &Chat| DelChat::lee(c.fondo.as_deref()).fotos().any(|x| *x == f);
-            if self.aj.aspecto.foto != f && self.aj.aspecto.figura != f && !self.chats.iter().any(suya) {
+            if self.aj.aspecto.foto != f && self.aj.aspecto.figura != f && self.aj.aspecto.icono != f && !self.chats.iter().any(suya) {
                 let _ = std::fs::remove_file(dir.join(f));
             }
         }
@@ -500,6 +506,9 @@ impl Ventana {
     fn pide_cancion(&mut self, ctx: &egui::Context) {
         self.trae(ctx, |d| d.set_title("Canción de fondo").add_filter("Música", &["mp3", "ogg", "opus", "m4a", "aac", "flac", "wav", "wma", "mp4", "webm"]).pick_file().map_or(Traido::Nada, Traido::Cancion));
     }
+    fn pide_icono(&mut self, ctx: &egui::Context) {
+        self.trae(ctx, |d| d.set_title("Icono de la app").add_filter("Imágenes", &["png", "jpg", "jpeg", "webp", "gif"]).pick_file().map_or(Traido::Nada, |r| Traido::Icono(aspecto::lee_icono(&r))));
+    }
     fn pide_letra(&mut self, ctx: &egui::Context) {
         self.trae(ctx, |mut d| {
             let sistema = std::path::Path::new("/usr/share/fonts");
@@ -523,7 +532,7 @@ impl Ventana {
         });
     }
     pub(super) fn paquete(&self) -> Paquete {
-        let aspecto = Aspecto { foto: FOTO.into(), figura: String::new(), ..self.aj.aspecto.clone() };
+        let aspecto = Aspecto { foto: FOTO.into(), figura: String::new(), icono: String::new(), ..self.aj.aspecto.clone() };
         let lee = |si: bool, f: &str| {
             let r = self.foto_fondo(f).filter(|_| si)?;
             std::fs::metadata(&r).ok().filter(|m| m.is_file() && m.len() <= TOPE_VIAJE)?;
@@ -581,6 +590,10 @@ impl Ventana {
             }),
             Traido::Figura(r) => r.and_then(|d| self.pon_foto(&d)).map(|figura| {
                 (self.aj.aspecto.personaje, self.aj.aspecto.figura) = (Personaje::Propio, figura);
+                String::new()
+            }),
+            Traido::Icono(r) => r.and_then(|d| self.pon_foto(&d)).map(|icono| {
+                self.aj.aspecto.icono = icono;
                 String::new()
             }),
             Traido::Franja(jid, r) => r.and_then(|d| self.pon_foto(&d)).map(|foto| {
@@ -704,6 +717,7 @@ impl Ventana {
             }
             self.quita_letra(ctx);
         }
+        a.icono.clone_from(&self.aj.aspecto.icono);
         self.aj.aspecto = a;
         self.aj.modo = p.modo;
         self.aj.atajos = Atajos::de(&p.atajos);
@@ -793,7 +807,7 @@ impl Ventana {
             }
             if g.de_fabrica {
                 ui.label("¿Dejar todo como venía?");
-                ui.label(egui::RichText::new("Se quitan tus colores, tu letra, tu fondo y tu personaje. Se quedan los temas que guardaste, el fondo y la imagen de cada chat, la música y los atajos. Se puede deshacer mientras no cierres este panel.").color(pal.tenue));
+                ui.label(egui::RichText::new("Se quitan tus colores, tu letra, tu fondo, tu personaje y tu icono. Se quedan los temas que guardaste, el fondo y la imagen de cada chat, la música y los atajos. Se puede deshacer mientras no cierres este panel.").color(pal.tenue));
                 ui.add_space(8.0);
                 match botones(ui, "Dejar como venía") {
                     (true, _) => {
@@ -901,6 +915,7 @@ impl Ventana {
             Pide::Letra => return self.pide_letra(ctx),
             Pide::Galeria(p) => return self.abre_galeria(ctx, p),
             Pide::Cancion => return self.pide_cancion(ctx),
+            Pide::Icono => return self.pide_icono(ctx),
             Pide::DeImagen => return self.pide_colores(ctx),
             Pide::DePantalla => return self.colores_de_pantalla(ctx),
             Pide::DeFoto => {
@@ -1279,6 +1294,18 @@ impl Ventana {
                 ui.label(suave("Una imagen, un GIF o un video corto. Sale cuando no hay un chat abierto; al vincular y con la ventana bloqueada sigue IDK."));
             }
             Bloque::Saludo => {
+                let ya = self.aj.aspecto.con_saludo;
+                ui.horizontal_wrapped(|ui| {
+                    for (t, si) in [("Con texto", true), ("Sin texto", false)] {
+                        if opcion(ui, pal, ya == si, t).clicked() {
+                            self.aj.aspecto.con_saludo = si;
+                        }
+                    }
+                });
+                if !ya {
+                    ui.label(suave("No dice nada. Lo que hayas escrito se guarda."));
+                    return;
+                }
                 for (i, t) in SALUDO.into_iter().enumerate() {
                     let e = a_mano(ui.add(egui::TextEdit::singleline(&mut self.aj.aspecto.saludo[i]).hint_text(suave(t)).char_limit(TOPE_SALUDO).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 5))));
                     g.teclea |= e.has_focus();
@@ -1287,6 +1314,31 @@ impl Ventana {
                 ui.label(suave("En blanco, dice lo de siempre."));
             }
             Bloque::Musica => self.pinta_musica(ui, pal, pide),
+            Bloque::Icono => {
+                let ya = self.aj.aspecto.icono.clone();
+                if self.icono.as_ref().is_none_or(|i| i.0 != ya) {
+                    let i = crate::icono::muestra(self.aj.carpeta.as_deref(), &ya);
+                    self.icono = Some((ya.clone(), ui.ctx().load_texture("icono", i, egui::TextureOptions::LINEAR)));
+                }
+                ui.horizontal(|ui| {
+                    if let Some((_, t)) = &self.icono {
+                        ui.add(egui::Image::new((t.id(), vec2(64.0, 64.0))).alt_text(if ya.is_empty() { "El icono es IDK" } else { "El icono es el tuyo" }));
+                    }
+                    ui.vertical(|ui| {
+                        if boton(ui, if ya.is_empty() { "Elegir una imagen…" } else { "Elegir otra…" }).clicked() {
+                            *pide = Some(Pide::Icono);
+                        }
+                        if !ya.is_empty() && boton(ui, "Volver a IDK").clicked() {
+                            self.aj.aspecto.icono.clear();
+                        }
+                    });
+                });
+                ui.label(suave(if cfg!(windows) {
+                    "Sale en la ventana, junto al reloj y en los avisos. El acceso directo de Windows sigue con IDK."
+                } else {
+                    "Sale junto al reloj, en los avisos y en el menú. El menú puede tardar en enterarse, hasta que vuelvas a iniciar sesión."
+                }));
+            }
             Bloque::Mas => {
                 ui.horizontal_wrapped(|ui| {
                     for (t, p) in [("Exportar…", Pide::Exportar), ("Importar…", Pide::Importar)] {
@@ -1295,7 +1347,7 @@ impl Ventana {
                         }
                     }
                 });
-                ui.label(suave("Un archivo con lo que usas ahora y tus atajos. Lo propio de cada chat, la letra y la música no van."));
+                ui.label(suave("Un archivo con lo que usas ahora y tus atajos. Lo propio de cada chat, la letra, la música y el icono no van."));
             }
             Bloque::Fabrica => {
                 ui.horizontal_wrapped(|ui| {
@@ -1432,6 +1484,7 @@ enum Pide {
     /// Elegir una imagen para eso.
     Galeria(Para),
     Cancion,
+    Icono,
     Atajos,
     Exportar,
     Importar,

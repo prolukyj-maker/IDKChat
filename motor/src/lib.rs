@@ -14,6 +14,7 @@ mod fotos;
 pub mod historial;
 pub mod modelo;
 mod pega;
+pub mod was;
 
 pub use comprime::se_comprime;
 pub use conexion::va_en_album;
@@ -67,13 +68,14 @@ pub struct Motor {
 
 impl Motor {
     /// Arranca con los datos en `carpeta` (se crea si no existe).
-    pub fn iniciar(carpeta: PathBuf) -> std::io::Result<Motor> {
+    /// `android`: como `Orden::ComoAndroid`, desde la primera conexión.
+    pub fn iniciar(carpeta: PathBuf, android: bool) -> std::io::Result<Motor> {
         crear_privada(&carpeta)?;
         let c = carpeta.clone();
         let vistas = carpeta_vistas(&carpeta);
         Ok(Self::con(c, vistas, move |tx, rx| {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("motor").enable_all().build().expect("no se pudo crear el entorno asíncrono");
-            rt.block_on(conexion::corre(carpeta, tx, rx));
+            rt.block_on(conexion::corre(carpeta, android, tx, rx));
             rt.shutdown_timeout(Duration::from_secs(2));
         }))
     }
@@ -177,7 +179,7 @@ pub(crate) fn ahora() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// Por ahora: personas y grupos. Estados, canales y difusiones, más adelante.
+/// Por ahora: personas, grupos y Meta AI. Canales y difusiones, más adelante.
 pub(crate) fn chat_admitido(jid: &str) -> bool {
-    matches!(jid.split_once('@'), Some((u, "s.whatsapp.net" | "lid" | "g.us")) if !u.is_empty() && u != "0")
+    jid == META || matches!(jid.split_once('@'), Some((u, "s.whatsapp.net" | "lid" | "g.us")) if !u.is_empty() && u != "0")
 }

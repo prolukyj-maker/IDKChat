@@ -258,6 +258,8 @@ pub struct Ventana {
     galeria: Option<galeria::Galeria>,
     comodo: comodo::Comodo,
     trayendo: Option<std::sync::mpsc::Receiver<crate::aspecto::Traido>>,
+    /// El icono de la app que se enseña al personalizar, y de cuál es.
+    icono: Option<(String, egui::TextureHandle)>,
     /// El otro dibujo de fondo, solo si se usa.
     rayas: Option<egui::TextureHandle>,
     /// Los GIF y videos de adorno que se están viendo.
@@ -455,6 +457,7 @@ impl Ventana {
             galeria: None,
             comodo: Default::default(),
             trayendo: None,
+            icono: None,
             rayas: None,
             adornos: HashMap::new(),
             sonando: Default::default(),
@@ -989,6 +992,7 @@ impl Ventana {
                 if crate::fondo::SE_PUEDE {
                     pon(ui, &si_no("Seguir al cerrar la ventana", self.aj.segundo_plano), Cosa::SegundoPlano);
                 }
+                pon(ui, &si_no("Abrir lo de una sola vista", self.aj.una_vez), Cosa::UnaVez);
                 pon(ui, "Desvincular este equipo…", Cosa::Desvincular);
             });
             grupo(ui, "Ayuda", &mut |ui| {
@@ -1245,7 +1249,7 @@ impl Ventana {
         self.avatar(ui, pos2(caja.left() + 33.0, caja.center().y), 22.0f32.min(caja.height() / 2.0 - 5.0), &c.jid, &c.nombre, elegido);
         let p = ui.painter();
         let (izq, der) = (caja.left() + 68.0, caja.right() - 11.0);
-        let hora = ui.fonts_mut(|f| f.layout_no_wrap(burbuja::cuando(c.hora, ahora()), tema::normal(11.5), Color32::PLACEHOLDER));
+        let hora = ui.fonts_mut(|f| f.layout_no_wrap(if c.hora > 0 { burbuja::cuando(c.hora, ahora()) } else { String::new() }, tema::normal(11.5), Color32::PLACEHOLDER));
         let resalta = (c.sin_leer > 0 || c.marcado) && !c.silenciado;
         p.galley(pos2(der - hora.size().x, caja.top() + 13.0 + aire), hora.clone(), if resalta { tinta } else { tenue });
         let corta = |t: &str, f, ancho: f32| {
@@ -1342,6 +1346,7 @@ impl Ventana {
         let sub = match self.escribiendo.get(&jid) {
             Some((q, _)) if jid.ends_with("@g.us") => format!("{q} está escribiendo…"),
             Some(_) => "Escribiendo…".into(),
+            None if jid == idkchat_motor::META => "Lo que escribas aquí lo lee Meta".into(),
             None if self.miembros.contains_key(&jid) => self.miembros[&jid].iter().map(|m| m.1.as_str()).collect::<Vec<_>>().join(", "),
             None => jid.strip_suffix("@s.whatsapp.net").map(|n| format!("+{n}")).filter(|n| *n != nombre).unwrap_or_default(),
         };
@@ -1536,17 +1541,15 @@ impl Ventana {
                 let k = (f.m.chat.clone(), f.m.id.clone());
                 // Fotos y stickers se bajan solos al verse; lo demás, al tocarlo.
                 for m in f.album.iter().map(|j| &c.filas[*j].m).chain(f.album.is_empty().then_some(&f.m)) {
-                    let k = (m.chat.clone(), m.id.clone());
-                    let pesa = m.medio.as_ref().map(|m| m.bytes).unwrap_or(0);
-                    if matches!(m.tipo, Tipo::Imagen | Tipo::Sticker | Tipo::Gif | Tipo::Voz) && m.archivo.is_none() && pesa < 16_000_000 && !self.bajando.contains(&k) && !self.fallos.contains_key(&k) {
-                        bajar_solas.push(k);
+                    if self.se_baja_solo(m) {
+                        bajar_solas.push((m.chat.clone(), m.id.clone()));
                     }
                 }
-                // La tarjeta a la vista y la que sigue, una vez cada una.
-                if let Extra::Botones(b) = &f.m.extra
-                    && con_red
-                {
-                    for (n, _) in b.hojas.iter().enumerate().skip(f.hoja).take(2).filter(|h| !h.1.clave.is_empty() && h.1.archivo.is_none()) {
+                // La tarjeta a la vista y la que sigue, una vez cada una. Las
+                // imágenes de un Rich están todas a la vista.
+                if con_red {
+                    let (desde, cuantas) = if matches!(f.m.extra, Extra::Rico(_)) { (0, 8) } else { (f.hoja, 2) };
+                    for (n, _) in f.m.extra.hojas().into_iter().enumerate().skip(desde).take(cuantas).filter(|h| !h.1.clave.is_empty() && h.1.archivo.is_none()) {
                         if self.hojas_pedidas.insert((k.0.clone(), k.1.clone(), n)) {
                             self.motor.manda(Orden::FotoHoja { chat: k.0.clone(), id: k.1.clone(), hoja: n });
                         }
@@ -1757,10 +1760,8 @@ impl Ventana {
                 f.cambia();
             }
             Accion::VerHoja(h) => {
-                if let Extra::Botones(b) = &m.extra
-                    && let Some(r) = b.hojas.get(h).and_then(|h| h.archivo.clone())
-                {
-                    self.ve(r, Some(Tipo::Imagen));
+                if let Some((r, video, s)) = m.extra.hojas().get(h).and_then(|h| Some((h.archivo.clone()?, h.video, h.segundos))) {
+                    if video { self.ve_video(r, s) } else { self.ve(r, Some(Tipo::Imagen)) }
                 }
             }
             Accion::Entrar(boton) => {
@@ -2288,6 +2289,7 @@ impl eframe::App for Ventana {
             self.motor.manda(Orden::Foco(foco));
             if !foco {
                 // Buen momento: nadie espera nada de la ventana.
+                self.imagenes.suelta();
                 crate::libera();
             }
         }

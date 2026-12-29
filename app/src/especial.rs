@@ -3,11 +3,12 @@
 //!
 //! Como el resto del globo, se mide una vez y luego solo se pinta.
 
-use crate::burbuja::{Accion, Contexto, dia_y_hora, pinta_foto};
+use crate::burbuja::{Accion, Contexto, con_formato, dia_y_hora, pinta_foto, renglones};
+use crate::formato;
 use crate::imagenes::Fuente;
 use crate::tema;
 use eframe::egui::{self, Align2, Color32, Galley, Painter, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, text::LayoutJob, vec2};
-use idkchat_motor::especial::{Boton, Botonera, Dato, Encuesta, Extra, Hace, Hoja, UnaVez};
+use idkchat_motor::especial::{Bloque, Boton, Botonera, Dato, Encuesta, Extra, Hace, Hoja, Rico, UnaVez};
 use idkchat_motor::{Mensaje, Tipo};
 use std::sync::Arc;
 
@@ -51,6 +52,15 @@ enum Que {
     /// La vista de un enlace: título y demás, junto a la miniatura.
     Vista { textos: Vec<(Arc<Galley>, bool)>, foto: bool, accion: Option<Accion> },
     Mapa,
+    /// Un texto con formato, y dónde van sus enlaces.
+    Letras(Arc<Galley>, Vec<(Vec<Rect>, String)>),
+    Raya,
+    /// Cada fila con sus celdas, de dónde a dónde va cada columna y dónde
+    /// termina cada fila.
+    Tabla { filas: Vec<(bool, Vec<Arc<Galley>>)>, x: Vec<f32>, y: Vec<f32> },
+    Codigo(Arc<Galley>, String),
+    /// Lo que hace un bot, y si todavía sigue.
+    Estado(Arc<Galley>, bool),
     /// En qué hoja va un carrusel, y cuántas hay.
     Pasa(usize, usize),
 }
@@ -134,7 +144,7 @@ pub fn cuerpo(m: &Mensaje) -> Option<String> {
             let t = [if l.vivo { "Compartía su ubicación en tiempo real. Este es el primer punto." } else { "" }, &l.nombre, &l.direccion].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
             if t.is_empty() { l.punto() } else { t }
         }
-        Extra::Personas(_) => String::new(),
+        Extra::Personas(_) | Extra::Rico(_) => String::new(),
         Extra::UnaVez { que, estado } => match estado {
             _ if m.mio => format!("{} de una sola vista", que_es(*que)),
             UnaVez::Telefono => "Mensaje de una sola vista. WhatsApp solo deja verlo en tu teléfono.".into(),
@@ -143,6 +153,138 @@ pub fn cuerpo(m: &Mensaje) -> Option<String> {
         },
         _ => return None,
     })
+}
+
+/// Las piezas de un mensaje Rich, una debajo de otra. Va tan ancho como haga
+/// falta, sin pasar de `util`.
+fn rico(ui: &Ui, r: &Rico, util: f32, k: f32, mencion: &dyn Fn(&str) -> Option<String>) -> Columna {
+    // Dos pasadas: la primera solo dice cuánto ocupa lo más ancho.
+    let mut ancho = 190.0f32.min(util);
+    for b in &r.bloques {
+        ancho = ancho.max(match b {
+            Bloque::Texto(t) => letras_con(ui, t, k, util, mencion).0.size().x,
+            Bloque::Titulo(n, t) => letras(ui, t, letra_titulo(*n, k), util, 6).size().x,
+            Bloque::Codigo(v) => galera_codigo(ui, v, util - 20.0, k).size().x + 20.0,
+            Bloque::Tabla(f) => columnas(ui, f, util, k, mencion).0.last().copied().unwrap_or(0.0),
+            Bloque::Estado(t, _) => letras(ui, t, tema::fuerte(14.0 * k), util - 26.0, 4).size().x + 26.0,
+            Bloque::Foto(_) => ANCHO.min(util),
+            Bloque::Raya | Bloque::Enlace { .. } => 0.0,
+        });
+    }
+    let w = ancho.ceil().min(util);
+    let mut c = Columna::con(w, k);
+    let mut fotos = 0;
+    for b in &r.bloques {
+        match b {
+            Bloque::Foto(h) => {
+                let (a, b) = if h.ancho > 0 && h.alto > 0 { (h.ancho, h.alto) } else { (1, 1) };
+                let ancho = w.min(ANCHO * 1.3);
+                c.pon((ancho * b as f32 / a as f32).clamp(ancho * 0.4, ancho * 1.4), Que::Foto(fotos, ancho));
+                fotos += 1;
+            }
+            Bloque::Texto(t) => {
+                let (g, enlaces) = letras_con(ui, t, k, w, mencion);
+                c.pon(g.size().y, Que::Letras(g, enlaces));
+            }
+            Bloque::Titulo(n, t) => {
+                let g = letras(ui, t, letra_titulo(*n, k), w, 6);
+                c.pon(g.size().y, Que::Texto(g, false));
+            }
+            Bloque::Raya => c.pon(7.0, Que::Raya),
+            Bloque::Codigo(v) => {
+                let g = galera_codigo(ui, v, w - 20.0, k);
+                c.pon(g.size().y + 16.0, Que::Codigo(g, b.codigo()));
+            }
+            Bloque::Estado(t, sigue) => {
+                let g = letras(ui, t, tema::fuerte(14.0 * k), w - 26.0, 4);
+                c.pon(g.size().y.max(20.0), Que::Estado(g, *sigue));
+            }
+            Bloque::Tabla(f) => {
+                let (x, k) = columnas(ui, f, w, k, mencion);
+                let filas: Vec<(bool, Vec<Arc<Galley>>)> = f.iter().map(|(cabeza, v)| (*cabeza, v.iter().enumerate().map(|(i, t)| celda(ui, t, *cabeza, x[i + 1] - x[i] - 2.0 * CELDA, k, mencion)).collect())).collect();
+                let mut y = vec![0.0f32];
+                for f in &filas {
+                    y.push(y[y.len() - 1] + f.1.iter().map(|g| g.size().y).fold(0.0, f32::max) + 10.0);
+                }
+                c.pon(y[y.len() - 1], Que::Tabla { filas, x, y });
+            }
+            Bloque::Enlace { titulo, url } => c.boton(ui, titulo, &sitio(url), Some(Accion::Enlace(url.clone()))),
+        }
+    }
+    if let Some(t) = &r.pagina {
+        c.boton(ui, &abre_pagina(t), "Aislada, en tu navegador", Some(Accion::Html));
+    }
+    c
+}
+fn abre_pagina(t: &str) -> String {
+    if t == "Página" { "Abrir la página".into() } else { format!("Abrir «{t}»") }
+}
+fn letra_titulo(n: u8, k: f32) -> egui::FontId {
+    match n {
+        1 => tema::titulo(20.0 * k),
+        2 => tema::titulo(17.5 * k),
+        _ => tema::fuerte(15.0 * k),
+    }
+}
+fn letras_con(ui: &Ui, t: &str, k: f32, ancho: f32, mencion: &dyn Fn(&str) -> Option<String>) -> (Arc<Galley>, Vec<(Vec<Rect>, String)>) {
+    let x = formato::lee(t, mencion);
+    let g = ui.fonts_mut(|f| f.layout_job(con_formato(&x, k, ancho)));
+    let enlaces = x.enlaces.into_iter().map(|(r, u)| (renglones(&g, &r), u)).collect();
+    (g, enlaces)
+}
+fn galera_codigo(ui: &Ui, v: &[(bool, String)], ancho: f32, k: f32) -> Arc<Galley> {
+    let mut j = LayoutJob::default();
+    j.wrap.max_width = ancho;
+    for (tenue, t) in v {
+        // Los comentarios, en cursiva: aquí no hay más colores.
+        j.append(t, 0.0, egui::TextFormat { font_id: egui::FontId::monospace(12.5 * k), color: Color32::PLACEHOLDER, italics: *tenue, ..Default::default() });
+    }
+    ui.fonts_mut(|x| x.layout_job(j))
+}
+/// Lo que queda libre a cada lado de una celda.
+const CELDA: f32 = 8.0;
+fn celda(ui: &Ui, t: &str, cabeza: bool, ancho: f32, k: f32, mencion: &dyn Fn(&str) -> Option<String>) -> Arc<Galley> {
+    let mut x = formato::lee(t, mencion);
+    if cabeza {
+        x.tramos.iter_mut().for_each(|t| t.1 |= formato::NEGRITA);
+    }
+    // Para tocar un enlace está el menú.
+    x.enlaces.clear();
+    ui.fonts_mut(|f| f.layout_job(con_formato(&x, k * 0.9, ancho)))
+}
+/// Dónde empieza cada columna, y al final lo que mide la tabla. Si no caben,
+/// cada una parte de su palabra más larga y se reparten lo que sobra. Con ellas
+/// va el tamaño de la letra: se achica un poco antes que partir palabras.
+fn columnas(ui: &Ui, f: &[(bool, Vec<String>)], util: f32, k: f32, mencion: &dyn Fn(&str) -> Option<String>) -> (Vec<f32>, f32) {
+    let tope = k * 0.8;
+    let mut k = k;
+    let n = f.iter().map(|f| f.1.len()).max().unwrap_or(0);
+    let (mut w, min, pide, minimo) = loop {
+        let (mut w, mut min) = (vec![0.0f32; n], vec![0.0f32; n]);
+        for (cabeza, v) in f {
+            for (i, t) in v.iter().enumerate() {
+                let mide = |t: &str| celda(ui, t, *cabeza, f32::INFINITY, k, mencion).size().x.ceil() + 1.0 + 2.0 * CELDA;
+                w[i] = w[i].max(mide(t));
+                min[i] = t.split_whitespace().map(mide).fold(min[i], f32::max);
+            }
+        }
+        let (pide, minimo) = (w.iter().sum::<f32>(), min.iter().sum::<f32>());
+        if minimo <= util || k <= tope {
+            break (w, min, pide, minimo);
+        }
+        k = (k * 0.93).max(tope);
+    };
+    if pide > util {
+        for (w, m) in w.iter_mut().zip(&min) {
+            // Ni así caben: se encogen todas igual.
+            *w = if minimo >= util { m * util / minimo } else { m + (*w - m) * (util - minimo) / (pide - minimo) };
+        }
+    }
+    let mut x = vec![0.0];
+    for w in w {
+        x.push(x[x.len() - 1] + w);
+    }
+    (x, k)
 }
 
 fn accion_boton(b: &Boton, m: &Mensaje, hoja: usize, boton: usize) -> Option<Accion> {
@@ -173,7 +315,7 @@ fn nota_boton(b: &Boton) -> String {
 
 /// `texto`: ancho del texto del mensaje, para que todo quede parejo.
 /// `nombre`: cómo se llama alguien, para saber quién votó.
-pub fn mide(ui: &Ui, m: &Mensaje, util: f32, texto: f32, hoja: usize, k: f32, nombre: &dyn Fn(&str) -> String) -> Partes {
+pub fn mide(ui: &Ui, m: &Mensaje, util: f32, texto: f32, hoja: usize, k: f32, nombre: &dyn Fn(&str) -> String, mencion: &dyn Fn(&str) -> Option<String>) -> Partes {
     let w = ANCHO.max(texto).min(util);
     let mut p = Partes::default();
     match &m.extra {
@@ -261,6 +403,7 @@ pub fn mide(ui: &Ui, m: &Mensaje, util: f32, texto: f32, hoja: usize, k: f32, no
             c.boton(ui, "Abrir la página", "Aislada, en tu navegador", Some(Accion::Html));
             p.abajo = Some(c);
         }
+        Extra::Rico(r) => p.abajo = Some(rico(ui, r, util, k, mencion)),
         Extra::UnaVez { estado: UnaVez::Aqui, .. } if !m.mio => {
             let mut c = Columna::con(w, k);
             c.boton(ui, "Abrir", "Solo una vez", Some(Accion::AbrirUnaVez));
@@ -457,6 +600,27 @@ pub fn opciones(m: &Mensaje) -> Vec<(String, Accion)> {
             }
         }
         Extra::Html => v.push(("Abrir la página, aislada".into(), Accion::Html)),
+        Extra::Rico(r) => {
+            if let Some(t) = &r.pagina {
+                v.push((abre_pagina(t), Accion::Html));
+            }
+            for b in &r.bloques {
+                match b {
+                    Bloque::Enlace { titulo, url } => v.push((format!("{titulo} ({})", sitio(url)), Accion::Enlace(url.clone()))),
+                    Bloque::Codigo(_) => v.push(("Copiar el código".into(), Accion::Copiar(b.codigo()))),
+                    _ => {}
+                }
+            }
+            let hojas = m.extra.hojas();
+            for (i, a) in hojas.iter().enumerate().filter_map(|(i, h)| Some((i, h.archivo.clone()?))) {
+                let que = if hojas[i].video { "el video" } else { "la imagen" };
+                let cual = if hojas.len() > 1 { format!("{que} {}", i + 1) } else { que.into() };
+                v.push((format!("Ver {cual}"), Accion::VerHoja(i)));
+                if !hojas[i].video {
+                    v.push((format!("Copiar {cual}"), Accion::CopiarImagen(a)));
+                }
+            }
+        }
         Extra::UnaVez { estado: UnaVez::Aqui, .. } if !m.mio => v.push(("Abrir, solo una vez".into(), Accion::AbrirUnaVez)),
         _ => {}
     }
@@ -481,6 +645,60 @@ impl Columna {
             match q {
                 Que::Texto(g, tenue) => {
                     p.galley(r.min, g.clone(), if *tenue { suave } else { tinta });
+                }
+                Que::Letras(g, enlaces) => {
+                    p.galley(r.min, g.clone(), tinta);
+                    for (n, (donde, u)) in enlaces.iter().enumerate() {
+                        for (j, d) in donde.iter().enumerate() {
+                            if toca(d.translate(r.min.to_vec2()), n * 100 + j, true).clicked() {
+                                acc = Some(Accion::Enlace(u.clone()));
+                            }
+                        }
+                    }
+                }
+                Que::Raya => {
+                    p.hline(r.x_range(), r.center().y, Stroke::new(1.0, suave));
+                }
+                Que::Estado(g, sigue) => {
+                    let c = pos2(r.left() + 9.0, r.top() + g.size().y.min(20.0) / 2.0);
+                    if *sigue {
+                        // Quieto: no hace falta redibujar por esto.
+                        for k in 0..3 {
+                            p.circle_filled(c + vec2((k as f32 - 1.0) * 6.0, 0.0), 2.2, tinta.gamma_multiply(1.0 - 0.3 * k as f32));
+                        }
+                    } else {
+                        p.circle_stroke(c, 8.0, Stroke::new(1.5, tinta));
+                        p.add(Shape::line(vec![c + vec2(-3.5, 0.0), c + vec2(-1.0, 3.0), c + vec2(4.0, -3.0)], Stroke::new(1.8, tinta)));
+                    }
+                    p.galley(pos2(r.left() + 26.0, r.top()), g.clone(), tinta);
+                }
+                Que::Codigo(g, t) => {
+                    let x = toca(r, 0, true);
+                    p.rect(r, 4, tinta.gamma_multiply(if x.hovered() { 0.14 } else { 0.08 }), Stroke::new(1.0, tinta.gamma_multiply(0.35)), StrokeKind::Inside);
+                    p.galley(r.min + vec2(10.0, 8.0), g.clone(), tinta);
+                    if x.on_hover_text("Copiar el código").clicked() {
+                        acc = Some(Accion::Copiar(t.clone()));
+                    }
+                }
+                Que::Tabla { filas, x, y } => {
+                    let r = r.with_max_x(r.left() + x.last().copied().unwrap_or(0.0));
+                    let linea = Stroke::new(1.0, tinta.gamma_multiply(0.35));
+                    for (i, (cabeza, v)) in filas.iter().enumerate() {
+                        let (a, b) = (r.top() + y[i], r.top() + y[i + 1]);
+                        if *cabeza {
+                            p.rect_filled(Rect::from_x_y_ranges(r.x_range(), a..=b), 0, tinta.gamma_multiply(0.12));
+                        }
+                        if i > 0 {
+                            p.hline(r.x_range(), a, linea);
+                        }
+                        for (j, g) in v.iter().enumerate() {
+                            p.galley(pos2(r.left() + x[j] + CELDA, a + 5.0), g.clone(), tinta);
+                        }
+                    }
+                    for x in &x[1..x.len() - 1] {
+                        p.vline(r.left() + x, r.y_range(), linea);
+                    }
+                    p.rect_stroke(r, 2, Stroke::new(1.5, tinta), StrokeKind::Inside);
                 }
                 Que::Boton(g, nota, a) => {
                     let x = toca(r, 0, a.is_some());
@@ -524,16 +742,20 @@ impl Columna {
                     }
                 }
                 Que::Foto(n, ancho) => {
-                    let Extra::Botones(b) = &m.extra else { continue };
-                    let Some(h) = b.hojas.get(*n) else { continue };
+                    let Some(h) = m.extra.hojas().get(*n).copied() else { continue };
                     let r = Rect::from_center_size(r.center(), vec2(*ancho, r.height()));
                     p.rect_filled(r, 3, Color32::from_gray(38));
                     // Del tamaño que ocupa en esta pantalla. Mientras se abre
                     // o se baja, la miniatura guarda el puesto.
                     let lado = r.width().max(r.height()) * ui.ctx().pixels_per_point();
-                    let entera = h.archivo.as_ref().and_then(|a| cx.imagenes.archivo(a, lado)).map(|i| (i.cuadro(ui.ctx()), i.tam));
+                    let entera = h.cuadro().and_then(|a| cx.imagenes.archivo(&a, lado)).map(|i| (i.cuadro(ui.ctx()), i.tam));
                     if let Some((t, tam)) = entera.or_else(|| mini(ui, cx, m, *n, h)) {
                         pinta_foto(p, r, t, tam, 3, false);
+                    } else if h.foto.is_empty() && !(h.video && h.archivo.is_some()) {
+                        p.text(r.center(), Align2::CENTER_CENTER, h.que_es(), tema::normal(12.0), Color32::from_gray(170));
+                    }
+                    if h.video && h.archivo.is_some() {
+                        crate::burbuja::pinta_tocar(p, r, h.segundos);
                     }
                     if h.archivo.is_some() && toca(r, 0, true).clicked() {
                         acc = Some(Accion::VerHoja(*n));

@@ -19,8 +19,7 @@ pub use crate::win::Bandeja;
 /// El icono de ese tamaño, con un punto abajo si hay algo sin leer.
 #[cfg(any(target_os = "linux", windows))]
 pub fn con_punto(n: u32, marca: bool) -> image::RgbaImage {
-    let Ok(i) = image::load_from_memory(include_bytes!("../recursos/icono.png")) else { return Default::default() };
-    let mut i = i.resize_exact(n, n, image::imageops::FilterType::Lanczos3).into_rgba8();
+    let mut i = image::imageops::resize(&*crate::icono::dibujo(), n, n, image::imageops::FilterType::Lanczos3);
     if marca {
         let (r, c) = (n as f32 * 0.24, n as f32 * 0.75);
         for (x, y, p) in i.enumerate_pixels_mut() {
@@ -99,16 +98,19 @@ mod linux {
     pub struct Bandeja {
         icono: Arc<OnceLock<Handle<Icono>>>,
         puesto: Option<(u32, bool, String)>,
+        /// Con qué dibujo se hizo.
+        vez: u64,
     }
 
     impl Bandeja {
         pub fn ninguna() -> Self {
-            Bandeja { icono: Default::default(), puesto: None }
+            Bandeja { icono: Default::default(), puesto: None, vez: 0 }
         }
         /// Se conecta en otro hilo, para no retrasar la ventana.
         pub fn nueva(buzon: Buzon) -> Self {
             let icono: Arc<OnceLock<_>> = Default::default();
             let i = icono.clone();
+            let vez = crate::icono::vez();
             std::thread::spawn(move || {
                 let t = Icono { buzon: buzon.clone(), sin_leer: 0, avisar: true, callado: String::new(), limpio: dibujos(false), con_marca: dibujos(true) };
                 // Aunque la barra no haya arrancado todavía, aparece cuando arranque.
@@ -121,9 +123,16 @@ mod linux {
                     Err(e) => log::warn!("bandeja: {e}"),
                 }
             });
-            Bandeja { icono, puesto: None }
+            Bandeja { icono, puesto: None, vez }
         }
         pub fn pon(&mut self, chats: &[Chat], aj: &Ajustes) {
+            let vez = crate::icono::vez();
+            if self.vez != vez
+                && let Some(h) = self.icono.get()
+            {
+                h.update(|t| (t.limpio, t.con_marca) = (dibujos(false), dibujos(true)));
+                self.vez = vez;
+            }
             let ya = (sin_leer(chats), aj.avisar, aj.callado().unwrap_or_default());
             if self.puesto.as_ref() != Some(&ya)
                 && let Some(h) = self.icono.get()

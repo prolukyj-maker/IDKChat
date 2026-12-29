@@ -60,7 +60,8 @@ todo se elimina esa carpeta.
   - `historial.rs`, la base y la importación. `demo.rs`, el motor de mentira.
 - `app/`: la ventana (egui). `tema.rs` tinta, papel y
   tramas, `aspecto.rs` lo que se personaliza, `burbuja.rs` los
-  mensajes, `formato.rs` sus estilos, `imagenes.rs` fotos y stickers,
+  mensajes, `formato.rs` sus estilos, `imagenes.rs` fotos y stickers
+  (`premium.rs`, los premium; `was.rs`, en el motor, los abre),
   `sonido.rs` audio, video y grabación, `atajos.rs` las teclas, `portapapeles.rs` y `arrastre.rs`
   copiar, pegar y soltar. `ventana.rs` y su carpeta, lo demás: `teclado.rs`
   las zonas, la paleta y la ayuda; `gusto.rs` el panel de personalizar,
@@ -99,7 +100,9 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   dentro de un chat. Escribe un número con código de país para un chat nuevo.
 - **Stickers:** clic derecho en uno para guardarlo. Los que traen sonido llevan
   un altavoz: un toque los hace sonar y otro los calla. Nunca suenan solos, y
-  se guardan y se reenvían con su sonido.
+  se guardan y se reenvían con su sonido. Los premium de WhatsApp se ven
+  moverse, y se guardan, se mandan y se reenvían como los demás; hacer unos
+  propios no se puede, porque van firmados por WhatsApp.
 - **Comandos con punto:** escribe `.` y sale la lista. Los hace el programa, no
   un bot: `.todos hola` (o `@todos`) avisa a todo el grupo sin llenar el mensaje
   de nombres, `.s` y `.sa` hacen stickers sin y con sonido con lo que hay en el
@@ -157,8 +160,16 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 - **Mensajes especiales:** botones, listas y carruseles se pueden usar, con sus
   fotos completas; en las
   encuestas se vota y se ve quién eligió qué; las ubicaciones se abren en el mapa
-  y a los contactos se les escribe. Las páginas HTML se abren en el navegador,
-  aisladas: sin archivos, sin cuenta y sin Internet.
+  y a los contactos se les escribe.
+- **Mensajes Rich:** los que mandan los bots con el formato de Meta AI se ven por
+  partes: títulos, tablas, código (se copia desde el menú), estados y enlaces. Si
+  el bot los edita, cambian ahí mismo. Sus páginas y juegos se abren en el
+  navegador, aislados: sin archivos, sin cuenta y sin Internet, así que lo que
+  guarde un juego se pierde al cerrarlo.
+- **Meta AI:** busca «Meta AI» para hablarle en privado. En un grupo, escribe @ y
+  elígela, o responde a algo que haya dicho: ella recibe solo ese mensaje, no el
+  resto del grupo. Por ahora, solo se le manda texto. Las imágenes y los videos
+  que hace se ven en el chat, y se abren en grande al tocarlos.
 - **Mensajes de bots:** solicitudes y comprobantes de pago, pedidos, productos,
   eventos, llamadas, cuentas divididas e invitaciones se leen como un recibo (lo
   que lleva un monto, como un tiquete), y
@@ -166,8 +177,10 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   desde su invitación. Pagar se hace en el teléfono.
 - **Copiar imágenes:** Ctrl+C con una foto o un sticker elegido, o viéndola en
   grande; también con clic derecho.
-- **Una sola vista:** si WhatsApp lo entrega aquí, se abre una vez, le avisa a
-  quien lo mandó y no se guarda. Si no, dice que lo veas en el teléfono.
+- **Una sola vista:** se abre una vez, le avisa a quien lo mandó y no se guarda.
+  WhatsApp solo entrega esas fotos, videos y audios a un teléfono, así que
+  IDKChat se conecta como un Android. En «Seguridad y arranque» se puede apagar,
+  y entonces dice que lo veas en el teléfono.
 - **Segundo plano:** al cerrar la ventana sigue recibiendo, con su icono en la
   bandeja. Abrirlo otra vez muestra el que ya estaba. En el menú se cambia eso y
   se elige si inicia con el sistema. Ctrl+Q lo cierra del todo.
@@ -202,8 +215,10 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   en esa misma carpeta. Sale a internet solo si entras a buscar, y a esos sitios no
   les dice qué programa es. Viene de Nébula, el buscador de fondos para Serpantinum.
 - **Personaje:** en ese panel, IDK se cambia por una imagen, un GIF o nadie, con
-  su tamaño y lo que dice la bienvenida. Al vincular y con la ventana bloqueada
+  su tamaño y lo que dice la bienvenida, que también puede no decir nada. Al vincular y con la ventana bloqueada
   sigue IDK. Lo que se mueve se queda quieto si hay otra ventana delante.
+- **Icono:** en ese panel, en «Más», IDK se cambia por una imagen tuya junto al
+  reloj, en los avisos y en el menú. En Windows, el acceso directo sigue con IDK.
 - **Música de fondo:** una canción que se repite mientras la ventana está abierta,
   con su volumen. Se calla sola con las notas de voz, los videos, al grabar y con
   la ventana bloqueada; también puede sonar solo con la ventana delante.

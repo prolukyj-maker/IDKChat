@@ -13,6 +13,10 @@ egui = { version = "0.38", features = ["default_fonts", "monochrome_emoji_fonts"
 gif = { version = "0.14", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif"] }
 webp-animation = "0.9"
+# Los stickers premium. Solo dibuja: sin letras, imágenes ni archivos.
+rasterlottie = { version = "=0.3.1", default-features = false }
+# La que ya usa `image`: para guardar esos cuadros con 256 colores.
+color_quant = "1.1"
 serde_json = "1"
 # La misma que ya usa el motor: preguntar si salió otra versión.
 ureq = { version = "3", default-features = false, features = ["rustls"] }

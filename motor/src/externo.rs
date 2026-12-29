@@ -69,12 +69,14 @@ pub(crate) fn lee_ficha(json: &[u8]) -> Option<Ficha> {
     Some(f)
 }
 
-pub async fn miniatura_de_video(ruta: &Path) -> Option<Vec<u8>> {
+/// El primer cuadro, en JPEG. `lado`: lo más que mide.
+pub async fn miniatura_de_video(ruta: &Path, lado: u32) -> Option<Vec<u8>> {
+    let mide = format!("scale='min({lado},iw)':'min({lado},ih)':force_original_aspect_ratio=decrease");
     corre(
         "ffmpeg",
         &["-v", "error", "-nostdin", SEGURO[0], SEGURO[1], "-i"],
         Some(ruta),
-        &["-frames:v", "1", "-vf", "scale=96:96:force_original_aspect_ratio=decrease", "-q:v", "7", "-f", "mjpeg", "pipe:1"],
+        &["-frames:v", "1", "-vf", &mide, "-q:v", "7", "-f", "mjpeg", "pipe:1"],
         15,
     )
     .await

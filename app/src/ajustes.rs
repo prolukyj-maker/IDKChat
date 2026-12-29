@@ -166,6 +166,8 @@ pub struct Ajustes {
     pub atajos: Atajos,
     /// Cerrar la ventana no cierra el programa.
     pub segundo_plano: bool,
+    /// Entrar como Android para abrir aquí lo de una sola vista.
+    pub una_vez: bool,
     /// (atajo sin la barra, texto).
     pub respuestas: Vec<(String, String)>,
     /// `whisper-cli`, si no es el instalado, y su modelo.
@@ -216,6 +218,7 @@ impl Ajustes {
             emojis: v["emojis"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
             atajos: Atajos::de(&v["atajos"]),
             segundo_plano: v["segundo_plano"].as_bool().unwrap_or(true),
+            una_vez: v["una_vez"].as_bool().unwrap_or(true),
             respuestas: v["respuestas"].as_array().map(|a| a.iter().filter_map(|x| Some((x[0].as_str()?.to_owned(), x[1].as_str()?.to_owned()))).collect()).unwrap_or_default(),
             whisper: v["whisper"].as_str().map(PathBuf::from),
             modelo: v["whisper_modelo"].as_str().map(PathBuf::from),
@@ -242,6 +245,7 @@ impl Ajustes {
             "emojis": self.emojis,
             "atajos": self.atajos.guarda(),
             "segundo_plano": self.segundo_plano,
+            "una_vez": self.una_vez,
             "respuestas": self.respuestas,
             "whisper": self.whisper,
             "whisper_modelo": self.modelo,
@@ -317,7 +321,7 @@ mod pruebas {
         let d = tempfile::tempdir().unwrap();
         let r = d.path().join("ventana.json");
         let mut a = Ajustes::abre(Some(r.clone()));
-        assert!(a.avisar && a.segundo_plano && !a.explicado);
+        assert!(a.avisar && a.segundo_plano && !a.explicado && a.una_vez);
         assert_eq!(a.nuevas, Nuevas { si: true, mirado: 0, hay: None, omite: None });
         a.nuevas = Nuevas { si: false, mirado: 7, hay: Version::lee("v1.2.3"), omite: Version::lee("1.1.0") };
         assert_eq!(Nuevas::de(&a.nuevas.guarda()), a.nuevas);
@@ -335,6 +339,7 @@ mod pruebas {
         assert!(a.callado().is_some());
         a.respuestas = vec![("gracias".into(), "Mil\ngracias".into())];
         a.modelo = Some("/m.bin".into());
+        a.una_vez = false;
         assert_eq!(a.musica, Cancion { ruta: None, si: false, volumen: 40, delante: false });
         a.musica = Cancion { ruta: Some("/canción.mp3".into()), si: true, volumen: 75, delante: true };
         a.atajos.pon(Cosa::Tema, Combo::lee("Ctrl+T").unwrap()).unwrap();
@@ -342,6 +347,7 @@ mod pruebas {
         let b = Ajustes::abre(Some(r.clone()));
         assert_eq!(b.json(), a.json());
         assert_eq!(b.musica, a.musica);
+        assert!(!b.una_vez);
         assert_eq!(Cancion::de(&json!({ "volumen": 900 })).volumen, 100);
         // Un archivo dañado no impide abrir.
         std::fs::write(&r, "{mal").unwrap();

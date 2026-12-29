@@ -150,6 +150,11 @@ pub const ESTADOS: &str = "status@broadcast";
 /// Lo que dura un estado, en segundos.
 pub const DURA_ESTADO: i64 = 86400;
 
+/// Meta AI. No es una persona: WhatsApp la trata aparte.
+pub const META: &str = "867051314767696@bot";
+/// El teléfono con el que se conocía antes. Escribirle ahí no sirve.
+pub(crate) const META_TEL: &str = "13135550002@s.whatsapp.net";
+
 /// Alguien nombrado con @ en un texto.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Nombrado {
@@ -521,6 +526,9 @@ pub enum Orden {
     Html { chat: String, id: String },
     /// Abre algo de una sola vista y le avisa a quien lo mandó.
     AbrirUnaVez { chat: String, id: String },
+    /// Entrar como Android, para que WhatsApp entregue lo de una sola vista.
+    /// Se conecta otra vez.
+    ComoAndroid(bool),
     /// Responde `Evento::Estados`.
     Estados,
     /// Se vio: aquí y, según la privacidad de la cuenta, para quien lo puso.
@@ -607,6 +615,7 @@ pub fn nombre_de_jid(jid: &str) -> String {
     match servidor {
         "s.whatsapp.net" if usuario.len() > 6 => format!("+{usuario}"),
         "g.us" => "Grupo".into(),
+        "bot" if jid == META => "Meta AI".into(),
         "lid" => "Contacto sin número".into(),
         _ => usuario.into(),
     }

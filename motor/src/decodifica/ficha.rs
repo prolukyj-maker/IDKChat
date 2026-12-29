@@ -20,7 +20,7 @@ impl Fotos {
         h.foto = foto(x.jpeg_thumbnail.as_ref());
         (h.ancho, h.alto) = (x.width.unwrap_or(0), x.height.unwrap_or(0));
         // Sin la clave o sin la huella no hay cómo bajarla ni guardarla.
-        let Some(s) = x.file_sha256.as_ref().filter(|s| s.len() == 32 && x.media_key.is_some() && x.file_length.unwrap_or(0) < 16_000_000) else {
+        let Some(s) = x.file_sha256.as_ref().filter(|s| s.len() == 32 && (x.media_key.is_some() || x.url.as_deref().is_some_and(super::especial::va_cifrada)) && x.file_length.unwrap_or(0) < 16_000_000) else {
             // Se queda la miniatura: valen sus medidas.
             (h.ancho, h.alto) = (0, 0);
             return;
@@ -56,7 +56,15 @@ pub fn foto_de(reserva: &[u8], hoja: usize) -> Option<Vec<u8>> {
     let Some(Que::CarouselMessage(k)) = &m.interactive_message.as_option()?.interactive_message else { return None };
     let Some(Media::ImageMessage(x)) = &k.cards.get(hoja)?.header.as_option()?.media else { return None };
     let mut m = wa::Message::default();
-    m.image_message = MessageField::some((**x).clone());
+    // Un video se guarda igual, pero se descifra de otra forma.
+    if x.mimetype.as_deref().is_some_and(|t| t.starts_with("video")) {
+        let mut v = wa::message::VideoMessage::default();
+        (v.url, v.direct_path, v.media_key, v.mimetype) = (x.url.clone(), x.direct_path.clone(), x.media_key.clone(), x.mimetype.clone());
+        (v.file_sha256, v.file_enc_sha256, v.media_key_timestamp) = (x.file_sha256.clone(), x.file_enc_sha256.clone(), x.media_key_timestamp);
+        m.video_message = MessageField::some(v);
+    } else {
+        m.image_message = MessageField::some((**x).clone());
+    }
     Some(m.encode_to_vec())
 }
 

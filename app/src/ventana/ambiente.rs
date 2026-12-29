@@ -119,7 +119,10 @@ impl Ventana {
         };
         let [titulo, frase] = self.aj.aspecto.dice();
         let (titulo, frase) = (hace(titulo, tema::titulo(34.0), pal.texto), hace(frase, tema::normal(14.5), pal.tenue));
-        let alto = titulo.size().y.max(48.0) + frase.size().y;
+        // Sin texto, el personaje se queda con su sitio.
+        let habla = self.aj.aspecto.con_saludo;
+        let alto = if habla { titulo.size().y.max(48.0) + frase.size().y } else { 0.0 };
+        let aire = if habla { 28.0 } else { 0.0 };
 
         let k = f32::from(self.aj.aspecto.figura_tam) / 100.0;
         let entero = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -134,9 +137,9 @@ impl Ventana {
                 let lado = h * 1.8 * ui.ctx().pixels_per_point();
                 let i = self.adorno(ui.ctx(), &f, lado);
                 let tam = i.map_or(vec2(h, h), |(_, t)| t * (h / t.y.max(1.0)).min(cabe.x / t.x.max(1.0)));
-                let y = v.center().y - (alto + 28.0 + tam.y) / 2.0;
+                let y = v.center().y - (alto + aire + tam.y) / 2.0;
                 if let Some((t, _)) = i {
-                    p.image(t, Rect::from_min_size(pos2(v.center().x - tam.x / 2.0, y + alto + 28.0), tam), entero, Color32::WHITE);
+                    p.image(t, Rect::from_min_size(pos2(v.center().x - tam.x / 2.0, y + alto + aire), tam), entero, Color32::WHITE);
                 }
                 y
             }
@@ -148,6 +151,9 @@ impl Ventana {
                 (caja.top() - alto - 29.0).max(v.top() + 26.0)
             }
         };
+        if !habla {
+            return;
+        }
         if foto {
             // Sobre una foto cualquiera, el texto necesita su propio fondo.
             let w = titulo.size().x.max(frase.size().x);

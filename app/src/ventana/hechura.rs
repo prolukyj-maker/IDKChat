@@ -12,6 +12,9 @@ const CAMBIA: f32 = 0.34;
 const CAJA: f32 = 128.0;
 const HUECO: f32 = 10.0;
 const FILA: f32 = 58.0;
+/// Cuántas descargas pide a la vez: si son pocas, al bajar rápido por la lista
+/// llega primero lo que se está viendo.
+const A_LA_VEZ: usize = 6;
 /// Lo que ocupa la barra.
 const BARRA: f32 = 36.0;
 
@@ -37,7 +40,7 @@ pub(super) struct Hechura {
     vuelve: bool,
     sonido: Option<PathBuf>,
     /// Lo que hay en el chat; nada mientras llega.
-    pub(super) medios: Option<Vec<Mensaje>>,
+    pub(super) medios: Option<Vec<Arc<Mensaje>>>,
     pub(super) i: usize,
     mira: bool,
     /// Desde cuándo se ve lo que hay para elegir.
@@ -61,7 +64,7 @@ pub(super) struct Haciendo {
 #[derive(Clone)]
 enum Opcion {
     Propio,
-    De(Box<Mensaje>),
+    De(Arc<Mensaje>),
 }
 
 impl Ventana {
@@ -168,9 +171,13 @@ impl Ventana {
         self.sigue_hechura();
     }
 
-    pub(super) fn llegan_medios(&mut self, chat: &str, v: Vec<Mensaje>) {
+    pub(super) fn llegan_medios(&mut self, chat: &str, mut v: Vec<Mensaje>) {
+        // Lo que se borró del equipo se vuelve a bajar.
+        for m in &mut v {
+            m.archivo = m.archivo.take().filter(|a| a.is_file());
+        }
         if let Some(h) = self.hechura.as_mut().filter(|h| h.chat == chat) {
-            h.medios = Some(v);
+            h.medios = Some(v.into_iter().map(Arc::new).collect());
         }
     }
     /// Se descargó algo: puede ser lo que se eligió.
@@ -187,12 +194,32 @@ impl Ventana {
         };
         let m = h.medios.iter_mut().flatten().find(|m| m.id == id);
         let m = m.map(|m| {
+            if m.archivo.is_none() {
+                self.imagenes.olvida(a);
+            }
+            let m = Arc::make_mut(m);
             m.archivo = Some(a.clone());
             m.clone()
         });
         let m = m.or_else(|| self.charla.filas.iter().find(|f| f.m.id == id).map(|f| Mensaje { archivo: Some(a.clone()), ..f.m.clone() }));
         if let Some(m) = m.filter(|_| era) {
             self.usa_medio(&m);
+        }
+    }
+    /// Fotos, stickers y GIF se bajan al verse, si no pesan mucho; lo demás, al
+    /// tocarlo.
+    pub(super) fn se_baja_solo(&self, m: &Mensaje) -> bool {
+        let k = (m.chat.clone(), m.id.clone());
+        let pesa = m.medio.as_ref().map_or(0, |x| x.bytes);
+        matches!(m.tipo, Tipo::Imagen | Tipo::Sticker | Tipo::Gif | Tipo::Voz) && m.archivo.is_none() && pesa < 16_000_000 && !self.bajando.contains(&k) && !self.fallos.contains_key(&k)
+    }
+    /// Como en el chat, lo que se ve se baja solo. Los videos no: pesan, y ya
+    /// traen su miniatura.
+    fn trae_visual(&mut self, m: &Mensaje) {
+        if self.bajando.len() < A_LA_VEZ && self.se_baja_solo(m) {
+            let (chat, id) = (m.chat.clone(), m.id.clone());
+            self.bajando.insert((chat.clone(), id.clone()));
+            self.motor.manda(Orden::Descargar { chat, id });
         }
     }
     pub(super) fn sticker_hecho(&mut self, n: u64, r: Result<(), String>) {
@@ -217,7 +244,7 @@ impl Ventana {
     }
 
     fn opciones_hechura(h: &Hechura) -> Vec<Opcion> {
-        let de = |f: &dyn Fn(&Mensaje) -> bool| h.medios.iter().flatten().filter(|m| f(m)).map(|m| Opcion::De(Box::new(m.clone()))).collect::<Vec<_>>();
+        let de = |f: &dyn Fn(&Mensaje) -> bool| h.medios.iter().flatten().filter(|m| f(m)).map(|m| Opcion::De(m.clone())).collect::<Vec<_>>();
         match &h.imagen {
             // Sin sonido, un sticker que ya lo es no tiene nada que hacerle.
             None => de(&|m| es_dibujo(m.tipo) && (h.con_sonido || m.tipo != Tipo::Sticker)),
@@ -347,7 +374,12 @@ impl Ventana {
                 p.multiply_opacity(t);
                 let espera = h.espera.as_deref() == Some(sal);
                 match x {
-                    Opcion::De(m) if imagenes => self.pinta_visual(&p, caja, m, espera),
+                    Opcion::De(m) if imagenes => {
+                        if !h.cierra {
+                            self.trae_visual(m);
+                        }
+                        self.pinta_visual(&p, caja, m, espera, n == h.i || rx.hovered());
+                    }
                     x => {
                         let boton = Rect::from_center_size(caja.left_center() + vec2(28.0, 0.0), vec2(34.0, 34.0));
                         let con_boton = matches!(x, Opcion::De(m) if m.archivo.is_some());
@@ -422,28 +454,53 @@ impl Ventana {
         }
     }
 
-    fn pinta_visual(&mut self, p: &egui::Painter, r: Rect, m: &Mensaje, espera: bool) {
+    /// `vivo`: el elegido o el que está bajo el cursor. Los demás stickers se
+    /// quedan quietos, que todos juntos gastan mucho.
+    fn pinta_visual(&mut self, p: &egui::Painter, r: Rect, m: &Mensaje, espera: bool, vivo: bool) {
         let pal = self.pal();
         let ctx = p.ctx().clone();
         p.rect(r, 6, pal.panel, Stroke::new(1.0, pal.linea), StrokeKind::Inside);
         let entero = m.tipo == Tipo::Sticker;
         let clave = Fuente::Dentro(format!("{}|{}", m.chat, m.id));
-        let i = match &m.archivo {
-            Some(a) if matches!(m.tipo, Tipo::Imagen | Tipo::Sticker) => self.imagenes.archivo(a, CAJA * ctx.pixels_per_point()),
-            _ if !m.mini.is_empty() => self.imagenes.pide(clave, 96.0, || Some(m.mini.clone())),
-            _ => None,
-        };
+        let lado = CAJA * ctx.pixels_per_point();
+        let pone = |i: &crate::imagenes::Imagen| (i.cuadro(&ctx), i.tam);
+        // Lo mejor que ya haya: moviéndose, quieto o la miniatura del mensaje.
+        let mut i = m.archivo.as_ref().filter(|_| vivo && entero).and_then(|a| self.imagenes.archivo(a, lado)).map(pone);
+        if i.is_none() {
+            i = m.archivo.as_ref().and_then(|a| self.imagenes.pide(Fuente::Quieta(a.clone()), lado, || None)).map(pone);
+        }
+        if i.is_none() && !m.mini.is_empty() {
+            i = self.imagenes.pide(clave, 96.0, || Some(m.mini.clone())).map(pone);
+        }
         match i {
-            Some(i) if entero => {
-                let t = i.tam * ((CAJA - 16.0) / i.tam.x.max(i.tam.y).max(1.0));
-                p.image(i.cuadro(&ctx), Rect::from_center_size(r.center(), t), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            Some((tex, tam)) if entero => {
+                let t = tam * ((CAJA - 16.0) / tam.x.max(tam.y).max(1.0));
+                p.image(tex, Rect::from_center_size(r.center(), t), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             }
-            Some(i) => {
+            Some((tex, tam)) => {
                 let mut f = egui::epaint::RectShape::filled(r.shrink(1.0), 6, Color32::WHITE);
-                f.brush = Some(Arc::new(egui::epaint::Brush { fill_texture_id: i.cuadro(&ctx), uv: cubre(i.tam) }));
+                f.brush = Some(Arc::new(egui::epaint::Brush { fill_texture_id: tex, uv: cubre(tam) }));
                 p.add(f);
             }
-            None => tema::pinta_trama(&p.with_clip_rect(r.shrink(6.0).intersect(p.clip_rect())), &self.trama, r.shrink(6.0), 14.0, pal.linea),
+            None => {
+                tema::pinta_trama(&p.with_clip_rect(r.shrink(6.0).intersect(p.clip_rect())), &self.trama, r.shrink(6.0), 14.0, pal.linea);
+                // Que se sepa si viene en camino o si no va a llegar.
+                let t = if self.fallos.contains_key(&(m.chat.clone(), m.id.clone())) {
+                    "No se pudo\nbajar"
+                } else if m.archivo.as_ref().is_some_and(|a| self.imagenes.mala(a)) {
+                    "No se puede\nver"
+                } else if m.tipo == Tipo::Video {
+                    ""
+                } else {
+                    "Cargando…"
+                };
+                if !t.is_empty() && !espera {
+                    let g = p.layout(t.into(), tema::normal(12.0), pal.tenue, CAJA);
+                    let c = Rect::from_center_size(r.center(), g.size());
+                    p.rect_filled(c.expand2(vec2(8.0, 4.0)), 4, pal.panel);
+                    p.galley(c.min, g, pal.tenue);
+                }
+            }
         }
         // Lo que se mueve lo dice, y cuánto dura.
         let s = m.medio.as_ref().map_or(0, |x| x.segundos);
@@ -457,10 +514,7 @@ impl Ventana {
             triangulo(p, r.center() + vec2(1.0, 0.0), 7.0, Color32::WHITE);
         }
         if let Some(t) = t {
-            let g = p.layout_no_wrap(t, tema::fuerte(11.0), Color32::WHITE);
-            let c = Rect::from_min_size(r.left_bottom() + vec2(6.0, -23.0), g.size() + vec2(10.0, 4.0));
-            p.rect_filled(c, 4, Color32::from_black_alpha(175));
-            p.galley(c.min + vec2(5.0, 2.0), g, Color32::WHITE);
+            burbuja::pinta_nota(p, r, t);
         }
         if espera {
             p.rect_filled(r.shrink(1.0), 6, Color32::from_black_alpha(150));
