@@ -49,7 +49,8 @@ Una etiqueta `v1.2.3` igual a la versión de `Cargo.toml` hace que GitHub
 compile, pruebe y publique los dos sistemas (`.github/workflows/publicar.yml`).
 
 Se vincula como un dispositivo más. Guarda la sesión y el historial en
-`~/.local/share/idkchat-rs` (`%LOCALAPPDATA%\idkchat-rs` en Windows); desvincular conserva el historial, y para borrarlo
+`~/.local/share/idkchat-rs` (`%LOCALAPPDATA%\idkchat-rs` en Windows); «Cerrar
+sesión», en el menú, desvincula el equipo y conserva el historial; para borrarlo
 todo se elimina esa carpeta.
 
 ## Partes
@@ -106,7 +107,10 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 - **Comandos con punto:** escribe `.` y sale la lista. Los hace el programa, no
   un bot: `.todos hola` (o `@todos`) avisa a todo el grupo sin llenar el mensaje
   de nombres, `.s` y `.sa` hacen stickers sin y con sonido con lo que hay en el
-  chat o en tu equipo (necesitan FFmpeg), `.solicitudes` abre quién quiere
+  chat o en tu equipo (necesitan FFmpeg), `.brat hola` hace uno con ese texto o
+  con el del mensaje que respondes, `.pfp` te enseña en grande la foto del
+  chat o de quien respondas, y en un grupo saca la lista de participantes con su
+  miniatura para elegir, sin enviar nada, `.solicitudes` abre quién quiere
   entrar, y para quien administra están `.kick`, `.promote`, `.demote`, `.open`,
   `.close`, `.link` y `.gpfp`. `.del` elimina lo que respondes. Si en un grupo hay
   un bot con los mismos comandos, `..todos` se lo envía a él, o se apagan en las
@@ -138,12 +142,16 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   demás se llega buscando. En el filtro «Grupos» los de una misma comunidad van
   juntos, y su grupo de avisos dice de cuál es.
 - **Comunidades:** si un grupo es de una, al lado de los tres puntos sale un
-  botón (o Ctrl+G) que abre a la derecha su nombre y los demás grupos en los que
-  estás.
+  botón (o Ctrl+G) que abre a la derecha su nombre y todos sus grupos: primero los
+  tuyos y luego en los que no estás, con cuántos son y un botón para entrar, que
+  pregunta antes. Si entras o sales de uno, se actualiza solo.
 - **Estados** (Ctrl+5): por persona, con los que no has visto primero. ← y → pasan
   de uno a otro, Espacio pausa el video, R responde en el chat y Esc sale. Se
   descargan al abrirlos y se borran a las 24 horas. Al verlos se le avisa a su
   autor, salvo que tengas quitadas las confirmaciones de lectura en WhatsApp.
+- **Privacidad** (en el menú): quién ve tu última vez, si estás en línea y si
+  leíste. Es de la cuenta, así que cambia también en el teléfono. Para que nadie
+  te vea en línea, pon «Nadie» en la última vez y «Los mismos de arriba» en línea.
 - **Menciones:** con el nombre del contacto, el de su perfil o su teléfono; de
   quien no se sabe nada dice «Participante» hasta averiguarlo. Tócalas para ver
   la foto o escribirle. Si te nombran a ti, el mensaje lleva una banda al lado.
@@ -175,12 +183,20 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   que lleva un monto, como un tiquete), y
   de un anuncio o un enlace se ve a qué sitio lleva de verdad. A un grupo se entra
   desde su invitación. Pagar se hace en el teléfono.
+- **Enlaces de WhatsApp:** los de grupos y los `wa.me` se abren aquí, vengan de un
+  chat o del navegador. De un grupo enseña el nombre y cuántos son, y pregunta antes
+  de entrar; si ya estás, lo abre. Un texto que traiga el enlace queda escrito sin
+  enviarse. El instalador deja a IDKChat como la app para esos enlaces, y se cambia
+  en el menú, «Seguridad y arranque». Los de canales todavía no.
 - **Copiar imágenes:** Ctrl+C con una foto o un sticker elegido, o viéndola en
   grande; también con clic derecho.
 - **Una sola vista:** se abre una vez, le avisa a quien lo mandó y no se guarda.
   WhatsApp solo entrega esas fotos, videos y audios a un teléfono, así que
   IDKChat se conecta como un Android. En «Seguridad y arranque» se puede apagar,
-  y entonces dice que lo veas en el teléfono.
+  y entonces dice que lo veas en el teléfono. Para mandar así fotos, videos, una
+  nota de voz o un texto, enciende el ① junto a enviar, o Ctrl+Mayús+U: en tu chat no
+  queda lo que era. Con el texto, WhatsApp lo está estrenando, y en un teléfono
+  que aún no lo tenga puede salir como un mensaje normal.
 - **Segundo plano:** al cerrar la ventana sigue recibiendo, con su icono en la
   bandeja. Abrirlo otra vez muestra el que ya estaba. En el menú se cambia eso y
   se elige si inicia con el sistema. Ctrl+Q lo cierra del todo.
@@ -190,18 +206,20 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   si aceptas la baja, comprueba que llegó bien, la instala y se vuelve a abrir. Se
   puede omitir una, apagar el aviso o buscar a mano desde el menú. Una copia que
   no puso el instalador solo da el enlace.
-- **Tutorial:** la primera vez, IDK enseña lo básico señalando la ventana. Se salta
-  con Esc y se repite desde el menú.
+- **Tutorial:** la primera vez, IDK enseña lo básico señalando la ventana:
+  los chats, los comandos con punto, el tema y los fondos. Se salta con Esc y se
+  repite desde el menú.
 - **Personalizar** (Ctrl+,): un panel con seis secciones y búsqueda. Un tema se
   pone al tocarlo. Los tuyos se hacen a mano con cuatro colores, o salen del fondo
   de pantalla o de una imagen. Al cambiar un color, abajo se elige si guardarlo en
   el mismo tema, en otro, o descartarlo.
   Si unos colores no se leen, la letra se ajusta. También la letra, tamaños,
   densidad, forma de los globos y fondo, para todos los chats o solo para uno.
-  El fondo puede ser una foto, un GIF o un video de hasta 64 MB. Lo que se
+  El fondo puede ser una foto, un GIF o un video de hasta 64 MB, con la opacidad
+  que quieras. «Elegir de tu equipo» y «Buscar en internet» son dos botones. Lo que se
   mueve se guarda encogido y dura 10 segundos como mucho, en bucle.
   También cada chat puede llevar su propio fondo, y su imagen o GIF detrás de su
-  fila en la lista: clic derecho en él, «Fondo del chat…» o «Imagen en la lista…»,
+  fila en la lista: clic derecho en él, «Fondo del chat» o «Imagen en la lista»,
   y un toque en la que quieras. Solo lo ves tú.
   Se guarda encogida a lo que ocupa ahí; el original no se toca.
   Ctrl+Z y Ctrl+Mayús+Z deshacen y rehacen mientras el panel está abierto.
@@ -210,8 +228,8 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   de 24 MB no van.
 - **Galería de fondos:** para elegir lo que va detrás de los mensajes, de un chat en
   la lista o en lugar de IDK. Enseña una carpeta tuya, la que quieras, o busca en
-  internet: fotos y arte de Wallhaven, anime de Konachan y videos de Pixabay, que
-  pide una clave gratis. Solo contenido apto para todo público, y lo que bajas queda
+  internet: fotos y arte de Wallhaven, anime de Wallhaven, Konachan y Safebooru,
+  videos de anime de MotionBGs y otros videos de Pixabay, que pide una clave gratis. Solo contenido apto para todo público, y lo que bajas queda
   en esa misma carpeta. Sale a internet solo si entras a buscar, y a esos sitios no
   les dice qué programa es. Viene de Nébula, el buscador de fondos para Serpantinum.
 - **Personaje:** en ese panel, IDK se cambia por una imagen, un GIF o nadie, con

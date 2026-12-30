@@ -1024,6 +1024,9 @@ impl Historial {
         self.olvida()?;
         Ok(archivo.map(PathBuf::from))
     }
+    pub fn es_de_un_mensaje(&self, ruta: &Path) -> Res<bool> {
+        self.db.query_row("SELECT EXISTS(SELECT 1 FROM mensajes WHERE archivo=?)", [ruta.to_string_lossy()], |r| r.get(0))
+    }
     pub fn quita(&self, chat: &str, id: &str) -> Res<()> {
         self.db.execute("DELETE FROM mensajes WHERE chat=? AND id=?", [chat, id]).map(|_| ())
     }

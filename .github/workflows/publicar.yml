@@ -48,7 +48,7 @@ jobs:
       - name: Probar el instalador
         run: |
           (cd dist && sha256sum idkchat-linux-x86_64.tar.gz > SHA256SUMS)
-          HOME=$(mktemp -d) IDKCHAT_ORIGEN="file://$PWD/dist" bash -c 'bash < instalar.sh && "$HOME/.local/bin/idkchat" --version && bash -s -- --quitar < instalar.sh && test ! -e "$HOME/.local/bin/idkchat"'
+          HOME=$(mktemp -d) IDKCHAT_ORIGEN="file://$PWD/dist" bash -c 'bash < instalar.sh && "$HOME/.local/bin/idkchat" --version && test "$("$HOME/.local/bin/idkchat" --enlaces)" = si && bash -s -- --quitar < instalar.sh && test ! -e "$HOME/.local/bin/idkchat"'
           rm dist/SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
@@ -88,6 +88,8 @@ jobs:
           Get-Content -Raw -Encoding UTF8 instalar.ps1 | Invoke-Expression
           $c = "$env:LOCALAPPDATA\Programs\idkchat-rs"
           if (-not (Test-Path "$c\IDKChat.exe")) { throw 'No quedó instalado' }
+          $orden = 'HKCU:\Software\Classes\whatsapp\shell\open\command'
+          if ((Get-ItemProperty $orden).'(default)' -notlike '*IDKChat.exe" --enlace "%1"') { throw 'No abre los enlaces' }
           # Que abra y siga abierto.
           $p = Start-Process "$c\IDKChat.exe" -ArgumentList '--demo', '--oculto' -PassThru
           Start-Sleep 5
@@ -104,6 +106,7 @@ jobs:
           if (-not $w.HasExited) { Stop-Process $w.Id }
           & powershell -NoProfile -ExecutionPolicy Bypass -File "$c\quitar.ps1"
           if (Test-Path "$c\IDKChat.exe") { throw 'No se quitó' }
+          if (Test-Path $orden) { throw 'Se quedó con los enlaces' }
           Stop-Process $servidor.Id
           Remove-Item dist/SHA256SUMS
       - uses: actions/upload-artifact@v4

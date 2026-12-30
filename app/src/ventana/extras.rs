@@ -58,6 +58,8 @@ pub(super) struct Visor {
     pub(super) pide: Pedido,
     /// Es de una sola vista: no se guarda, y al cerrar se borra.
     pub(super) una_vez: bool,
+    /// Un texto en vez de un archivo.
+    pub(super) texto: Option<String>,
 }
 impl Visor {
     /// Al cerrarla puede desvanecerse: de un video ya no hay cuadro, y lo de una
@@ -76,7 +78,9 @@ impl Drop for Visor {
     fn drop(&mut self) {
         if self.una_vez {
             self.video = None;
-            let _ = std::fs::remove_file(&self.ruta);
+            if self.texto.is_none() {
+                let _ = std::fs::remove_file(&self.ruta);
+            }
         }
     }
 }
@@ -89,7 +93,7 @@ pub(super) struct Pedido {
 }
 impl Visor {
     pub(super) fn foto(ruta: PathBuf) -> Self {
-        Visor { ruta, video: None, zoom: 1.0, corre: egui::Vec2::ZERO, pide: Pedido::default(), una_vez: false }
+        Visor { ruta, video: None, zoom: 1.0, corre: egui::Vec2::ZERO, pide: Pedido::default(), una_vez: false, texto: None }
     }
     pub(super) fn pausa(&mut self) {
         if let Some(x) = &mut self.video {
@@ -258,11 +262,74 @@ impl Ventana {
         }
     }
 
+    /// Por qué no salen todavía los adjuntos, si alguno pesa demasiado.
+    fn no_caben(&self) -> Option<String> {
+        let r = self.adjuntos.iter().find(|r| pesa_mucho(r))?;
+        Some(if !self.comprimiendo.is_empty() {
+            "Espera a que termine de comprimir".to_owned()
+        } else if idkchat_motor::se_comprime(r) {
+            "Comprime o quita lo que pasa de 64 MB".to_owned()
+        } else {
+            format!("«{}» pasa de 64 MB y no se puede comprimir", r.file_name().unwrap_or_default().to_string_lossy())
+        })
+    }
+
+    /// Lo escrito, los adjuntos o lo que se está grabando, para que solo se
+    /// pueda abrir una vez.
+    pub(super) fn envia_una_vez(&mut self) {
+        let meta = idkchat_motor::META;
+        let (texto, menciones) = traduce(self.texto.trim(), &self.menciones);
+        let no = if let Some(m) = self.no_se_escribe() {
+            m
+        } else if self.editando.is_some() {
+            "Termina antes de corregir ese mensaje"
+        } else if self.adjuntos.iter().any(|r| !idkchat_motor::va_en_album(r)) {
+            "Para ver una sola vez solo van fotos, videos, notas de voz y texto"
+        } else if let Some(m) = self.no_caben() {
+            return self.avisa(m);
+        } else if texto.is_empty() && self.adjuntos.is_empty() && self.grabacion.is_none() {
+            "Escribe antes el mensaje"
+        } else if self.charla.jid == meta || menciones.iter().any(|j| j == meta) || self.cita.as_ref().is_some_and(|m| m.autor == meta) {
+            "Meta AI no recibe mensajes de una sola vista"
+        } else if self.grabacion.is_some() {
+            return self.manda_voz(true);
+        } else {
+            let chat = self.charla.jid.clone();
+            let gente = std::mem::take(&mut self.van_todos);
+            self.texto.clear();
+            self.menciones.clear();
+            self.ultimo_tecleo = None;
+            self.enfocar = true;
+            self.una_vez = false;
+            self.comprimidos.clear();
+            let v = std::mem::take(&mut self.adjuntos);
+            let cita = self.cita.take().map(|m| m.id);
+            // Cada foto se abre por su lado; el texto y la cita van con la primera.
+            let mut primera = Some((texto, cita, menciones, gente));
+            if v.is_empty() {
+                let (texto, cita, menciones, gente) = primera.expect("recién puesta");
+                let o = Orden::TextoUnaVez { chat, texto, cita, menciones };
+                return self.motor.manda(if gente.is_empty() { o } else { Orden::ATodos { que: Box::new(o), gente } });
+            }
+            for r in v {
+                let (texto, cita, menciones, gente) = primera.take().unwrap_or_default();
+                let o = Orden::ArchivoUnaVez { chat: chat.clone(), ruta: self.a_salvo(r), texto, cita, menciones, voz: None };
+                self.motor.manda(if gente.is_empty() { o } else { Orden::ATodos { que: Box::new(o), gente } });
+            }
+            return self.al_final();
+        };
+        self.avisa(no);
+        self.enfocar = true;
+    }
+
     pub(super) fn envia(&mut self) {
         if self.hace_punto() {
             return;
         }
         let mut gente = std::mem::take(&mut self.van_todos);
+        if self.una_vez && self.editando.is_none() {
+            return self.envia_una_vez();
+        }
         // Solo con el primero: un aviso basta.
         let mut con_aviso = move |o: Orden| if gente.is_empty() { o } else { Orden::ATodos { que: Box::new(o), gente: std::mem::take(&mut gente) } };
         let chat = self.charla.jid.clone();
@@ -272,15 +339,9 @@ impl Ventana {
         }
         // Antes de tocar nada: lo escrito y los adjuntos se quedan.
         if self.editando.is_none()
-            && let Some(r) = self.adjuntos.iter().find(|r| pesa_mucho(r))
+            && let Some(m) = self.no_caben()
         {
-            return self.avisa(if !self.comprimiendo.is_empty() {
-                "Espera a que termine de comprimir".to_owned()
-            } else if idkchat_motor::se_comprime(r) {
-                "Comprime o quita lo que pasa de 64 MB".to_owned()
-            } else {
-                format!("«{}» pasa de 64 MB y no se puede comprimir", r.file_name().unwrap_or_default().to_string_lossy())
-            });
+            return self.avisa(m);
         }
         self.comprimidos.clear();
         self.texto.clear();
@@ -295,18 +356,9 @@ impl Ventana {
         if self.adjuntos.is_empty() {
             self.motor.manda(con_aviso(Orden::Texto { chat, texto, cita, menciones }));
         } else {
-            let envios = self.motor.carpeta_envios();
             // Dos o más fotos o videos van juntos, donde estaba el primero; lo
             // demás, suelto. El texto y la cita van con lo primero que salga.
             let mut texto = texto;
-            let copia = |r: PathBuf| {
-                if temporal(&r) && !r.starts_with(&envios) {
-                    let d = destino_libre(&envios, &r.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-                    if std::fs::copy(&r, &d).is_ok() { d } else { r }
-                } else {
-                    r
-                }
-            };
             let v = std::mem::take(&mut self.adjuntos);
             let mut juntas: Vec<PathBuf> = v.iter().filter(|r| idkchat_motor::va_en_album(r)).cloned().collect();
             let hay = juntas.len() > 1;
@@ -318,13 +370,23 @@ impl Ventana {
                 let menciones = if texto.is_empty() { vec![] } else { menciones.clone() };
                 let (chat, texto, cita) = (chat.clone(), std::mem::take(&mut texto), cita.take());
                 self.motor.manda(con_aviso(if en_album {
-                    Orden::Album { chat, rutas: std::mem::take(&mut juntas).into_iter().map(copia).collect(), texto, cita, menciones }
+                    Orden::Album { chat, rutas: std::mem::take(&mut juntas).into_iter().map(|r| self.a_salvo(r)).collect(), texto, cita, menciones }
                 } else {
-                    Orden::Archivo { chat, ruta: copia(r), texto, cita, menciones }
+                    Orden::Archivo { chat, ruta: self.a_salvo(r), texto, cita, menciones }
                 }));
             }
         }
         self.al_final();
+    }
+
+    /// Una copia de lo que está en una carpeta temporal: puede irse antes de salir.
+    fn a_salvo(&self, r: PathBuf) -> PathBuf {
+        let envios = self.motor.carpeta_envios();
+        if !temporal(&r) || r.starts_with(&envios) {
+            return r;
+        }
+        let d = destino_libre(&envios, &r.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        if std::fs::copy(&r, &d).is_ok() { d } else { r }
     }
 
     pub(super) fn comprime_todo(&mut self) {
@@ -680,7 +742,7 @@ impl Ventana {
         let late = (ui.input(|i| i.time) * 3.0).sin().abs() as f32;
         ui.painter().circle_filled(pos2(r.left() + 74.0, y), 5.0, pal.texto.gamma_multiply(0.35 + 0.65 * late));
         ui.painter().text(pos2(r.left() + 90.0, y), Align2::LEFT_CENTER, burbuja::duracion(s), tema::fuerte(14.5), pal.texto);
-        let zona = Rect::from_min_max(pos2(r.left() + 140.0, y - 15.0), pos2(r.right() - 74.0, y + 15.0));
+        let zona = Rect::from_min_max(pos2(r.left() + 140.0, y - 15.0), pos2(r.right() - 102.0, y + 15.0));
         let n = (zona.width() / 5.0).max(1.0) as usize;
         let v = g.niveles(n);
         for (i, x) in v.iter().rev().enumerate() {
@@ -690,30 +752,38 @@ impl Ventana {
         if g.desde_que_empezo() > Duration::from_secs(3) && v.iter().all(|x| *x == 0) {
             ui.painter().text(zona.center(), Align2::CENTER_CENTER, "No se oye nada: revisa el micrófono", tema::normal(12.5), pal.tenue);
         }
+        self.boton_una_vez(ui, pos2(r.right() - 76.0, y));
         let descarta = aspa(ui, pos2(r.left() + 34.0, y), "sin grabar", pal) || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let k = pos2(r.right() - 34.0, y);
         let rb = ui.interact(Rect::from_center_size(k, vec2(38.0, 38.0)), ui.scope_id().with("manda voz"), Sense::click()).on_hover_text("Enviar la nota de voz").on_hover_cursor(egui::CursorIcon::PointingHand);
         ui.painter().circle_filled(k, 18.0, pal.realce);
         ui.painter().add(Shape::convex_polygon(vec![k + vec2(-5.5, -7.5), k + vec2(9.0, 0.0), k + vec2(-5.5, 7.5)], pal.sobre_realce, Stroke::NONE));
+        // Mientras se graba los demás atajos esperan.
+        let una_vez = self.aj.atajos.pulsado(ui.ctx(), &[crate::atajos::Grupo::Escribir]) == Some(crate::atajos::Cosa::EnviarUnaVez);
         let manda = rb.clicked() || (ui.memory(|m| m.focused().is_none_or(|f| f == egui::Id::unique(REDACTOR))) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)));
-        if (descarta || manda)
-            && let Some(g) = self.grabacion.take()
-        {
+        if una_vez || (manda && !descarta && self.una_vez) {
+            self.envia_una_vez();
+        } else if manda && !descarta {
+            self.manda_voz(false);
+        } else if descarta && let Some(g) = self.grabacion.take() {
             self.enfocar = true;
-            if descarta {
-                g.descarta();
-                return;
-            }
-            match g.termina() {
-                Some((ruta, segundos, onda)) => {
-                    let cita = self.cita.take().map(|m| m.id);
-                    self.motor.manda(Orden::Voz { chat: self.charla.jid.clone(), ruta, segundos, onda, cita });
-                    self.al_final();
-                }
-                None => self.avisa("No se grabó nada. Revisa el micrófono."),
-            }
+            g.descarta();
         }
         ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn manda_voz(&mut self, una_vez: bool) {
+        let Some(g) = self.grabacion.take() else { return };
+        self.enfocar = true;
+        let Some((ruta, segundos, onda)) = g.termina() else { return self.avisa("No se grabó nada. Revisa el micrófono.") };
+        let (chat, cita) = (self.charla.jid.clone(), self.cita.take().map(|m| m.id));
+        self.una_vez = false;
+        self.motor.manda(if una_vez {
+            Orden::ArchivoUnaVez { chat, ruta, texto: String::new(), cita, menciones: vec![], voz: Some((segundos, onda)) }
+        } else {
+            Orden::Voz { chat, ruta, segundos, onda, cita }
+        });
+        self.al_final();
     }
 
     // ── Buscar ───────────────────────────────────────────────────────────
@@ -1013,6 +1083,14 @@ impl Ventana {
         }
     }
 
+    pub(super) fn lee_una_vez(&mut self, chat: &str, id: &str, texto: &str) {
+        let nombra = self.charla.filas.iter().find(|f| f.m.chat == chat && f.m.id == id).map(|f| f.m.nombra.clone()).unwrap_or_default();
+        let texto = crate::formato::plano(texto, &|n| Nombres(&self.nombres).mencion(n, &nombra));
+        self.ve(PathBuf::new(), None);
+        let v = self.visor.as_mut().expect("recién puesto");
+        (v.una_vez, v.texto) = (true, Some(texto));
+    }
+
     pub(super) fn visor(&mut self, ui: &mut Ui, r: Rect) {
         let Some(mut v) = self.visor.take() else { return };
         let fondo = ui.interact(r, ui.scope_id().with("visor"), Sense::click_and_drag());
@@ -1025,11 +1103,20 @@ impl Ventana {
         }
         let foto = match &mut v.video {
             Some(x) => x.cuadro(),
-            None if voz => None,
+            None if voz || v.texto.is_some() => None,
             None => self.imagenes.archivo(&v.ruta, zona.width().max(zona.height()) * ui.ctx().pixels_per_point() * v.zoom.min(3.0)).map(|i| (i.cuadro(ui.ctx()), i.tam)),
         };
         let mut caja = Rect::NOTHING;
-        if let Some((t, tam)) = foto {
+        if let Some(t) = v.texto.clone() {
+            let g = ui.painter().layout(t, tema::normal(20.0), Color32::WHITE, zona.width().min(620.0));
+            // Si no cabe, se corre con la rueda, las flechas o arrastrando.
+            let sobra = (g.size().y - zona.height()).max(0.0);
+            let flechas = ui.input_mut(|i| i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp) as f32 - i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown) as f32);
+            v.corre.y = (v.corre.y + ui.input(|i| i.smooth_scroll_delta().y) + fondo.drag_delta().y + flechas * 60.0).clamp(-sobra, 0.0);
+            let y = if sobra > 0.0 { zona.top() } else { zona.center().y - g.size().y / 2.0 };
+            caja = Rect::from_min_size(pos2(zona.center().x - g.size().x / 2.0, y + v.corre.y), g.size());
+            ui.painter().with_clip_rect(zona).galley(caja.min, g, Color32::WHITE);
+        } else if let Some((t, tam)) = foto {
             let k = (zona.width() / tam.x).min(zona.height() / tam.y);
             let k = if v.video.is_some() { k } else { k.min(2.0) };
             // Rueda para acercar hacia el cursor; arrastrar para moverla.

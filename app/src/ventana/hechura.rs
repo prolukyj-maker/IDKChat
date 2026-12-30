@@ -59,6 +59,15 @@ pub(super) struct Haciendo {
     pub(super) por: u32,
     /// Terminó: la barra se llena antes de irse.
     fin: Option<Instant>,
+    /// Lo que se dibujó para hacerlo.
+    _dibujo: Option<Dibujo>,
+}
+/// Un archivo que solo hace falta mientras se hace el sticker.
+struct Dibujo(PathBuf);
+impl Drop for Dibujo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[derive(Clone)]
@@ -84,7 +93,7 @@ impl Ventana {
             if !con_sonido {
                 while let Some(i) = self.adjuntos.iter().position(|r| es(r, &VISUAL)) {
                     let r = self.adjuntos.remove(i);
-                    self.cocina(chat.clone(), None, r, None);
+                    self.cocina(chat.clone(), None, r, None, None);
                 }
             }
         }
@@ -120,12 +129,21 @@ impl Ventana {
         let Some((imagen, _)) = h.imagen.clone().filter(|_| !h.con_sonido || h.sonido.is_some()) else { return };
         let (chat, cita, sonido) = (h.chat.clone(), h.cita.take(), h.sonido.take());
         self.deja_hechura();
-        self.cocina(chat, cita, imagen, sonido);
+        self.cocina(chat, cita, imagen, sonido, None);
     }
-    fn cocina(&mut self, chat: String, cita: Option<String>, imagen: PathBuf, sonido: Option<PathBuf>) {
+    /// Algo que se acaba de dibujar, para el chat abierto.
+    pub(super) fn cocina_dibujo(&mut self, i: image::RgbaImage) -> image::ImageResult<()> {
+        let a = destino_libre(&self.motor.carpeta_envios(), "dibujo.png");
+        let suyo = Dibujo(a.clone());
+        i.save(&a)?;
+        let cita = self.cita.take().map(|m| m.id);
+        self.cocina(self.charla.jid.clone(), cita, a, None, Some(suyo));
+        Ok(())
+    }
+    fn cocina(&mut self, chat: String, cita: Option<String>, imagen: PathBuf, sonido: Option<PathBuf>, dibujo: Option<Dibujo>) {
         self.stickers_hechos += 1;
         let n = self.stickers_hechos;
-        self.haciendo.push(Haciendo { n, chat: chat.clone(), con_sonido: sonido.is_some(), por: 0, fin: None });
+        self.haciendo.push(Haciendo { n, chat: chat.clone(), con_sonido: sonido.is_some(), por: 0, fin: None, _dibujo: dibujo });
         self.motor.haz_sticker(Receta { n, chat, cita, imagen, sonido });
     }
     /// Vuelven los mensajes.
@@ -303,7 +321,7 @@ impl Ventana {
         let rb = ui.interact(b, ui.scope_id().with("equipo"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         rb.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "De tu equipo"));
         ui.painter().rect(b, 5, if rb.hovered() { pal.linea } else { pal.panel }, Stroke::new(1.0, pal.tenue), StrokeKind::Inside);
-        ui.painter().text(b.center(), Align2::CENTER_CENTER, "De tu equipo…", tema::normal(13.0), pal.texto);
+        ui.painter().text(b.center(), Align2::CENTER_CENTER, "De tu equipo", tema::normal(13.0), pal.texto);
         busca |= rb.clicked();
 
         let dentro = Rect::from_min_max(pos2(r.left() + 24.0, r.top() + 78.0), pos2(r.right() - 14.0, r.bottom()));

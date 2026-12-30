@@ -288,6 +288,17 @@ pub struct Chat {
     pub comunidad: Option<Comunidad>,
 }
 
+/// Lo que se sabe de un grupo antes de entrar por su enlace.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Invitacion {
+    pub codigo: String,
+    pub nombre: String,
+    pub descripcion: String,
+    pub cuantos: usize,
+    /// Alguien que administra tiene que aceptar.
+    pub aprobar: bool,
+}
+
 /// La comunidad a la que pertenece un grupo.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Comunidad {
@@ -295,6 +306,15 @@ pub struct Comunidad {
     pub nombre: String,
     /// Este es su grupo de avisos.
     pub avisos: bool,
+}
+
+/// Un grupo de una comunidad, esté yo o no.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Subgrupo {
+    pub jid: String,
+    pub nombre: String,
+    pub cuantos: Option<u32>,
+    pub estoy: bool,
 }
 
 /// Qué es un grupo dentro de su comunidad.
@@ -318,6 +338,33 @@ pub enum Conexion {
     Conectado,
     /// Con el motivo, para mostrarlo tal cual.
     Desconectado(String),
+}
+
+/// A quién le enseña WhatsApp mi última vez.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ve {
+    Todos,
+    Contactos,
+    /// Mis contactos menos algunos, que se eligen en el teléfono.
+    Salvo,
+    Nadie,
+}
+
+/// Es de la cuenta: vale también en el teléfono.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Privacidad {
+    pub ultima: Ve,
+    /// «En línea» lo ven todos; si no, los mismos que mi última vez.
+    pub en_linea: bool,
+    /// Se avisa cuando leo.
+    pub lectura: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CambioPrivacidad {
+    Ultima(Ve),
+    EnLinea(bool),
+    Lectura(bool),
 }
 
 /// De qué avisa un chat. Es de este equipo: WhatsApp no se entera.
@@ -454,6 +501,10 @@ pub enum Orden {
     PedirAlTelefono { chat: String },
     /// `menciones`: JID de las personas nombradas con @ en el texto.
     Texto { chat: String, texto: String, cita: Option<String>, menciones: Vec<String> },
+    /// Un texto que solo se puede abrir una vez. Aquí no queda lo que decía.
+    TextoUnaVez { chat: String, texto: String, cita: Option<String>, menciones: Vec<String> },
+    /// Una foto o un video así. Con `voz` (segundos y onda), una grabación.
+    ArchivoUnaVez { chat: String, ruta: PathBuf, texto: String, cita: Option<String>, menciones: Vec<String>, voz: Option<(u32, Vec<u8>)> },
     Archivo { chat: String, ruta: PathBuf, texto: String, cita: Option<String>, menciones: Vec<String> },
     /// Varias fotos o videos juntos; el texto va con el primero. Cuáles sirven
     /// lo dice `va_en_album`.
@@ -520,6 +571,16 @@ pub enum Orden {
     FotoHoja { chat: String, id: String, hoja: usize },
     /// Aceptar la invitación a un grupo; responde `ChatListo`.
     Entrar { chat: String, id: String, boton: usize },
+    /// Qué grupo es el de un enlace, sin entrar. Responde `Invitacion`, o
+    /// `ChatListo` si ya soy parte.
+    Invitacion { codigo: String },
+    /// Entrar con ese enlace; responde `ChatListo`.
+    EntraConEnlace { codigo: String, nombre: String },
+    /// Todos los grupos de una comunidad, también donde no estoy. Responde
+    /// `Comunidad`.
+    Comunidad { jid: String },
+    /// Entrar a uno de ellos; responde `ChatListo`.
+    EntraEnComunidad { comunidad: String, grupo: String, nombre: String },
     /// Mi voto completo: reemplaza al anterior, y vacío lo quita.
     Votar { chat: String, id: String, opciones: Vec<usize> },
     /// La página de un mensaje Rich; responde `Evento::Html`.
@@ -529,6 +590,10 @@ pub enum Orden {
     /// Entrar como Android, para que WhatsApp entregue lo de una sola vista.
     /// Se conecta otra vez.
     ComoAndroid(bool),
+    /// Responde `Evento::Privacidad`.
+    Privacidad,
+    /// Igual, con lo que quedó.
+    PonPrivacidad(CambioPrivacidad),
     /// Responde `Evento::Estados`.
     Estados,
     /// Se vio: aquí y, según la privacidad de la cuenta, para quien lo puso.
@@ -577,6 +642,11 @@ pub enum Evento {
     Administra { chat: String, quien: String, si: bool },
     /// El enlace para entrar a un grupo.
     Enlace { enlace: String },
+    Invitacion(Box<Invitacion>),
+    /// Sin grupos si WhatsApp no los dijo.
+    Comunidad { jid: String, grupos: Option<Vec<Subgrupo>> },
+    /// Alguna cambió: entré o salí de un grupo, o le pusieron otro.
+    ComunidadCambio,
     /// Se borraron los mensajes hasta esa hora.
     Vaciado { chat: String, hasta: i64, eliminado: bool },
     Stickers(Vec<PathBuf>),
@@ -585,6 +655,7 @@ pub enum Evento {
     HaciendoSticker { n: u64, por: u32 },
     /// Terminó; si salió bien, ya va en camino.
     StickerHecho { n: u64, res: Result<(), String> },
+    /// `jid`: el mismo con que se pidió.
     FotoGrande { jid: String, archivo: PathBuf },
     Quitado { chat: String, id: String },
     /// Cómo se llama cada quien. Solo trae a quien se conoce, aunque sea por
@@ -597,6 +668,8 @@ pub enum Evento {
     Html { chat: String, id: String, html: String },
     /// Listo para verse una vez. Quien lo recibe borra el archivo.
     UnaVez { chat: String, id: String, tipo: Tipo, archivo: PathBuf },
+    /// Lo mismo con un texto, que nunca pasa por el disco.
+    TextoUnaVez { chat: String, id: String, texto: String },
     /// Avance de la sincronización inicial, de 0 a 100.
     Sincronizando(Option<u32>),
     /// Llegaron mensajes viejos que se le pidieron al teléfono.
@@ -605,6 +678,8 @@ pub enum Evento {
     Comprimiendo { ruta: PathBuf, por: u32 },
     /// Terminó: el archivo más liviano, o por qué no se pudo.
     Comprimido { ruta: PathBuf, res: Result<PathBuf, String> },
+    /// `None`: no se pudo saber.
+    Privacidad(Option<Privacidad>),
     Aviso(String),
 }
 

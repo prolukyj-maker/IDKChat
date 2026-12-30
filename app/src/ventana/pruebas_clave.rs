@@ -140,7 +140,8 @@ fn llega(chat: &str) -> Evento {
 #[test]
 fn se_pide_venga_de_donde_venga() {
     // Bandeja, menú y segunda copia piden lo mismo: Abrir.
-    for (r, chat) in [(Recado::Abrir, ""), (Recado::Chat(MORA.into()), MORA)] {
+    let enlace = "https://chat.whatsapp.com/DEMOya";
+    for (r, chat) in [(Recado::Abrir, ""), (Recado::Chat(MORA.into()), MORA), (Recado::Enlace(enlace.into()), GRUPO)] {
         let mut m = con_clave(Vale::Cada);
         m.buzon.manda(r);
         // Sin ventana no se pide nada: solo se sale a abrir una.
@@ -149,7 +150,8 @@ fn se_pide_venga_de_donde_venga() {
         nada_a_la_vista(&h);
         assert!(h.state().charla.jid.is_empty(), "el chat no se carga hasta entrar");
         entra(&mut h, "clave");
-        assert!(!h.state().cerrada() && h.state().charla.jid == chat);
+        assert!(!h.state().cerrada());
+        hasta(&mut h, "se abre lo que se pidió", |v| v.charla.jid == chat);
         // Al cerrarla y volver, otra vez.
         h.state_mut().on_exit(None);
         let mut m = casa.borrow_mut().take().unwrap();

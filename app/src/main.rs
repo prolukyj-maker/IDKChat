@@ -4,6 +4,8 @@
 //!   idkchat --demo     chats inventados, sin WhatsApp
 //!   idkchat --datos X  usa otra carpeta de datos
 //!   idkchat --oculto   sin ventana, solo en la bandeja
+//!   idkchat --enlace X abre un enlace de WhatsApp; va de último
+//!   idkchat --enlaces  dice si los del sistema se abren aquí; con si, no o quita lo cambia
 //!   idkchat --salir    cierra el que esté abierto (solo Windows, para el instalador)
 //!   idkchat --version  dice cuál es, sin abrir nada
 
@@ -15,6 +17,7 @@ mod arrastre;
 mod aspecto;
 mod atajos;
 mod bandeja;
+mod brat;
 mod burbuja;
 mod cerrojo;
 mod colores;
@@ -23,6 +26,7 @@ mod cuando;
 mod dictado;
 mod escritorio;
 mod fondo;
+mod enlaces;
 mod especial;
 mod formato;
 mod grafica;
@@ -85,6 +89,7 @@ fn corre() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off")).init();
     let mut datos = carpeta();
     let (mut demo, mut oculto) = (false, false);
+    let mut enlace = None;
     let mut a = std::env::args_os().skip(1);
     while let Some(x) = a.next() {
         match x.to_str() {
@@ -99,9 +104,30 @@ fn corre() -> eframe::Result {
                 println!("IDKChat {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            // Viene de una página: lo que siga, aunque parezca una opción, no lo es.
+            Some("--enlace") => {
+                enlace = a.next().and_then(|u| u.into_string().ok()).filter(|u| !u.is_empty());
+                break;
+            }
+            Some("--enlaces") => {
+                let si = match a.next().as_ref().and_then(|x| x.to_str()) {
+                    Some("si") => Some(true),
+                    Some("no") => Some(false),
+                    Some("quita") => None,
+                    _ => {
+                        println!("{}", if enlaces::abre_aqui() == Some(true) { "si" } else { "no" });
+                        return Ok(());
+                    }
+                };
+                if let Err(e) = enlaces::pon(si) {
+                    eprintln!("No se pudo cambiar: {e}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             Some("--datos") => datos = a.next().map(PathBuf::from).unwrap_or(datos),
             _ => {
-                eprintln!("Uso: idkchat [--demo] [--oculto] [--datos CARPETA] [--version]");
+                eprintln!("Uso: idkchat [--demo] [--oculto] [--datos CARPETA] [--version] [--enlaces [si|no|quita]] [--enlace ENLACE]");
                 return Ok(());
             }
         }
@@ -112,7 +138,7 @@ fn corre() -> eframe::Result {
         dice_error(&format!("No se pudo usar {}: {e}", datos.display()));
         std::process::exit(1);
     }
-    let mut unica = match instancia::llega(&instancia::carpeta(&datos), &quien) {
+    let mut unica = match instancia::llega(&instancia::carpeta(&datos), &quien, enlace.as_deref()) {
         Ok(instancia::Llegada::Primera(i)) => i,
         Ok(instancia::Llegada::YaEstaba) => return Ok(()),
         Err(e) => {
@@ -143,6 +169,8 @@ fn corre() -> eframe::Result {
         aj.pausa = s;
     }
     let mut m = Memoria::nueva(motor, aj);
+    oculto &= enlace.is_none();
+    m.enlace = enlace;
     m.cerrojo = cerrojo::Cerrojo::abre((!demo).then(|| datos.join("bloqueo.json")));
     if demo && let Ok(c) = std::env::var("IDKCHAT_CLAVE") {
         let _ = m.cerrojo.pon(&c, Default::default(), cerrojo::Momento::ya());

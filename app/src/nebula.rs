@@ -19,6 +19,7 @@ const TOPE_MINI: u64 = 4 * 1024 * 1024;
 const POR_PAGINA: usize = 24;
 /// Aquí se quitan bastantes después: se piden más.
 const DE_KONACHAN: usize = 60;
+const DE_SAFEBOORU: usize = 100;
 
 // ── La carpeta ───────────────────────────────────────────────────────────
 /// Lo que sirve de fondo o de personaje.
@@ -69,29 +70,35 @@ pub fn ya_esta(v: &[Suelto], id: &str) -> Option<PathBuf> {
 pub enum Sitio {
     #[default]
     Wallhaven,
+    /// El mismo Wallhaven, solo con anime.
+    Anime,
+    MotionBgs,
     Konachan,
+    Safebooru,
     Pixabay,
 }
 impl Sitio {
-    pub const TODOS: [Sitio; 3] = [Sitio::Wallhaven, Sitio::Konachan, Sitio::Pixabay];
+    pub const TODOS: [Sitio; 6] = [Sitio::Wallhaven, Sitio::Anime, Sitio::MotionBgs, Sitio::Konachan, Sitio::Safebooru, Sitio::Pixabay];
     pub fn clave(self) -> &'static str {
-        ["wallhaven", "konachan", "pixabay"][self as usize]
+        ["wallhaven", "anime", "motionbgs", "konachan", "safebooru", "pixabay"][self as usize]
     }
     pub fn de(t: &str) -> Option<Self> {
         Self::TODOS.into_iter().find(|s| s.clave() == t)
     }
     pub fn nombre(self) -> &'static str {
-        ["Wallhaven", "Konachan", "Pixabay"][self as usize]
+        ["Wallhaven", "Wallhaven", "MotionBGs", "Konachan", "Safebooru", "Pixabay"][self as usize]
     }
     /// Lo que se encuentra en él.
     pub fn que_hay(self) -> &'static str {
-        ["Fotos y arte", "Anime", "Videos"][self as usize]
+        ["Fotos y arte", "Anime", "Videos de anime", "Anime de Konachan", "Anime de Safebooru", "Otros videos"][self as usize]
     }
     /// Los únicos sitios a los que se le pide algo suyo.
     fn casas(self) -> &'static [&'static str] {
         match self {
-            Sitio::Wallhaven => &["wallhaven.cc", "th.wallhaven.cc", "w.wallhaven.cc"],
+            Sitio::Wallhaven | Sitio::Anime => &["wallhaven.cc", "th.wallhaven.cc", "w.wallhaven.cc"],
+            Sitio::MotionBgs => &["motionbgs.com"],
             Sitio::Konachan => &["konachan.net"],
+            Sitio::Safebooru => &["safebooru.org"],
             Sitio::Pixabay => &["pixabay.com", "cdn.pixabay.com"],
         }
     }
@@ -152,7 +159,7 @@ pub struct Hallado {
     pub se_mueve: bool,
 }
 
-/// Lo que «safe» deja pasar en Konachan y no es para tener detrás de un chat.
+/// Lo que «safe» deja pasar en los de anime y no es para tener detrás de un chat.
 fn no_apto(etiqueta: &str) -> bool {
     const PARTES: [&str; 17] = ["breast", "nipple", "cleavage", "boob", "bikini", "swimsuit", "underwear", "lingerie", "pantie", "pantsu", "panty", "naked", "nude", "topless", "bottomless", "bondage", "ecchi"];
     ["ass", "bra", "thong", "cameltoe", "bath", "wet"].contains(&etiqueta) || PARTES.iter().any(|p| etiqueta.contains(p))
@@ -164,8 +171,9 @@ fn direccion(b: &Busqueda) -> String {
     let (w, h) = b.medida.minimo();
     let p = b.pagina.max(1);
     match b.sitio {
-        Sitio::Wallhaven => {
-            let mut u = format!("https://wallhaven.cc/api/v1/search?purity=100&sorting=favorites&order=desc&ratios=landscape&page={p}");
+        Sitio::Wallhaven | Sitio::Anime => {
+            let cuales = if b.sitio == Sitio::Anime { "010" } else { "111" };
+            let mut u = format!("https://wallhaven.cc/api/v1/search?categories={cuales}&purity=100&sorting=favorites&order=desc&ratios=landscape&page={p}");
             if w > 0 {
                 u += &format!("&atleast={w}x{h}");
             }
@@ -174,9 +182,16 @@ fn direccion(b: &Busqueda) -> String {
             }
             u
         }
+        // Buscando, su página lleva a la etiqueta que se parezca.
+        Sitio::MotionBgs if que.is_empty() => pagina_motion("tag:anime", p),
+        Sitio::MotionBgs => format!("https://motionbgs.com/search?q={}", escapa(&que)),
+        Sitio::Safebooru => {
+            let mut t = etiquetas(&que);
+            t.extend([format!("width:>={}", w.max(1280)), format!("height:>={}", h.max(720)), "sort:score:desc".into(), "rating:general".into()]);
+            format!("https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1&limit={DE_SAFEBOORU}&pid={}&tags={}", p - 1, escapa(&t.join(" ")))
+        }
         Sitio::Konachan => {
-            // La clasificación no se cambia desde la búsqueda.
-            let mut t: Vec<String> = que.to_lowercase().split(' ').filter(|t| !t.is_empty() && !t.trim_start_matches(['-', '~']).starts_with("rating")).take(6).map(str::to_owned).collect();
+            let mut t = etiquetas(&que);
             if w > 0 {
                 t.extend([format!("width:>={w}"), format!("height:>={h}")]);
             }
@@ -198,26 +213,68 @@ fn direccion(b: &Busqueda) -> String {
         }
     }
 }
+/// La clasificación y el orden no se cambian desde la búsqueda.
+fn etiquetas(que: &str) -> Vec<String> {
+    let fija = |t: &str| ["rating", "sort", "order"].iter().any(|k| t.trim_start_matches(['-', '~', '(', '{']).starts_with(k));
+    que.to_lowercase().split(' ').filter(|t| !t.is_empty() && !fija(t)).take(6).map(str::to_owned).collect()
+}
+fn pagina_motion(etiqueta: &str, p: u32) -> String {
+    format!("https://motionbgs.com/{etiqueta}/{}", if p > 1 { format!("{p}/") } else { String::new() })
+}
 fn escapa(t: &str) -> String {
     t.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// Lo encontrado, y si queda más. Tarda: va en su propio hilo.
 pub fn busca(b: &Busqueda) -> Result<(Vec<Hallado>, bool), String> {
-    busca_en(b, &direccion(b))
+    let mut url = direccion(b);
+    if b.sitio == Sitio::MotionBgs && b.pagina > 1 && !b.que.trim().is_empty() {
+        // La página que sigue es de la etiqueta a la que llevó la búsqueda.
+        let v = de_motion(&texto(b.sitio, &url)?);
+        let Some(e) = v["sigue"].as_str() else { return Ok((vec![], false)) };
+        url = pagina_motion(e, b.pagina);
+    }
+    busca_en(b, &url)
+}
+fn texto(sitio: Sitio, url: &str) -> Result<String, String> {
+    let mut r = pide(sitio, url, Duration::from_secs(25), true)?;
+    r.body_mut().with_config().limit(8 << 20).read_to_string().map_err(|_| format!("la respuesta de {} llegó cortada", sitio.nombre()))
+}
+/// MotionBGs solo tiene su página: de ella se saca cada video, con su número, y
+/// la etiqueta donde siguen los demás.
+fn de_motion(t: &str) -> Value {
+    let entre = |t: &str, a: &str, b: &str| t.split_once(a).and_then(|x| x.1.split_once(b)).map(|x| x.0.to_owned());
+    let uno = |x: &str| {
+        let x = x.split("</a>").next()?;
+        let mini = entre(x, "/i/c/364x205/media/", ".jpg")?;
+        Some(serde_json::json!({ "id": mini.split('/').next()?.parse::<u32>().ok()?, "mini": mini, "nombre": entre(x, " href=/", ">")?, "4k": x.contains(" 4K ") }))
+    };
+    let sigue = t.split("<link ").find(|x| x.split('>').next().is_some_and(|x| x.ends_with("rel=next"))).and_then(|x| entre(x, "https://motionbgs.com/", "/"));
+    serde_json::json!({ "data": t.split("<a title=").skip(1).filter_map(uno).collect::<Vec<_>>(), "sigue": sigue.filter(|e| e.starts_with("tag:")) })
 }
 fn busca_en(b: &Busqueda, url: &str) -> Result<(Vec<Hallado>, bool), String> {
     let n = b.sitio.nombre();
-    let mut r = pide(b.sitio, url, Duration::from_secs(25), true)?;
-    let t = r.body_mut().with_config().limit(8 << 20).read_to_string().map_err(|_| format!("la respuesta de {n} llegó cortada"))?;
-    let v: Value = serde_json::from_str(&t).map_err(|_| format!("{n} contestó algo que no se entiende. Puede estar en mantenimiento"))?;
+    let t = texto(b.sitio, url)?;
+    let r = match b.sitio {
+        Sitio::MotionBgs if !t.contains("motionbgs.com") => return Err(format!("{n} contestó algo que no se entiende. Puede estar en mantenimiento")),
+        Sitio::MotionBgs => Ok(de_motion(&t)),
+        // Sin resultados no contesta nada.
+        Sitio::Safebooru if t.trim().is_empty() => Ok(Value::Array(vec![])),
+        _ => serde_json::from_str(&t),
+    };
+    let v: Value = r.map_err(|_| format!("{n} contestó algo que no se entiende. Puede estar en mantenimiento"))?;
     lee(b, &v).ok_or_else(|| format!("{n} no aceptó esa búsqueda"))
 }
 fn lee(b: &Busqueda, v: &Value) -> Option<(Vec<Hallado>, bool)> {
     let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     let n = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
     let (todos, mas) = match b.sitio {
-        Sitio::Wallhaven => (v["data"].as_array()?, n(&v["meta"]["current_page"]) < n(&v["meta"]["last_page"])),
+        Sitio::MotionBgs => (v["data"].as_array()?, v["sigue"].is_string()),
+        Sitio::Safebooru => {
+            let a = v.as_array()?;
+            (a, a.len() >= DE_SAFEBOORU)
+        }
+        Sitio::Wallhaven | Sitio::Anime => (v["data"].as_array()?, n(&v["meta"]["current_page"]) < n(&v["meta"]["last_page"])),
         Sitio::Konachan => {
             let a = v.as_array()?;
             (a, a.len() >= DE_KONACHAN)
@@ -229,7 +286,25 @@ fn lee(b: &Busqueda, v: &Value) -> Option<(Vec<Hallado>, bool)> {
     };
     let uno = |x: &Value| {
         let h = match b.sitio {
-            Sitio::Wallhaven => {
+            Sitio::MotionBgs => {
+                let (id, nombre, cuatro_k) = (n(&x["id"]), s(&x["nombre"]), x["4k"] == true);
+                let grande = b.medida == Medida::CuatroK;
+                if (grande && !cuatro_k) || nombre.is_empty() || !nombre.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)) || nombre.split('-').any(no_apto) {
+                    return None;
+                }
+                Hallado {
+                    sitio: b.sitio,
+                    id: format!("mb{id}"),
+                    titulo: nombre.replace('-', " "),
+                    autor: String::new(),
+                    medida: if grande { (3840, 2160) } else { (1920, 1080) },
+                    mini: format!("https://motionbgs.com/i/c/364x205/media/{}.jpg", s(&x["mini"])),
+                    url: format!("https://motionbgs.com/dl/{}/{id}/", if grande { "4k" } else { "hd" }),
+                    pagina: format!("https://motionbgs.com/{nombre}"),
+                    se_mueve: true,
+                }
+            }
+            Sitio::Wallhaven | Sitio::Anime => {
                 if x["purity"] != "sfw" {
                     return None;
                 }
@@ -239,22 +314,24 @@ fn lee(b: &Busqueda, v: &Value) -> Option<(Vec<Hallado>, bool)> {
                 let titulo = if b.que.trim().is_empty() { "Wallhaven".into() } else { b.que.trim().to_owned() };
                 Hallado { sitio: b.sitio, id: format!("wh{id}"), titulo, autor: String::new(), medida, mini: s(&x["thumbs"]["large"]), url: s(&x["path"]), pagina: format!("https://wallhaven.cc/w/{id}"), se_mueve: false }
             }
-            Sitio::Konachan => {
+            Sitio::Konachan | Sitio::Safebooru => {
+                let kona = b.sitio == Sitio::Konachan;
                 let etiquetas = s(&x["tags"]);
-                if x["rating"] != "s" || x["status"] == "deleted" || n(&x["width"]) < n(&x["height"]) || etiquetas.split(' ').any(no_apto) {
+                let quieta = [".jpg", ".jpeg", ".png", ".webp"].iter().any(|e| s(&x["file_url"]).ends_with(e));
+                if !quieta || x["rating"] != if kona { "s" } else { "general" } || x["status"] == "deleted" || n(&x["width"]) < n(&x["height"]) || etiquetas.split(' ').any(no_apto) {
                     return None;
                 }
                 let id = n(&x["id"]);
                 let titulo: Vec<_> = etiquetas.split(' ').filter(|t| !t.is_empty() && *t != "tagme").take(4).map(|t| t.replace('_', " ")).collect();
                 Hallado {
                     sitio: b.sitio,
-                    id: format!("kc{id}"),
-                    titulo: if titulo.is_empty() { "Konachan".into() } else { titulo.join(", ") },
+                    id: format!("{}{id}", if kona { "kc" } else { "sb" }),
+                    titulo: if titulo.is_empty() { b.sitio.nombre().into() } else { titulo.join(", ") },
                     autor: s(&x["author"]),
                     medida: (n(&x["width"]), n(&x["height"])),
                     mini: s(&x["preview_url"]),
                     url: s(&x["file_url"]),
-                    pagina: format!("https://konachan.net/post/show/{id}"),
+                    pagina: if kona { format!("https://konachan.net/post/show/{id}") } else { format!("https://safebooru.org/index.php?page=post&s=view&id={id}") },
                     se_mueve: false,
                 }
             }
@@ -286,7 +363,7 @@ fn lee(b: &Busqueda, v: &Value) -> Option<(Vec<Hallado>, bool)> {
 // ── La red ───────────────────────────────────────────────────────────────
 /// Cuándo se le puede volver a pedir algo a cada sitio, y hasta cuándo dijo
 /// que esperáramos.
-static RITMO: Mutex<[(Option<Instant>, Option<Instant>); 3]> = Mutex::new([(None, None); 3]);
+static RITMO: Mutex<[(Option<Instant>, Option<Instant>); 6]> = Mutex::new([(None, None); 6]);
 const ENTRE: Duration = Duration::from_secs(1);
 
 fn pide(sitio: Sitio, url: &str, plazo: Duration, despacio: bool) -> Result<ureq::http::Response<ureq::Body>, String> {
@@ -476,6 +553,10 @@ mod pruebas {
         assert!(u.contains("purity=100&") && u.contains("&q=cielo%20azul%26purity%3D111") && u.contains("atleast=1920x1080") && u.contains("page=2"), "{u}");
         let u = direccion(&b(Sitio::Konachan, "Night_Sky rating:e -rating:safe ~rating:q", Medida::CuatroK));
         assert!(u.ends_with("tags=night_sky%20width%3A%3E%3D3840%20height%3A%3E%3D2160%20rating%3Asafe"), "{u}");
+        assert!(direccion(&b(Sitio::Anime, "x", Medida::Cualquiera)).contains("categories=010&purity=100&"));
+        let u = direccion(&b(Sitio::Safebooru, "Scenery rating:explicit -rating:general {rating:e sort:id", Medida::FullHd));
+        assert!(u.ends_with("pid=1&tags=scenery%20width%3A%3E%3D1920%20height%3A%3E%3D1080%20sort%3Ascore%3Adesc%20rating%3Ageneral"), "{u}");
+        assert_eq!(direccion(&b(Sitio::MotionBgs, "", Medida::Cualquiera)), "https://motionbgs.com/tag:anime/2/");
         let u = direccion(&b(Sitio::Pixabay, "mar", Medida::Cualquiera));
         assert!(u.contains("safesearch=true") && u.contains("key=K%201&") && u.contains("&q=mar"), "{u}");
         for s in Sitio::TODOS {
@@ -517,8 +598,26 @@ mod pruebas {
             "tiny": {"url": "https://cdn.pixabay.com/video/t.mp4", "size": 900_000, "thumbnail": "https://cdn.pixabay.com/video/t.jpg"}}}]});
         let (h, mas) = lee(&b(Sitio::Pixabay, "mar", Medida::Cualquiera), &v).unwrap();
         assert!(mas && h[0].se_mueve && h[0].medida == (1920, 1080), "el de 4K pesa demasiado: {h:?}");
+        let s = |id: u32, rating: &str, tags: &str, ext: &str| json!({"id": id, "rating": rating, "tags": tags, "width": 1920, "height": 1080, "file_url": format!("https://safebooru.org/images/1/a.{ext}"), "preview_url": "https://safebooru.org/thumbnails/1/a.jpg"});
+        let v = json!([s(1, "general", "city night", "png"), s(2, "questionable", "city", "png"), s(3, "general", "bikini", "png"), s(4, "general", "city", "mp4")]);
+        let (h, mas) = lee(&b(Sitio::Safebooru, "", Medida::Cualquiera), &v).unwrap();
+        assert!(!mas && h.len() == 1 && h[0].id == "sb1");
         // Un error con forma de respuesta.
         assert!(lee(&b(Sitio::Konachan, "", Medida::Cualquiera), &json!({"success": false})).is_none());
+    }
+
+    #[test]
+    fn los_videos_de_anime_salen_de_la_pagina() {
+        let uno = |id: u32, n: &str, k: &str| format!(r#"<a title="X &amp; Y" href=/{n}> <figure><source srcset=/i/c/364x205/media/{id}/{n}.3840x2160.jpg.webp type=image/webp><img src=/i/c/364x205/media/{id}/{n}.3840x2160.jpg></figure> <span class=ttl>X</span> <span class=frm> {k} </span> </a>"#);
+        let t = format!("<link href=https://motionbgs.com/tag:naruto-art/ rel=canonical><link href=https://motionbgs.com/tag:naruto-art/2/ rel=next><a title=\"Otro\" href=/tag:car/>Car</a>{}{}{}", uno(10050, "galaxy-eyes", "4K"), uno(7, "girl-in-bikini", "4K"), uno(8, "old-one", "HD"));
+        let v = de_motion(&t);
+        assert_eq!(v["sigue"], "tag:naruto-art");
+        let (h, mas) = lee(&b(Sitio::MotionBgs, "naruto", Medida::Cualquiera), &v).unwrap();
+        assert!(mas && h.iter().map(|h| h.id.as_str()).eq(["mb10050", "mb8"]));
+        assert_eq!((h[0].titulo.as_str(), h[0].url.as_str(), h[0].mini.as_str()), ("galaxy eyes", "https://motionbgs.com/dl/hd/10050/", "https://motionbgs.com/i/c/364x205/media/10050/galaxy-eyes.3840x2160.jpg"));
+        let (h, _) = lee(&b(Sitio::MotionBgs, "", Medida::CuatroK), &v).unwrap();
+        assert!(h.len() == 1 && h[0].url.contains("/dl/4k/10050/"));
+        assert_eq!(de_motion("<html>nada</html>"), json!({"data": [], "sigue": null}));
     }
 
     #[test]
@@ -579,18 +678,25 @@ mod pruebas {
     }
 
     /// A mano: `cargo test --release sitios_de_verdad -- --ignored`. Busca una vez en cada
-    /// sitio y mira una miniatura; no guarda nada.
+    /// sitio, mira una miniatura y baja un video, que se borra.
     #[test]
     #[ignore = "sale a internet"]
     fn sitios_de_verdad() {
-        for (sitio, que) in [(Sitio::Wallhaven, "forest"), (Sitio::Wallhaven, ""), (Sitio::Konachan, "scenic"), (Sitio::Konachan, "")] {
+        for (sitio, que) in [(Sitio::Wallhaven, "forest"), (Sitio::Wallhaven, ""), (Sitio::Anime, "naruto"), (Sitio::Anime, ""), (Sitio::MotionBgs, "naruto"), (Sitio::MotionBgs, ""), (Sitio::Safebooru, "scenery"), (Sitio::Safebooru, ""), (Sitio::Konachan, "scenic"), (Sitio::Konachan, "")] {
             for medida in [Medida::Cualquiera, Medida::FullHd] {
                 let (v, mas) = busca(&Busqueda { sitio, que: que.into(), medida, pagina: 1, llave: String::new() }).unwrap();
                 println!("{sitio:?} «{que}» {medida:?}: {} mas={mas} {:?}", v.len(), v.first().map(|h| (&h.titulo, h.medida)));
                 assert!(v.len() > 5 && mas);
+                let (w, _) = busca(&Busqueda { sitio, que: que.into(), medida, pagina: 2, llave: String::new() }).unwrap();
+                assert!(!w.is_empty() && w[0].id != v[0].id, "la segunda página es otra");
                 assert!(v.iter().all(|h| h.medida.0 >= h.medida.1 && h.medida.0 >= medida.minimo().0));
                 miniatura(sitio, &v[0].mini, 320).unwrap();
             }
         }
+        // Los videos salen de una página y no de un servicio: que de verdad bajen.
+        let d = tempfile::tempdir().unwrap();
+        let (v, _) = busca(&Busqueda { sitio: Sitio::MotionBgs, pagina: 1, ..Default::default() }).unwrap();
+        let r = baja(&v[0], d.path(), &Default::default(), || {}).unwrap();
+        assert!(r.extension().is_some_and(|e| e == "mp4"), "{r:?}");
     }
 }

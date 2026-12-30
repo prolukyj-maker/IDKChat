@@ -51,6 +51,10 @@ function Instalar-IDKChat {
         $enlace.Description = 'WhatsApp de escritorio'
         $enlace.Save()
 
+        # Los enlaces de WhatsApp se abren aquí. Solo la primera vez: después
+        # manda lo que se elija en el menú.
+        if (-not (Test-Path 'HKCU:\Software\IDKChat')) { Start-Process $programa -ArgumentList '--enlaces', 'si' -Wait }
+
         # Para quitarlo desde Configuración. Sin tildes: PowerShell 5 lee mal
         # los archivos UTF-8 sin marca.
         $quitar = Join-Path $carpeta 'quitar.ps1'
@@ -59,6 +63,7 @@ function Instalar-IDKChat {
 $carpeta = $PSScriptRoot
 $programa = Join-Path $carpeta 'IDKChat.exe'
 Get-Process -Name IDKChat -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $programa } | Stop-Process -Force -PassThru | Wait-Process
+Start-Process $programa -ArgumentList '--enlaces', 'quita' -Wait
 $acceso = Join-Path ([Environment]::GetFolderPath('Programs')) 'IDKChat.lnk'
 if ((Test-Path $acceso) -and (New-Object -ComObject WScript.Shell).CreateShortcut($acceso).TargetPath -eq $programa) { Remove-Item $acceso }
 Remove-Item -Recurse -Force 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\idkchat-rs' -ErrorAction SilentlyContinue

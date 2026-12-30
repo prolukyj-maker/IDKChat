@@ -4,6 +4,7 @@
 //! pide a la primera que se muestre y termina.
 
 use crate::fondo::{Buzon, Recado};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub enum Llegada {
@@ -39,17 +40,18 @@ fn pon_oido(enchufe: &Path) -> std::io::Result<Oido> {
 }
 
 #[cfg(unix)]
-fn toca(enchufe: &Path) -> std::io::Result<()> {
-    std::os::unix::net::UnixStream::connect(enchufe).map(drop)
+fn toca(enchufe: &Path) -> std::io::Result<impl std::io::Write> {
+    std::os::unix::net::UnixStream::connect(enchufe)
 }
 #[cfg(not(unix))]
-fn toca(enchufe: &Path) -> std::io::Result<()> {
+fn toca(enchufe: &Path) -> std::io::Result<impl std::io::Write> {
     let p: u16 = std::fs::read_to_string(enchufe)?.trim().parse().map_err(std::io::Error::other)?;
-    std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, p)).map(drop)
+    std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, p))
 }
 
-/// `datos` distingue unas copias de otras.
-pub fn llega(dir: &Path, datos: &Path) -> std::io::Result<Llegada> {
+/// `datos` distingue unas copias de otras. `enlace`: lo que hay que abrir, por
+/// si ya hay otra que lo haga.
+pub fn llega(dir: &Path, datos: &Path, enlace: Option<&str>) -> std::io::Result<Llegada> {
     use std::hash::{Hash, Hasher};
     // La primera vez, y con la demostración, puede no estar.
     std::fs::create_dir_all(dir)?;
@@ -69,19 +71,19 @@ pub fn llega(dir: &Path, datos: &Path) -> std::io::Result<Llegada> {
             }))
         }
         Err(std::fs::TryLockError::WouldBlock) => {
-            llama(&enchufe)?;
+            llama(&enchufe, enlace)?;
             Ok(Llegada::YaEstaba)
         }
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
 }
 
-fn llama(enchufe: &Path) -> std::io::Result<()> {
+fn llama(enchufe: &Path, enlace: Option<&str>) -> std::io::Result<()> {
     // La otra puede estar todavía arrancando.
     let mut r = Ok(());
     for _ in 0..20 {
         match toca(enchufe) {
-            Ok(()) => return Ok(()),
+            Ok(mut o) => return o.write_all(enlace.unwrap_or_default().as_bytes()),
             Err(e) => r = Err(e),
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -94,9 +96,16 @@ impl Instancia {
     pub fn atiende(&mut self, buzon: Buzon) {
         if let Some(o) = self.oye.take() {
             std::thread::spawn(move || {
-                // No se lee nada: conectarse ya es el recado.
-                for _ in o.incoming().flatten() {
-                    buzon.manda(Recado::Abrir);
+                for c in o.incoming().flatten() {
+                    // Conectarse ya es el recado; si además trae algo, es un
+                    // enlace. Quien se quede callado no detiene a los demás.
+                    let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+                    let mut t = vec![];
+                    let _ = c.take(crate::enlaces::TOPE as u64 + 1).read_to_end(&mut t);
+                    buzon.manda(match String::from_utf8(t) {
+                        Ok(t) if !t.is_empty() => Recado::Enlace(t),
+                        _ => Recado::Abrir,
+                    });
                 }
             });
         }
@@ -173,15 +182,19 @@ mod pruebas {
         let d = tempfile::Builder::new().tempdir_in(t.path()).unwrap();
         std::fs::remove_dir(d.path()).unwrap();
         let datos = d.path().join("datos");
-        let Llegada::Primera(mut a) = llega(d.path(), &datos).unwrap() else { panic!("no había otra") };
+        let Llegada::Primera(mut a) = llega(d.path(), &datos, None).unwrap() else { panic!("no había otra") };
         let m = crate::fondo::Memoria::nueva(idkchat_motor::Motor::demo(), Default::default());
         a.atiende(m.buzon.clone());
-        assert!(matches!(llega(d.path(), &datos).unwrap(), Llegada::YaEstaba));
+        assert!(matches!(llega(d.path(), &datos, None).unwrap(), Llegada::YaEstaba));
         assert_eq!(m.recados.recv_timeout(std::time::Duration::from_secs(2)), Ok(Recado::Abrir));
+        // Con un enlace, lo abre la primera.
+        let u = "whatsapp://send?phone=573001234567&text=ma%C3%B1ana";
+        assert!(matches!(llega(d.path(), &datos, Some(u)).unwrap(), Llegada::YaEstaba));
+        assert_eq!(m.recados.recv_timeout(std::time::Duration::from_secs(2)), Ok(Recado::Enlace(u.into())));
         // Otra carpeta de datos es otra cuenta: no estorba.
-        assert!(matches!(llega(d.path(), &d.path().join("otros")).unwrap(), Llegada::Primera(_)));
+        assert!(matches!(llega(d.path(), &d.path().join("otros"), None).unwrap(), Llegada::Primera(_)));
         drop(a);
-        assert!(matches!(llega(d.path(), &datos).unwrap(), Llegada::Primera(_)));
+        assert!(matches!(llega(d.path(), &datos, None).unwrap(), Llegada::Primera(_)));
     }
 
     #[test]

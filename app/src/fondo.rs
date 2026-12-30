@@ -24,6 +24,8 @@ use std::time::Duration;
 pub enum Recado {
     Abrir,
     Chat(String),
+    /// Un enlace de WhatsApp que se tocó en otra parte.
+    Enlace(String),
     /// Contestar desde el aviso.
     Responde(Recibido),
     Leido(String),
@@ -90,6 +92,8 @@ pub struct Memoria {
     pub borradores: HashMap<String, String>,
     /// El chat que estaba abierto, para volver a él.
     pub abierto: String,
+    /// El enlace por el que se abre la ventana.
+    pub enlace: Option<String>,
     /// Se pidió salir del todo, no solo cerrar la ventana.
     pub salir: bool,
     /// Y volver a abrir: se instaló otra versión.
@@ -118,6 +122,7 @@ impl Memoria {
             stickers: vec![],
             borradores: HashMap::new(),
             abierto: String::new(),
+            enlace: None,
             salir: false,
             reabrir: false,
         }
@@ -159,6 +164,10 @@ impl Memoria {
                 Some(Recado::Abrir) => return Sigue::Ventana,
                 Some(Recado::Chat(j)) => {
                     self.abierto = j;
+                    return Sigue::Ventana;
+                }
+                Some(Recado::Enlace(u)) => {
+                    self.enlace = Some(u);
                     return Sigue::Ventana;
                 }
                 Some(Recado::Responde(r)) => return Sigue::Responde(r),

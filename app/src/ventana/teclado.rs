@@ -200,7 +200,7 @@ impl Comandos {
 impl Ventana {
     /// Hay algo encima que se queda con las teclas.
     pub(super) fn tapado(&self) -> bool {
-        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.galeria.is_some() || self.novedades.abierta || self.tutorial.is_some() || self.llave.formulario.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.mirando.is_some() || self.panel.is_some() || self.comunidad.is_some() || self.solicitudes.is_some() || self.hechura.is_some() || self.grabacion.is_some() || self.comodo.abierto() || self.atrasado().is_some()
+        self.habia_menu || self.privacidad.is_some() || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.galeria.is_some() || self.novedades.abierta || self.tutorial.is_some() || self.llave.formulario.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.mirando.is_some() || self.panel.is_some() || self.comunidad.is_some() || self.solicitudes.is_some() || self.hechura.is_some() || self.grabacion.is_some() || self.comodo.abierto() || self.atrasado().is_some()
     }
 
     pub(super) fn a_zona(&mut self, ctx: &egui::Context, z: Zona) {
@@ -259,7 +259,7 @@ impl Ventana {
         }
         // Con una ventanita encima, los atajos de siempre esperan. La paleta y
         // la ayuda sí se cierran con la misma tecla que las abre.
-        if self.tutorial.is_some() || self.galeria.is_some() || self.novedades.abierta || self.solicitudes.is_some() || self.hechura.is_some() || self.pregunta.is_some() || self.llave.formulario.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.grabacion.is_some() || self.habia_menu || self.comodo.abierto() || self.atrasado().is_some() {
+        if self.privacidad.is_some() || self.tutorial.is_some() || self.galeria.is_some() || self.novedades.abierta || self.solicitudes.is_some() || self.hechura.is_some() || self.pregunta.is_some() || self.llave.formulario.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.grabacion.is_some() || self.habia_menu || self.comodo.abierto() || self.atrasado().is_some() {
             return;
         }
         if let Some(c) = self.aj.atajos.pulsado(ctx, &Grupo::SIEMPRE) {
@@ -435,7 +435,7 @@ impl Ventana {
             Cosa::Icono => self.abre_gusto_en(Seccion::Mas, false),
             Cosa::Galeria => {
                 self.abre_gusto_en(Seccion::Fondos, false);
-                self.abre_galeria(ctx, galeria::Para::Fondo);
+                self.abre_galeria(ctx, galeria::Para::Fondo, false);
             }
             Cosa::Musica => self.alterna_musica(),
             Cosa::DePantalla => {
@@ -476,6 +476,18 @@ impl Ventana {
                 let si = !crate::instancia::inicia_solo().unwrap_or(false);
                 match crate::instancia::pon_inicio(si) {
                     Ok(()) => self.avisa(if si { "Se abrirá solo, sin ventana, al iniciar sesión" } else { "Ya no se abrirá solo" }),
+                    Err(e) => self.avisa(format!("No se pudo cambiar: {e}")),
+                }
+            }
+            Cosa::Enlaces => {
+                let si = !crate::enlaces::abre_aqui().unwrap_or(false);
+                match crate::enlaces::pon(Some(si)) {
+                    // Windows no deja que una app se elija sola si ya había otra.
+                    Ok(()) if si && crate::enlaces::abre_aqui() == Some(false) => {
+                        self.avisa("Elige IDKChat para los enlaces de WhatsApp en la ventana que se abrió");
+                        abre_pagina_web("ms-settings:defaultapps?registeredAppUser=IDKChat".as_ref());
+                    }
+                    Ok(()) => self.avisa(if si { "Los enlaces de WhatsApp se abren en IDKChat" } else { "Los enlaces de WhatsApp ya no se abren aquí" }),
                     Err(e) => self.avisa(format!("No se pudo cambiar: {e}")),
                 }
             }
@@ -533,6 +545,7 @@ impl Ventana {
             Cosa::Bloquear => self.bloquea(),
             Cosa::Clave => self.llave.formulario = Some(crate::puerta::Formulario::nuevo(&self.cerrojo)),
             Cosa::Avisos => self.abre_pagina(Pagina::Avisos),
+            Cosa::Privacidad => self.abre_privacidad(),
             Cosa::NuevoGrupo => self.abre_pagina(Pagina::NuevoGrupo(vec![])),
             Cosa::Respuestas => self.abre_pagina(Pagina::Respuestas),
             Cosa::Destacados => self.abre_pagina(Pagina::Destacados),
@@ -592,6 +605,7 @@ impl Ventana {
                 }
             }
             Cosa::Programar => self.pide_programar(),
+            Cosa::EnviarUnaVez => self.envia_una_vez(),
             Cosa::Grabar => self.graba(ctx),
             _ => {}
         }
@@ -643,7 +657,7 @@ impl Ventana {
             let reacciona = a == Accion::Responder;
             pon(t, a);
             if reacciona {
-                pon("Reaccionar…".into(), Accion::MasReacciones);
+                pon("Reaccionar".into(), Accion::MasReacciones);
             }
         }
         for (_, u) in crate::formato::enlaces(&m.texto) {
@@ -700,6 +714,10 @@ impl Ventana {
                         Cosa::SegundoPlano if !crate::fondo::SE_PUEDE => continue,
                         Cosa::SegundoPlano => sino(self.aj.segundo_plano),
                         Cosa::UnaVez => sino(self.aj.una_vez),
+                        Cosa::Enlaces => match crate::enlaces::abre_aqui() {
+                            None => continue,
+                            Some(x) => sino(x),
+                        },
                         Cosa::InicioSolo => match crate::instancia::inicia_solo() {
                             None => continue,
                             Some(x) => sino(x),
@@ -1056,7 +1074,8 @@ impl Ventana {
             return;
         }
         suelta_foco(ctx);
-        self.enfocar = self.zona == Zona::Escribir && !self.charla.jid.is_empty();
+        // Con el panel de la comunidad abierto, las teclas siguen siendo suyas.
+        self.enfocar = self.zona == Zona::Escribir && !self.charla.jid.is_empty() && self.comunidad.is_none();
     }
 
     // ── Foco siempre visible ─────────────────────────────────────────────

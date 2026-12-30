@@ -179,7 +179,13 @@ pub fn decodifica(m: &wa::Message) -> Decodificado {
             b.video_message.as_option().and_then(|x| x.media_key.as_ref()),
             b.audio_message.as_option().and_then(|x| x.media_key.as_ref()),
         ];
-        let reserva = if clave.iter().any(Option::is_some) { c.crudo } else { vec![] };
+        let reserva = if clave.iter().any(Option::is_some) {
+            c.crudo
+        } else if c.tipo == Tipo::Texto && !c.texto.is_empty() {
+            b.encode_to_vec()
+        } else {
+            vec![]
+        };
         c = Contenido { tipo: Tipo::UnaVez, expira: c.expira, extra, reserva, ..Default::default() };
     }
     let x = m.context_info();
@@ -751,6 +757,18 @@ mod pruebas {
         assert!(c.crudo.is_empty() && c.mini.is_empty() && c.texto.is_empty());
         assert_eq!(c.extra, Extra::UnaVez { que: Tipo::Imagen, estado: UnaVez::Telefono });
         assert!(!c.reserva.is_empty(), "lo que permite abrirla va aparte");
+    }
+
+    #[test]
+    fn un_texto_de_una_sola_vista_no_se_lee_sin_abrirlo() {
+        let mut m = wa::Message::text_with_context("secreto", Default::default());
+        m.extended_text_message.as_option_mut().unwrap().view_once = Some(true);
+        let c = como(&m);
+        assert_eq!((c.tipo, c.texto.as_str()), (Tipo::UnaVez, ""));
+        assert_eq!(c.extra, Extra::UnaVez { que: Tipo::Texto, estado: UnaVez::Telefono });
+        assert!(c.crudo.is_empty());
+        let vuelta = protobuf_codec::message_decode(&c.reserva[..]).unwrap();
+        assert_eq!(vuelta.text_content(), Some("secreto"));
     }
 
     #[test]

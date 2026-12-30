@@ -39,7 +39,7 @@ pub fn imagen() -> Result<PathBuf, String> {
         v.extend(rutas(&lee(&casa.join(".cache/wal/wal")), &casa));
         v.extend(lee(&casa.join(".fehbg")).split('\'').flat_map(|t| rutas(t, &casa)));
     }
-    v.into_iter().find(sirve).ok_or_else(|| "no se encontró el fondo de pantalla. Elige la imagen con «De una imagen…»".into())
+    v.into_iter().find(sirve).ok_or_else(|| "no se encontró el fondo de pantalla. Elige la imagen con «De una imagen»".into())
 }
 
 fn corre(programa: &str, args: &[&str]) -> String {

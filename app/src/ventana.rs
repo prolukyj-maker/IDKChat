@@ -38,6 +38,7 @@ mod gusto;
 mod hechura;
 mod llave;
 mod novedades;
+mod privacidad;
 mod punto;
 mod solicitudes;
 mod teclado;
@@ -215,8 +216,16 @@ pub struct Ventana {
     solicitudes: Option<solicitudes::Solicitudes>,
     /// El comando con punto elegido con las flechas.
     punto_i: Option<usize>,
+    /// Un enlace que espera a que haya conexión.
+    enlace: Option<crate::enlaces::Vinculo>,
+    /// El texto que pedía escribir un enlace, y si ya se sabe en qué chat.
+    para_escribir: Option<(String, bool)>,
+    caras: punto::Caras,
     /// A quién avisar con lo que se va a enviar, y si ya dijo que sí.
     van_todos: Vec<String>,
+    privacidad: Option<privacidad::Panel>,
+    /// Lo próximo que se envíe se abre una sola vez. Se apaga al salir.
+    una_vez: bool,
     seguro: bool,
     /// Cuánto se ven los mensajes, de 0 a 1.
     velo: f32,
@@ -234,6 +243,8 @@ pub struct Ventana {
     en_chat: Option<EnChat>,
     /// Los grupos de la comunidad, a la derecha.
     comunidad: Option<comunidad::Lateral>,
+    /// Todos los grupos de cada comunidad que se ha mirado, también donde no estoy.
+    subgrupos: HashMap<String, Vec<idkchat_motor::Subgrupo>>,
     reenvio: Option<Reenvio>,
     foto_grande: Option<String>,
     enfocar: bool,
@@ -370,7 +381,7 @@ impl Ventana {
         let envios = m.motor.carpeta_envios();
         let mut selector = Selector::nuevo(m.aj.emojis.clone());
         selector.pon_stickers(m.stickers);
-        let abierto = m.abierto;
+        let (abierto, enlace) = (m.abierto, m.enlace);
         let ensena = m.aj.archivo.is_some() && !m.aj.tutorial;
         let mut v = Ventana {
             portapapeles: Portapapeles::nuevo(envios.clone()),
@@ -386,7 +397,12 @@ impl Ventana {
             para_hechura: false,
             solicitudes: None,
             punto_i: None,
+            enlace: None,
+            para_escribir: None,
+            caras: Default::default(),
             van_todos: vec![],
+            privacidad: None,
+            una_vez: false,
             seguro: false,
             velo: 1.0,
             audio: None,
@@ -401,6 +417,7 @@ impl Ventana {
             buscado: Default::default(),
             en_chat: None,
             comunidad: None,
+            subgrupos: HashMap::new(),
             reenvio: None,
             foto_grande: None,
             editando: None,
@@ -490,6 +507,9 @@ impl Ventana {
         if !abierto.is_empty() {
             v.recibe(ctx, Recado::Chat(abierto));
         }
+        if let Some(u) = enlace {
+            v.recibe(ctx, Recado::Enlace(u));
+        }
         v
     }
 
@@ -569,20 +589,32 @@ impl Ventana {
                     self.grupos.insert(g.chat.clone(), *g);
                 }
                 // Bloqueada no se copia ni se abre nada.
-                Evento::Enlace { .. } | Evento::Html { .. } if self.cerrada() => {}
+                Evento::Enlace { .. } | Evento::Invitacion(_) | Evento::Html { .. } if self.cerrada() => {}
                 Evento::Enlace { enlace } => {
                     ctx.copy_text(enlace);
                     self.avisa("Enlace copiado: quien lo tenga puede entrar al grupo");
                 }
+                Evento::Invitacion(i) => self.pregunta_entrar(*i),
+                Evento::Comunidad { jid, grupos } => self.llega_comunidad(jid, grupos),
+                Evento::ComunidadCambio => self.refresca_comunidad(),
                 Evento::Vaciado { chat, hasta, eliminado } => self.vaciado(&chat, hasta, eliminado),
                 Evento::ChatListo { jid } => {
                     self.buscar.clear();
+                    if let Some(t) = &mut self.para_escribir {
+                        t.1 = true;
+                    }
                     self.abre_chat(&jid);
                 }
                 Evento::FotoGrande { jid, archivo } => {
                     if !self.cerrada() && self.foto_grande.take_if(|j| *j == jid).is_some() {
                         self.imagenes.olvida(&archivo);
                         self.visor = Some(Visor::foto(archivo));
+                        self.caras.abre = None;
+                    }
+                }
+                Evento::Privacidad(x) => {
+                    if let Some(p) = &mut self.privacidad {
+                        *p = privacidad::Panel { sabe: Some(x), guarda: false };
                     }
                 }
                 Evento::Destacados(v) => self.comodo.destacados = v,
@@ -629,6 +661,11 @@ impl Ventana {
                     let _ = std::fs::remove_file(archivo);
                 }
                 Evento::UnaVez { tipo, archivo, .. } => self.ve_una_vez(archivo, tipo),
+                Evento::TextoUnaVez { chat, id, texto } => {
+                    if !self.cerrada() {
+                        self.lee_una_vez(&chat, &id, &texto);
+                    }
+                }
                 Evento::Medios { chat, mensajes } => self.llegan_medios(&chat, mensajes),
                 Evento::HaciendoSticker { n, por } => {
                     if let Some(h) = self.haciendo.iter_mut().find(|h| h.n == n) {
@@ -701,7 +738,10 @@ impl Ventana {
                     }
                 }
                 Evento::Comprimido { ruta, res } => self.comprimido(&ruta, res),
-                Evento::Aviso(t) => self.avisa(t),
+                Evento::Aviso(t) => {
+                    self.caras.abre = None;
+                    self.avisa(t);
+                }
                 _ => {}
             }
         }
@@ -736,6 +776,7 @@ impl Ventana {
             self.recibe(ctx, r);
         }
         self.mira_cerrojo(ctx);
+        self.mira_enlace();
         if let Some(d) = self.avisador.al_dia(&self.aj, &self.fotos) {
             ctx.request_repaint_after(d);
         }
@@ -745,7 +786,7 @@ impl Ventana {
     /// Algo que se pidió desde fuera de la ventana.
     fn recibe(&mut self, ctx: &egui::Context, r: Recado) {
         // Mostrarla otra vez cuenta como abrirla, aunque ya estuviera.
-        if matches!(r, Recado::Abrir | Recado::Chat(_) | Recado::Responde(_)) && !self.foco {
+        if matches!(r, Recado::Abrir | Recado::Chat(_) | Recado::Enlace(_) | Recado::Responde(_)) && !self.foco {
             self.cerrojo.otra_vez();
         }
         let cerrada = self.mira_cerrojo(ctx);
@@ -763,7 +804,7 @@ impl Ventana {
             // Con la ventana abierta, el mejor sitio para responder es el chat.
             r => {
                 match r {
-                    r @ (Recado::Chat(_) | Recado::Responde(_) | Recado::Leido(_)) if cerrada => {
+                    r @ (Recado::Chat(_) | Recado::Enlace(_) | Recado::Responde(_) | Recado::Leido(_)) if cerrada => {
                         // Espera a la contraseña.
                         if !self.llave.luego.contains(&r) {
                             self.llave.luego.push(r);
@@ -773,6 +814,11 @@ impl Ventana {
                         self.visor = None;
                         self.cierra_estado();
                         self.abre_chat(&j);
+                    }
+                    Recado::Enlace(u) => {
+                        self.visor = None;
+                        self.cierra_estado();
+                        self.sigue_enlace(&u);
                     }
                     _ => {}
                 }
@@ -848,19 +894,98 @@ impl Ventana {
     fn abre_chat(&mut self, jid: &str) {
         self.avisador.visto(jid);
         self.comunidad = None;
+        let trae = self.para_escribir.take().filter(|t| t.1).map(|t| t.0);
         if self.charla.jid == jid {
             self.enfocar = true;
+            self.escribe_de_enlace(trae);
             return;
         }
         self.cierra_chat();
         self.zona = Zona::Escribir;
         self.charla = Charla { jid: jid.to_owned(), cargando: true, bajar: true, ..Default::default() };
         self.texto = self.borradores.remove(jid).unwrap_or_default();
+        self.escribe_de_enlace(trae);
         self.enfocar = true;
         self.motor.manda(Orden::Abrir { chat: jid.to_owned() });
         if jid.ends_with("@g.us") && !self.miembros.contains_key(jid) {
             self.motor.manda(Orden::Miembros { chat: jid.to_owned() });
         }
+    }
+    /// Solo se deja escrito: mandarlo es cosa de quien lo lee.
+    fn escribe_de_enlace(&mut self, t: Option<String>) {
+        let Some(t) = t else { return };
+        if self.editando.take().is_some() {
+            self.texto.clear();
+        }
+        if !self.texto.trim().is_empty() {
+            self.texto.push('\n');
+        }
+        self.texto.push_str(&t);
+    }
+
+    /// Uno que se tocó en la ventana: los de WhatsApp no pasan por el navegador.
+    fn abre_enlace(&mut self, u: &str) {
+        if crate::enlaces::lee(u).is_some() || u.get(..9).is_some_and(|x| x.eq_ignore_ascii_case("whatsapp:")) {
+            self.cierra_estado();
+            self.sigue_enlace(u);
+        } else {
+            abre_fuera(std::ffi::OsStr::new(u));
+        }
+    }
+    fn sigue_enlace(&mut self, u: &str) {
+        let Some(v) = crate::enlaces::lee(u) else { return self.avisa("IDKChat todavía no abre ese tipo de enlace de WhatsApp") };
+        match self.conexion {
+            Conexion::Conectado => {}
+            Conexion::SinVincular { .. } => self.avisa("Vincula tu cuenta y se abre ese enlace"),
+            _ => self.avisa("El enlace se abre en cuanto haya conexión"),
+        }
+        self.enlace = Some(v);
+        self.mira_enlace();
+    }
+    fn mira_enlace(&mut self) {
+        use crate::enlaces::Vinculo;
+        if self.enlace.is_none() || self.conexion != Conexion::Conectado || self.cerrada() {
+            return;
+        }
+        match self.enlace.take() {
+            Some(Vinculo::Grupo(codigo)) => {
+                self.avisa("Buscando ese grupo…");
+                self.motor.manda(Orden::Invitacion { codigo });
+            }
+            Some(Vinculo::Chat { numero, texto }) => {
+                self.para_escribir = (!texto.is_empty()).then_some((texto, false));
+                self.motor.manda(Orden::NuevoChat { numero });
+            }
+            Some(Vinculo::Texto(t)) => {
+                self.para_escribir = Some((t, true));
+                self.avisa("Elige a quién mandárselo: el texto queda escrito en su chat");
+            }
+            None => {}
+        }
+    }
+    /// Entrar se ve en el grupo, así que nunca pasa con solo tocar un enlace.
+    fn pregunta_entrar(&mut self, i: idkchat_motor::Invitacion) {
+        let corta = |t: &str, n: usize| {
+            let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            if t.chars().count() > n { t.chars().take(n).collect::<String>() + "…" } else { t }
+        };
+        let nombre = Some(corta(&i.nombre, 60)).filter(|n| !n.is_empty()).unwrap_or_else(|| "este grupo".into());
+        let mut texto = match i.cuantos {
+            0 => String::new(),
+            1 => "Una persona.\n\n".into(),
+            n => format!("{n} participantes.\n\n"),
+        };
+        let d = corta(&i.descripcion, 180);
+        if !d.is_empty() {
+            texto += &format!("{d}\n\n");
+        }
+        texto += if i.aprobar { "Alguien que administra tiene que aceptarte. Verá tu número." } else { "Quienes están en el grupo verán que entraste y tu número." };
+        self.pregunta = Some(Pregunta {
+            titulo: format!("¿Entrar a «{nombre}»?"),
+            texto,
+            boton: if i.aprobar { "Pedir entrar" } else { "Entrar" },
+            orden: Some(Orden::EntraConEnlace { codigo: i.codigo, nombre: i.nombre }),
+        });
     }
     fn deja_borrador(&mut self) {
         let t = std::mem::take(&mut self.texto);
@@ -883,6 +1008,8 @@ impl Ventana {
         self.comunidad = None;
         self.hechura = None;
         self.seguro = false;
+        self.una_vez = false;
+        self.van_todos.clear();
         if let Some(g) = self.grabacion.take() {
             g.descarta();
         }
@@ -900,12 +1027,16 @@ impl Ventana {
 
     // ── Piezas ───────────────────────────────────────────────────────────
     fn avatar(&mut self, ui: &Ui, c: egui::Pos2, radio: f32, jid: &str, nombre: &str, invertido: bool) {
-        let pal = self.pal();
-        let p = ui.painter();
-        let (fondo, tinta) = if invertido { (pal.sobre_realce, pal.realce) } else { (pal.panel, pal.texto) };
         if !self.fotos.contains_key(jid) && self.fotos_pedidas.insert(jid.to_owned()) {
             self.motor.manda(Orden::Foto { jid: jid.to_owned() });
         }
+        self.avatar_que_haya(ui, c, radio, jid, nombre, invertido);
+    }
+    /// Lo mismo sin pedir la foto si falta.
+    fn avatar_que_haya(&mut self, ui: &Ui, c: egui::Pos2, radio: f32, jid: &str, nombre: &str, invertido: bool) {
+        let pal = self.pal();
+        let p = ui.painter();
+        let (fondo, tinta) = if invertido { (pal.sobre_realce, pal.realce) } else { (pal.panel, pal.texto) };
         let r = Rect::from_center_size(c, egui::Vec2::splat(radio * 2.0));
         let foto = self.fotos.get(jid).cloned().and_then(|a| self.imagenes.archivo(&a, radio * 2.0 * ui.ctx().pixels_per_point()).map(|i| (i.cuadro(ui.ctx()), i.tam)));
         match foto {
@@ -962,17 +1093,17 @@ impl Ventana {
             // Lo que cambia algo dice cómo está; lo demás abre su ventana.
             let si_no = |t: &str, si: bool| format!("{t}: {}", if si { "sí" } else { "no" });
             if let Some(v) = self.version_nueva() {
-                pon(ui, &format!("Actualizar a la {v}…"), Cosa::Actualizar);
+                pon(ui, &format!("Actualizar a la {v}"), Cosa::Actualizar);
             }
-            pon(ui, "Estados…", Cosa::VerEstados);
-            pon(ui, "Crear un grupo…", Cosa::NuevoGrupo);
+            pon(ui, "Estados", Cosa::VerEstados);
+            pon(ui, "Crear un grupo", Cosa::NuevoGrupo);
             grupo(ui, "Mensajes", &mut |ui| {
-                pon(ui, "Destacados…", Cosa::Destacados);
-                pon(ui, "Programados…", Cosa::Programados);
-                pon(ui, "Respuestas rápidas…", Cosa::Respuestas);
+                pon(ui, "Destacados", Cosa::Destacados);
+                pon(ui, "Programados", Cosa::Programados);
+                pon(ui, "Respuestas rápidas", Cosa::Respuestas);
             });
             ui.separator();
-            pon(ui, "Personalizar…", Cosa::Aspecto);
+            pon(ui, "Personalizar", Cosa::Aspecto);
             pon(ui, &format!("Pasar a {}", self.aj.siguiente_modo().nombre()), Cosa::Tema);
             if self.aj.musica.ruta.is_some() {
                 pon(ui, &si_no("Música de fondo", self.aj.musica.si), Cosa::Musica);
@@ -982,18 +1113,21 @@ impl Ventana {
                 if self.aj.avisar {
                     pon(ui, &self.aj.callado().map_or("Callar una hora".into(), |h| format!("Callado hasta las {h}")), Cosa::Callar);
                 }
-                pon(ui, "Pausa, horario y contenido…", Cosa::Avisos);
+                pon(ui, "Pausa, horario y contenido", Cosa::Avisos);
             });
+            pon(ui, "Privacidad", Cosa::Privacidad);
             grupo(ui, "Seguridad y arranque", &mut |ui| {
-                pon(ui, if self.cerrojo.puesto() { "Cambiar la contraseña…" } else { "Poner contraseña…" }, Cosa::Clave);
+                pon(ui, if self.cerrojo.puesto() { "Cambiar la contraseña" } else { "Poner contraseña" }, Cosa::Clave);
                 if let Some(si) = crate::instancia::inicia_solo() {
                     pon(ui, &si_no("Iniciar con el sistema", si), Cosa::InicioSolo);
+                }
+                if let Some(si) = crate::enlaces::abre_aqui() {
+                    pon(ui, &si_no("Abrir aquí los enlaces de WhatsApp", si), Cosa::Enlaces);
                 }
                 if crate::fondo::SE_PUEDE {
                     pon(ui, &si_no("Seguir al cerrar la ventana", self.aj.segundo_plano), Cosa::SegundoPlano);
                 }
                 pon(ui, &si_no("Abrir lo de una sola vista", self.aj.una_vez), Cosa::UnaVez);
-                pon(ui, "Desvincular este equipo…", Cosa::Desvincular);
             });
             grupo(ui, "Ayuda", &mut |ui| {
                 pon(ui, "Ayuda y atajos", Cosa::Ayuda);
@@ -1006,6 +1140,7 @@ impl Ventana {
             if self.cerrojo.puesto() {
                 pon(ui, "Bloquear ahora", Cosa::Bloquear);
             }
+            pon(ui, "Cerrar sesión", Cosa::Desvincular);
             pon(ui, "Salir", Cosa::Salir);
             if let Some(c) = que {
                 self.pide(ui.ctx(), c);
@@ -1769,7 +1904,7 @@ impl Ventana {
                 let n = b.hojas.first().map(|h| h.titulo.as_str()).filter(|t| !t.is_empty()).unwrap_or("este grupo");
                 self.pregunta = Some(Pregunta { titulo: format!("¿Entrar a «{n}»?"), texto: "Quienes están en el grupo verán que entraste y tu número.".into(), boton: "Entrar", orden: Some(Orden::Entrar { chat, id, boton }) });
             }
-            Accion::Enlace(u) => abre_fuera(std::ffi::OsStr::new(&u)),
+            Accion::Enlace(u) => self.abre_enlace(&u),
             Accion::Oir => self.oye(&m),
             Accion::Destacar(si) => {
                 self.motor.manda(Orden::Destacar { chat, id, si });
@@ -1875,7 +2010,7 @@ impl Ventana {
         if self.no_se_escribe().is_some() && self.editando.is_none() {
             return 56.0;
         }
-        let g = ui.fonts_mut(|f| f.layout(if self.texto.is_empty() { "x".into() } else { self.texto.clone() }, tema::normal(self.aj.aspecto.tam), Color32::WHITE, (ancho - 200.0).max(80.0)));
+        let g = ui.fonts_mut(|f| f.layout(if self.texto.is_empty() { "x".into() } else { self.texto.clone() }, tema::normal(self.aj.aspecto.tam), Color32::WHITE, (ancho - 236.0).max(80.0)));
         let texto = g.size().y.min(150.0);
         texto + 40.0 + if self.cita.is_some() { 54.0 } else { 0.0 } + if self.editando.is_some() { 40.0 } else { 0.0 } + if self.adjuntos.is_empty() { 0.0 } else { 88.0 }
     }
@@ -1955,7 +2090,7 @@ impl Ventana {
         }
 
         // Texto.
-        let caja = Rect::from_min_max(pos2(r.left() + 98.0, y + 11.0), pos2(r.right() - 66.0, r.bottom() - 11.0));
+        let caja = Rect::from_min_max(pos2(r.left() + 98.0, y + 11.0), pos2(r.right() - 102.0, r.bottom() - 11.0));
         let id = egui::Id::unique("redactor");
         let con_foco = ui.memory(|m| m.has_focus(id));
         ui.painter().rect(caja, 6, pal.fondo, Stroke::new(if con_foco { 1.5 } else { 1.0 }, if con_foco { pal.texto } else { pal.linea }), StrokeKind::Inside);
@@ -1996,7 +2131,7 @@ impl Ventana {
             .id_salt("texto")
             .auto_shrink(false)
             .show(&mut u, |ui| {
-                let e = egui::TextEdit::multiline(&mut self.texto).id(id).font(tema::normal(tam)).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_rows(1).desired_width(ancho).return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)).hint_text(egui::RichText::new("Escribe un mensaje").color(pal.tenue));
+                let e = egui::TextEdit::multiline(&mut self.texto).id(id).font(tema::normal(tam)).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_rows(1).desired_width(ancho).return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)).hint_text(egui::RichText::new(if self.una_vez { "Escribe algo para una sola vez" } else { "Escribe un mensaje" }).color(pal.tenue));
                 let r = ui.add(e);
                 if std::mem::take(&mut self.enfocar) {
                     r.request_focus();
@@ -2016,6 +2151,10 @@ impl Ventana {
             }
         }
 
+        if self.editando.is_none() {
+            self.boton_una_vez(ui, pos2(r.right() - 76.0, r.bottom() - 30.0));
+        }
+
         // Enviar, o grabar si no hay nada escrito.
         let puede = !self.texto.trim().is_empty() || !self.adjuntos.is_empty();
         let k = pos2(r.right() - 34.0, r.bottom() - 30.0);
@@ -2032,10 +2171,32 @@ impl Ventana {
         }
         if puede && (enviar || rb.clicked()) {
             self.envia();
-        } else if puede && rb.secondary_clicked() {
-            self.pide_programar();
         } else if rb.clicked() {
             self.graba(ui.ctx());
+        }
+        if puede {
+            let prog = self.aj.atajos.visto(crate::atajos::Cosa::Programar);
+            let mut programar = false;
+            egui::Popup::context_menu(&rb).show(|ui| programar = ui.add(egui::Button::new("Programar").shortcut_text(prog)).clicked());
+            if programar {
+                self.pide_programar();
+            }
+        }
+    }
+
+    /// El ① de WhatsApp: encendido, lo que se envíe se abre una sola vez.
+    fn boton_una_vez(&mut self, ui: &Ui, c: egui::Pos2) {
+        let pal = self.pal();
+        let si = self.una_vez;
+        let dice = if si { "Sale para una sola vez. Toca para enviar normal." } else { "Enviar para una sola vez: fotos, videos, voz o texto. El texto es nuevo en WhatsApp: en un teléfono que aún no lo tenga puede quedar como un mensaje normal." };
+        let rb = ui.interact(Rect::from_center_size(c, vec2(36.0, 38.0)), ui.scope_id().with("una vez"), Sense::click()).on_hover_text(dice).on_hover_cursor(egui::CursorIcon::PointingHand);
+        rb.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, si, "Una sola vez"));
+        let color = if si { pal.sobre_realce } else if rb.hovered() { pal.texto } else { pal.tenue };
+        ui.painter().circle(c, 11.0, if si { pal.realce } else { Color32::TRANSPARENT }, Stroke::new(1.8, if si { pal.realce } else { color }));
+        ui.painter().text(c, Align2::CENTER_CENTER, "1", tema::fuerte(13.5), color);
+        if rb.clicked() {
+            self.una_vez = !si;
+            self.enfocar = true;
         }
     }
 
@@ -2168,12 +2329,12 @@ impl Ventana {
         }
         let r = crate::suave::ventanita(ctx, egui::Id::unique("desvincular"), 22, |ui| {
             ui.set_width(330.0);
-            ui.label(egui::RichText::new("¿Desvincular este equipo?").font(tema::titulo(20.0)));
+            ui.label(egui::RichText::new("¿Cerrar sesión en este equipo?").font(tema::titulo(20.0)));
             ui.add_space(4.0);
-            ui.label("Tendrás que volver a vincularlo para usar IDKChat aquí. Tu historial guardado se conserva.");
+            ui.label("Se desvincula de tu WhatsApp, y para usar IDKChat aquí tendrás que vincularlo otra vez. Tu historial guardado se conserva.");
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let (si, no) = botones(ui, "Desvincular");
+                let (si, no) = botones(ui, "Cerrar sesión");
                 if si {
                     self.motor.manda(Orden::Desvincular);
                 }
@@ -2265,6 +2426,7 @@ impl eframe::App for Ventana {
             stickers: std::mem::take(&mut self.selector.stickers),
             borradores: std::mem::take(&mut self.borradores),
             abierto,
+            enlace: None,
             salir: self.salir,
             reabrir: self.reabrir,
         };
@@ -2365,6 +2527,7 @@ impl eframe::App for Ventana {
         self.pregunta_desvincular(&ctx);
         self.pregunta_reenvio(&ctx);
         self.pinta_solicitudes(&ctx);
+        self.pinta_privacidad(&ctx);
         self.pinta_pregunta(&ctx);
         self.pinta_formulario(&ctx);
         self.pinta_respuesta(&ctx);

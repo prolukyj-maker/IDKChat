@@ -22,6 +22,7 @@ use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::LazyHistorySync;
 use whatsapp_rust::wacore;
+use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacySettingsResponse, PrivacyValue};
 use whatsapp_rust::wacore_binary::{JidExt as _, Node};
 use whatsapp_rust::NodeBuilder;
 use whatsapp_rust::{ContactError, IqError, PresencePolicy, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, UploadOptions};
@@ -52,6 +53,9 @@ enum Interno {
     /// Salí de ese grupo.
     Fuera(String),
     Enlace(String),
+    Invitacion { chat: String, inv: Box<Invitacion> },
+    /// Los grupos de una comunidad; los que WhatsApp esconde, aparte.
+    Subgrupos { jid: String, v: Option<Vec<(Subgrupo, bool)>> },
     ChatNuevo { jid: String, lid: Option<String> },
     /// Un mensaje propio que WhatsApp confirmó borrado.
     Borrado { chat: String, id: String },
@@ -132,14 +136,18 @@ struct Envio {
     cita: Option<Box<wa::ContextInfo>>,
     temporal: u32,
 }
+#[derive(Clone)]
 enum Que {
     Listo(Box<wa::Message>),
     Subir { ruta: PathBuf, texto: String, como: Como },
+    /// Lo mismo, para abrirse una sola vez.
+    SubirUnaVez { ruta: PathBuf, texto: String, como: Como },
     /// Varias fotos y videos: el `id` del envío es el del mensaje que los une,
     /// y la cita es de todo el álbum.
     Album(Vec<Pieza>),
 }
 /// Una foto o un video de un álbum que va a salir.
+#[derive(Clone)]
 struct Pieza {
     id: String,
     que: Que,
@@ -263,12 +271,15 @@ async fn sesion(carpeta: &Path, android: &mut bool, tx: &Emisor, ordenes: &mut m
         bajadas: Arc::new(Semaphore::new(3)),
         fotos: Arc::new(Semaphore::new(3)),
         en_curso: HashSet::new(),
+        por_salir: HashMap::new(),
+        foto_pedida: String::new(),
         hojas: Default::default(),
         hojas_sucias: true,
         por_leer: VecDeque::new(),
         sin_nombre: Default::default(),
         preguntados: Default::default(),
         pidiendo: HashMap::new(),
+        recien: HashSet::new(),
         a_todos: vec![],
         turno: Arc::new(Semaphore::new(1)),
         proximo: None,
@@ -336,7 +347,7 @@ async fn manda_en_orden(cli: Arc<Client>, mut cola: mpsc::UnboundedReceiver<Envi
         if conectado.wait_for(|c| *c).await.is_err() {
             return;
         }
-        if matches!(e.que, Que::Subir { .. } | Que::Album(_)) {
+        if matches!(e.que, Que::Subir { .. } | Que::SubirUnaVez { .. } | Que::Album(_)) {
             let (cli, itx) = (cli.clone(), itx.clone());
             tokio::spawn(async move { envia(&cli, e, &itx).await });
         } else {
@@ -351,7 +362,7 @@ async fn envia(cli: &Arc<Client>, mut e: Envio, itx: &mpsc::UnboundedSender<Inte
         return envia_album(cli, e, v, itx).await;
     }
     let (chat, id) = (e.chat.clone(), e.id.clone());
-    let tope = if matches!(e.que, Que::Subir { .. }) { 600 } else { 60 };
+    let tope = if matches!(e.que, Que::Subir { .. } | Que::SubirUnaVez { .. }) { 600 } else { 60 };
     let res = match tokio::time::timeout(Duration::from_secs(tope), envia_uno(cli, e)).await {
         Ok(r) => r,
         Err(_) => Err("WhatsApp tardó demasiado en responder".into()),
@@ -374,6 +385,14 @@ async fn prepara(cli: &Arc<Client>, que: Que) -> Result<(wa::Message, Option<Vec
             let crudo = m.encode_to_vec();
             Ok((m, Some(crudo)))
         }
+        Que::SubirUnaVez { ruta, texto, como } => {
+            let mut m = sube(cli, &ruta, &texto, como).await?;
+            // Sin la marca lo podrían ver siempre: mejor que no salga.
+            if !marca_una_vez(&mut m) {
+                return Err("eso no se puede mandar para ver una sola vez".into());
+            }
+            Ok((m, None))
+        }
         Que::Album(_) => Err("un álbum no va dentro de otro".into()),
     }
 }
@@ -389,6 +408,9 @@ async fn despacha(cli: &Arc<Client>, destino: &Jid, id: &str, mut m: wa::Message
     }
     // A Meta AI no se le escribe como a los demás.
     let en_grupo = destino.is_group() && crate::decodifica::llama_a_meta(&m);
+    if (en_grupo || destino.server == Server::Bot) && m.is_view_once() {
+        return Err("Meta AI no recibe mensajes de una sola vista".into());
+    }
     let mut destino = destino.clone();
     if en_grupo || destino.server == Server::Bot {
         // De integrante es siempre la misma, sea cual sea la de esta cuenta.
@@ -1265,6 +1287,11 @@ struct Nucleo {
     bajadas: Arc<Semaphore>,
     fotos: Arc<Semaphore>,
     en_curso: HashSet<String>,
+    /// Lo de una sola vista que no ha salido, por si hay que repetir el envío.
+    /// Solo en memoria.
+    por_salir: HashMap<String, Que>,
+    /// La última que se pidió en grande, con el JID que usó la ventana.
+    foto_pedida: String,
     /// Las fotos de tarjetas que se están bajando, y qué mensajes las esperan.
     hojas: HashMap<String, Vec<(String, String)>>,
     /// Se borró algo: quizá sobra alguna de esas fotos.
@@ -1278,6 +1305,8 @@ struct Nucleo {
     /// Grupos por los que se preguntó y no llega respuesta. `Some`: hay que
     /// preguntar otra vez, y si un fallo se cuenta.
     pidiendo: HashMap<String, Option<bool>>,
+    /// Grupos a los que acabo de entrar, quizá desde el teléfono.
+    recien: HashSet<String>,
     /// A quién avisar además con lo que se está enviando.
     a_todos: Vec<String>,
     /// Las consultas por nombres van de a una y con pausa.
@@ -1538,12 +1567,40 @@ impl Nucleo {
                 let c = crate::decodifica::Contenido { tipo: Tipo::Texto, texto: texto.clone(), nombra: Some(menciones.clone()), ..Default::default() };
                 self.nuevo_envio(chat, c, None, Que::Listo(Box::new(con_menciones(texto, menciones))), cita)?;
             }
-            Orden::Archivo { chat, ruta, texto, cita, menciones } => {
-                let peso = std::fs::metadata(&ruta).map(|m| m.len()).unwrap_or(0);
-                if peso == 0 || peso > TOPE_ARCHIVO {
-                    self.tx.manda(Evento::Aviso(if peso == 0 { "Ese archivo está vacío o no se puede leer".into() } else { "El archivo pasa de 64 MB".into() }));
+            Orden::TextoUnaVez { chat, texto, cita, menciones } => {
+                let texto = texto.trim().to_owned();
+                if texto.is_empty() {
                     return Ok(());
                 }
+                let extra = Extra::UnaVez { que: Tipo::Texto, estado: UnaVez::Telefono };
+                let c = crate::decodifica::Contenido { tipo: Tipo::UnaVez, extra, nombra: Some(menciones.clone()), ..Default::default() };
+                let que = Que::Listo(Box::new(de_una_vez(texto, menciones)));
+                if let Some(id) = self.nuevo_envio(chat.clone(), c, None, que.clone(), cita)? {
+                    self.por_salir.insert(format!("{chat}|{id}"), que);
+                }
+            }
+            Orden::ArchivoUnaVez { chat, ruta, texto, cita, menciones, voz } => {
+                if self.cabe(&ruta).is_none() {
+                    return Ok(());
+                }
+                let tipo = if voz.is_some() { Tipo::Voz } else { tipo_de(&ruta) };
+                if !matches!(tipo, Tipo::Imagen | Tipo::Video | Tipo::Voz) {
+                    self.tx.manda(Evento::Aviso("Para ver una sola vez solo van fotos, videos y notas de voz".into()));
+                    return Ok(());
+                }
+                // Lo pegado o grabado aquí se aparta, para borrarlo al salir. Lo
+                // que ya es de otro mensaje, o de tus carpetas, no se toca.
+                let ruta = if ruta.starts_with(self.carpeta.join("medios")) && !h.es_de_un_mensaje(&ruta)? { aparta(&ruta, &self.vistas).unwrap_or(ruta) } else { ruta };
+                let extra = Extra::UnaVez { que: tipo, estado: UnaVez::Telefono };
+                let c = crate::decodifica::Contenido { tipo: Tipo::UnaVez, extra, nombra: Some(menciones), ..Default::default() };
+                let como = voz.map_or(Como::Archivo, |(segundos, onda)| Como::Voz { segundos, onda });
+                let que = Que::SubirUnaVez { ruta, texto: texto.trim().to_owned(), como };
+                if let Some(id) = self.nuevo_envio(chat.clone(), c, None, que.clone(), cita)? {
+                    self.por_salir.insert(format!("{chat}|{id}"), que);
+                }
+            }
+            Orden::Archivo { chat, ruta, texto, cita, menciones } => {
+                let Some(peso) = self.cabe(&ruta) else { return Ok(()) };
                 let c = de_archivo(&ruta, peso, &texto, menciones);
                 self.nuevo_envio(chat, c, Some(ruta.clone()), Que::Subir { ruta, texto: texto.trim().to_owned(), como: Como::Archivo }, cita)?;
             }
@@ -1626,6 +1683,10 @@ impl Nucleo {
             Orden::Interes { chat, interes } => self.chats_sucios |= h.pon_interes(&chat, interes)?,
             Orden::FotoHoja { chat, id, hoja } => self.baja_hoja(chat, id, hoja)?,
             Orden::Entrar { chat, id, boton } => self.entra(chat, id, boton)?,
+            Orden::Comunidad { jid } => self.pide_subgrupos(jid),
+            Orden::EntraEnComunidad { comunidad, grupo, nombre } => self.entra_en_comunidad(&comunidad, &grupo, nombre),
+            Orden::Invitacion { codigo } => self.con_enlace(codigo, None),
+            Orden::EntraConEnlace { codigo, nombre } => self.con_enlace(codigo, Some(nombre)),
             Orden::Pulsar { chat, id, hoja, boton, fila } => self.pulsa(chat, id, hoja, boton, fila)?,
             Orden::Votar { chat, id, opciones } => self.vota(chat, id, opciones)?,
             Orden::Html { chat, id } => {
@@ -1645,6 +1706,8 @@ impl Nucleo {
                     });
                 }
             }
+            Orden::Privacidad => self.privacidad(None),
+            Orden::PonPrivacidad(c) => self.privacidad(Some(c)),
             Orden::PedirCodigo(_) | Orden::Foco(_) | Orden::ComoAndroid(_) | Orden::Desvincular | Orden::Salir => {}
         }
         Ok(())
@@ -1680,6 +1743,26 @@ impl Nucleo {
             if let Err(e) = cli.pair_with_code(PairCodeOptions { phone_number: numero, ..Default::default() }).await {
                 let _ = itx.send(Interno::Aviso(format!("No se pudo pedir el código: {e}")));
             }
+        });
+    }
+
+    /// Hace el cambio, si hay, y cuenta cómo quedó según WhatsApp.
+    fn privacidad(&self, cambio: Option<CambioPrivacidad>) {
+        let (cli, tx) = (self.cli.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let espera = Duration::from_secs(30);
+            if let Some((que, valor)) = cambio.map(de_privacidad) {
+                let r = tokio::time::timeout(espera, cli.set_privacy_setting(que, valor)).await;
+                if let Some(e) = match r {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(_) => Some("WhatsApp tardó demasiado".into()),
+                } {
+                    tx.manda(Evento::Aviso(format!("No se cambió la privacidad: {e}")));
+                }
+            }
+            let r = tokio::time::timeout(espera, cli.fetch_privacy_settings()).await;
+            tx.manda(Evento::Privacidad(r.ok().and_then(Result::ok).as_ref().and_then(lee_privacidad)));
         });
     }
 
@@ -1719,8 +1802,26 @@ impl Nucleo {
         Ok(Some((Cita { id, autor: m.autor, texto: recorta(&previa, 280), dichos: Some(nombra), ..Default::default() }, x)))
     }
 
-    fn nuevo_envio(&mut self, chat: String, mut c: crate::decodifica::Contenido, archivo: Option<PathBuf>, que: Que, cita: Option<String>) -> Db {
-        let Some(destino) = self.destino(&chat)? else { return Ok(()) };
+    /// Devuelve el identificador con el que sale.
+    /// Lo que pesa un archivo que se puede enviar; si no se puede, dice por qué.
+    fn cabe(&self, ruta: &Path) -> Option<u64> {
+        let peso = std::fs::metadata(ruta).map(|m| m.len()).unwrap_or(0);
+        if peso == 0 || peso > TOPE_ARCHIVO {
+            self.tx.manda(Evento::Aviso(if peso == 0 { "Ese archivo está vacío o no se puede leer".into() } else { "El archivo pasa de 64 MB".into() }));
+            return None;
+        }
+        Some(peso)
+    }
+    /// Algo de una sola vista que ya salió, o que ya no va a salir.
+    fn olvida_una_vez(&mut self, chat: &str, id: &str) {
+        if let Some(Que::SubirUnaVez { ruta, .. }) = self.por_salir.remove(&format!("{chat}|{id}"))
+            && ruta.starts_with(&self.vistas)
+        {
+            let _ = std::fs::remove_file(ruta);
+        }
+    }
+    fn nuevo_envio(&mut self, chat: String, mut c: crate::decodifica::Contenido, archivo: Option<PathBuf>, que: Que, cita: Option<String>) -> Db<Option<String>> {
+        let Some(destino) = self.destino(&chat)? else { return Ok(None) };
         let cita = self.cita(&chat, cita)?;
         let id = self.cli.generate_message_id().as_str().to_owned();
         let h = self.h.as_ref().expect("solo se llama con historial");
@@ -1735,8 +1836,8 @@ impl Nucleo {
             h.pon_archivo(&chat, &id, a)?;
         }
         self.manda_mensaje(&chat, &id)?;
-        let _ = self.etx.send(Envio { chat, id, destino, que, cita: con_quien(cita.map(|c| c.1), nombra), temporal });
-        Ok(())
+        let _ = self.etx.send(Envio { chat, id: id.clone(), destino, que, cita: con_quien(cita.map(|c| c.1), nombra), temporal });
+        Ok(Some(id))
     }
 
     /// A todos: quien no salga en el texto recibe el aviso igual.
@@ -1847,6 +1948,8 @@ impl Nucleo {
         let h = self.h.as_ref().expect("solo se llama con historial");
         Ok(if let Some(x) = h.crudo(&m.chat, &m.id)?.and_then(|c| protobuf_codec::message_decode(&c[..]).ok()) {
             Some(Que::Listo(Box::new(x)))
+        } else if let Some(x) = self.por_salir.get(&format!("{}|{}", m.chat, m.id)) {
+            Some(x.clone())
         } else if m.tipo == Tipo::Texto {
             Some(Que::Listo(Box::new(wa::Message::text(m.texto.clone()))))
         } else if let Some(ruta) = m.archivo.clone() {
@@ -1866,7 +1969,12 @@ impl Nucleo {
     fn reintenta_uno(&mut self, chat: &str, id: &str) -> Db {
         let h = self.h.as_ref().expect("solo se llama con historial");
         let Some(m) = h.mensaje(chat, id)? else { return Ok(()) };
-        let Some(que) = self.otra_vez(&m)? else { return Ok(()) };
+        let Some(que) = self.otra_vez(&m)? else {
+            if m.tipo == Tipo::UnaVez {
+                self.tx.manda(Evento::Aviso("Lo de una sola vista no se guarda: hay que mandarlo de nuevo".into()));
+            }
+            return Ok(());
+        };
         if !h.a_pendiente(chat, id)? {
             return Ok(());
         }
@@ -1921,7 +2029,7 @@ impl Nucleo {
         };
         // El protobuf se guarda para reintentar con el mismo botón.
         let c = crate::decodifica::Contenido { texto, crudo: m.encode_to_vec(), ..Default::default() };
-        self.nuevo_envio(chat, c, None, Que::Listo(Box::new(m)), Some(id))
+        self.nuevo_envio(chat, c, None, Que::Listo(Box::new(m)), Some(id)).map(|_| ())
     }
 
     fn vota(&mut self, chat: String, id: String, opciones: Vec<usize>) -> Db {
@@ -1982,7 +2090,8 @@ impl Nucleo {
         let (cli, itx) = (self.cli.clone(), self.itx.clone());
         tokio::spawn(async move {
             let baja = async {
-                let r = descarga(cli.clone(), crudo, destino.clone()).await?;
+                // Un texto ya llegó entero: solo falta avisar.
+                let r = if que == Tipo::Texto { PathBuf::new() } else { descarga(cli.clone(), crudo, destino.clone()).await? };
                 cli.mark_as_played(&j, autor.as_ref(), &[&id]).await.map_err(|e| format!("No se pudo avisar a quien lo mandó: {e}"))?;
                 Ok(r)
             };
@@ -2003,6 +2112,7 @@ impl Nucleo {
             // Nunca salió: basta con quitarlo de aquí.
             if m.entrega == Entrega::Fallo {
                 h.quita(&chat, &id)?;
+                self.olvida_una_vez(&chat, &id);
                 self.chats_sucios = true;
                 self.tx.manda(Evento::Quitado { chat, id });
             }
@@ -2105,27 +2215,54 @@ impl Nucleo {
         let nombre = j.titulo.clone();
         let (cli, itx) = (self.cli.clone(), self.itx.clone());
         tokio::spawn(async move {
-            use whatsapp_rust::JoinGroupResult as R;
-            let _ = itx.send(match cli.groups().join_with_invite_v4(g, &codigo, vence, de).await {
-                Ok(R::Joined(j)) => Interno::GrupoCreado { chat: j.to_non_ad_string(), nombre, faltan: 0 },
-                Ok(R::PendingApproval(_)) => Interno::Aviso("Pediste entrar. Falta que alguien que administra el grupo te acepte.".into()),
-                Err(e) => Interno::Aviso(format!("No se pudo entrar al grupo: {e}")),
-            });
+            let _ = itx.send(entro(cli.groups().join_with_invite_v4(g, &codigo, vence, de).await, nombre));
         });
         Ok(())
+    }
+
+    /// Un enlace de grupo: qué grupo es o, con su nombre, entrar.
+    fn con_enlace(&self, codigo: String, entra: Option<String>) {
+        if !*self.conectado.borrow() {
+            self.tx.manda(Evento::Aviso("Sin conexión con WhatsApp: no se pudo abrir el enlace".into()));
+            return;
+        }
+        let (cli, itx) = (self.cli.clone(), self.itx.clone());
+        tokio::spawn(async move {
+            let _ = itx.send(match entra {
+                Some(nombre) => entro(cli.groups().join_with_invite_code(&codigo).await, nombre),
+                None => match cli.groups().get_invite_info(&codigo).await {
+                    Ok(g) => Interno::Invitacion {
+                        chat: g.id.to_non_ad_string(),
+                        inv: Box::new(Invitacion {
+                            nombre: g.subject.unwrap_or_default(),
+                            descripcion: g.description.unwrap_or_default(),
+                            cuantos: g.participant_count.map_or(g.participants.len(), |n| n as usize),
+                            aprobar: g.membership_approval || g.parent_membership_approval_required,
+                            codigo,
+                        }),
+                    },
+                    Err(e) => Interno::Aviso(format!("No se pudo abrir la invitación. Puede que el enlace ya no sirva: {e}")),
+                },
+            });
+        });
     }
 
     /// La foto guardada sale de inmediato, aunque sea vieja o no haya red; si
     /// ya pasó un tiempo, se vuelve a consultar por detrás.
     fn pide_foto(&mut self, jid: String, grande: bool) -> Db {
         let h = self.h.as_ref().expect("solo se llama con historial");
-        let jid = h.canonico(&jid)?;
+        let jid = {
+            let suyo = h.canonico(&jid)?;
+            if grande {
+                self.foto_pedida = jid;
+            }
+            suyo
+        };
         if grande {
             let a = self.carpeta.join("fotos").join(format!("{}-grande.jpg", huella(&jid)));
             let fresca = a.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t.as_secs() < 24 * 3600);
             if fresca {
-                self.tx.manda(Evento::FotoGrande { jid, archivo: a });
-                return Ok(());
+                return self.dice_foto_grande(jid, a);
             }
         } else {
             if let Some(a) = h.foto(&jid)?.and_then(|f| f.1).filter(|a| a.is_file()) {
@@ -2140,11 +2277,17 @@ impl Nucleo {
                 return Ok(());
             }
         }
+        if grande && !*self.conectado.borrow() {
+            return self.sin_foto_grande(jid, "Sin conexión: todavía no se puede traer la foto".into());
+        }
         let clave = format!("foto|{grande}|{jid}");
         if !*self.conectado.borrow() || !self.en_curso.insert(clave) {
             return Ok(());
         }
-        let grupo = self.cola.grupo.get(&jid).and_then(|g| g.parse::<Jid>().ok());
+        // El que está abierto también sirve: hay fotos que solo se dejan ver a
+        // quien comparte un grupo.
+        let abierto = Some(&self.abierto).filter(|a| a.ends_with("@g.us") && **a != jid);
+        let grupo = self.cola.grupo.get(&jid).or(abierto).and_then(|g| g.parse::<Jid>().ok());
         let mut jids: Vec<Jid> = vec![];
         for j in [Some(jid.clone()), h.lid_de(&jid)?, Some(h.envio(&jid)?)].into_iter().flatten() {
             if let Ok(j) = j.parse::<Jid>()
@@ -2163,6 +2306,25 @@ impl Nucleo {
             tokio::time::sleep(Duration::from_millis(200)).await;
         });
         Ok(())
+    }
+
+    /// Con el JID con que la pidió la ventana: en un grupo suele ser el @lid.
+    fn dice_foto_grande(&self, jid: String, archivo: PathBuf) -> Db {
+        let h = self.h.as_ref().expect("solo se llama con historial");
+        let jid = if h.canonico(&self.foto_pedida)? == jid { self.foto_pedida.clone() } else { jid };
+        self.tx.manda(Evento::FotoGrande { jid, archivo });
+        Ok(())
+    }
+    /// Si no hay cómo traerla, se ve la chica, que quizá ya está. Y si no, se dice.
+    fn sin_foto_grande(&self, jid: String, motivo: String) -> Db {
+        let h = self.h.as_ref().expect("solo se llama con historial");
+        match h.foto(&jid)?.and_then(|f| f.1).filter(|a| a.is_file()) {
+            Some(a) => self.dice_foto_grande(jid, a),
+            None => {
+                self.tx.manda(Evento::Aviso(motivo));
+                Ok(())
+            }
+        }
     }
 
     /// Con sus dos identidades: en un grupo la misma persona puede salir con
@@ -2837,6 +2999,22 @@ impl Nucleo {
                 if quienes.iter().any(|p| p.jid.to_non_ad_string() == META) {
                     self.pon_meta(&g.group_jid, si)?;
                 }
+                // Lo que cambia una comunidad: que entre o salga yo, o que le
+                // pongan o quiten un grupo.
+                let yo = match &self.h {
+                    Some(h) => quienes.iter().map(|p| h.canonico(&p.jid.to_non_ad_string())).collect::<Result<Vec<_>, _>>()?.contains(&self.yo),
+                    None => false,
+                };
+                if (yo && si) || matches!(&*g.action, A::Create { .. }) {
+                    self.recien.insert(g.group_jid.to_non_ad_string());
+                }
+                let otro = matches!(&*g.action, A::Create { .. } | A::Delete { .. } | A::Link { .. } | A::Unlink { .. });
+                if yo || otro {
+                    self.pide_asuntos();
+                }
+                if otro {
+                    self.tx.manda(Evento::ComunidadCambio);
+                }
                 self.pide_grupo(g.group_jid.to_non_ad_string(), false)?;
             }
             Event::PinUpdate(p) => self.marca(&p.jid, Marca::Fijado, p.action.pinned == Some(true))?,
@@ -2929,6 +3107,44 @@ impl Nucleo {
         Ok(())
     }
 
+    fn pide_subgrupos(&self, jid: String) {
+        let Some(j) = jid.parse::<Jid>().ok().filter(|_| *self.conectado.borrow()) else {
+            self.tx.manda(Evento::Comunidad { jid, grupos: None });
+            return;
+        };
+        let (cli, itx) = (self.cli.clone(), self.itx.clone());
+        tokio::spawn(async move {
+            let v = match tokio::time::timeout(Duration::from_secs(30), cli.community().get_subgroups(&j)).await {
+                Ok(Ok(v)) => Some(v.into_iter().map(|g| (Subgrupo { jid: g.id.to_non_ad_string(), nombre: g.subject, cuantos: g.participant_count, estoy: false }, g.is_hidden_group)).collect()),
+                Ok(Err(e)) => {
+                    log::warn!("grupos de una comunidad: {e}");
+                    None
+                }
+                Err(_) => None,
+            };
+            let _ = itx.send(Interno::Subgrupos { jid, v });
+        });
+    }
+    /// A un grupo de una comunidad mía no le hace falta invitación.
+    fn entra_en_comunidad(&self, comunidad: &str, grupo: &str, nombre: String) {
+        let (Ok(c), Ok(g)) = (comunidad.parse::<Jid>(), grupo.parse::<Jid>()) else { return };
+        if !*self.conectado.borrow() {
+            self.tx.manda(Evento::Aviso("Sin conexión con WhatsApp: no se entró al grupo".into()));
+            return;
+        }
+        let (cli, itx) = (self.cli.clone(), self.itx.clone());
+        tokio::spawn(async move {
+            use whatsapp_rust::{CommunityError as E, JoinGroupResult as R};
+            let r = match cli.community().join_subgroup(c, g).await {
+                Ok(m) => Ok(R::Joined(m.id)),
+                Err(E::MembershipApprovalRequired(j)) => Ok(R::PendingApproval(j)),
+                Err(e) => Err(e),
+            };
+            let _ = itx.send(entro(r, nombre));
+        });
+    }
+
+    /// Qué grupos tengo y de qué comunidad es cada uno.
     fn pide_asuntos(&self) {
         let (cli, itx) = (self.cli.clone(), self.itx.clone());
         tokio::spawn(async move {
@@ -3252,6 +3468,7 @@ impl Nucleo {
                                 h.completa(&chat, &id, medio, &x.mini)?;
                             }
                         }
+                        self.olvida_una_vez(&chat, &id);
                     }
                     Err(e) => {
                         log::warn!("envío: {e}");
@@ -3322,8 +3539,16 @@ impl Nucleo {
                                 return Ok(());
                             }
                         };
+                        let crudo = h.por_abrir(&chat, &id);
                         h.abierto(&chat, &id)?;
                         self.manda_mensaje(&chat, &id)?;
+                        if que == Tipo::Texto {
+                            let m = crudo.and_then(|c| protobuf_codec::message_decode(&c[..]).ok());
+                            if let Some(texto) = m.as_ref().and_then(|m| m.text_content()) {
+                                self.tx.manda(Evento::TextoUnaVez { chat, id, texto: texto.to_owned() });
+                            }
+                            return Ok(());
+                        }
                         self.tx.manda(Evento::UnaVez { chat, id, tipo: que, archivo });
                     }
                     Err(e) => self.tx.manda(Evento::Aviso(e)),
@@ -3412,6 +3637,7 @@ impl Nucleo {
                 h.pon_marca(&chat, FUERA, false)?;
                 h.toca(&chat, ahora())?;
                 self.chats_sucios = true;
+                self.pide_asuntos();
                 if faltan > 0 {
                     let quienes = if faltan == 1 { "A una persona no se la pudo".to_owned() } else { format!("A {faltan} personas no se las pudo") };
                     self.tx.manda(Evento::Aviso(format!("{quienes} agregar. Puedes mandarle el enlace del grupo.")));
@@ -3422,6 +3648,7 @@ impl Nucleo {
                 if let Some(h) = &self.h {
                     h.pon_marca(&chat, FUERA, true)?;
                     self.chats_sucios = true;
+                    self.pide_asuntos();
                     self.tx.manda(Evento::Aviso("Saliste del grupo. Sus mensajes siguen aquí hasta que elimines el chat.".into()));
                 }
             }
@@ -3437,6 +3664,29 @@ impl Nucleo {
                 self.pregunta_grupos(chats);
             }
             Interno::Enlace(enlace) => self.tx.manda(Evento::Enlace { enlace }),
+            Interno::Invitacion { chat, inv } => {
+                let Some(h) = &self.h else { return Ok(()) };
+                let estoy = h.chats()?.iter().any(|c| c.jid == chat && !c.fuera);
+                self.tx.manda(if estoy { Evento::ChatListo { jid: chat } } else { Evento::Invitacion(inv) });
+            }
+            Interno::Subgrupos { jid, v } => {
+                let Some(h) = &self.h else { return Ok(()) };
+                let mios: Vec<String> = h.chats()?.into_iter().filter(|c| c.grupo && !c.fuera).map(|c| c.jid).collect();
+                let mut faltaba = false;
+                let mut grupos = vec![];
+                for (mut g, escondido) in v.iter().flatten().cloned() {
+                    let sabido = h.comunidad(&g.jid)?.is_some();
+                    g.estoy = sabido || mios.contains(&g.jid);
+                    faltaba |= g.estoy && !sabido;
+                    if g.estoy || !escondido {
+                        grupos.push(g);
+                    }
+                }
+                if faltaba {
+                    self.pide_asuntos();
+                }
+                self.tx.manda(Evento::Comunidad { jid, grupos: v.map(|_| grupos) });
+            }
             Interno::ChatNuevo { jid, lid } => {
                 let Some(h) = &self.h else { return Ok(()) };
                 if let Some(l) = lid {
@@ -3464,9 +3714,9 @@ impl Nucleo {
                     self.cola.frena(*s, tokio::time::Instant::now());
                 }
                 match res {
-                    Ok(Some(archivo)) if grande => self.tx.manda(Evento::FotoGrande { jid, archivo }),
-                    Ok(None) if grande => self.tx.manda(Evento::Aviso("No tiene foto o no deja verla".into())),
-                    Err(e) if grande => self.tx.manda(Evento::Aviso(format!("No se pudo traer la foto: {}", e.motivo))),
+                    Ok(Some(archivo)) if grande => self.dice_foto_grande(jid, archivo)?,
+                    Ok(None) if grande => self.sin_foto_grande(jid, "No tiene foto o no deja verla".into())?,
+                    Err(e) if grande => self.sin_foto_grande(jid, format!("No se pudo traer la foto: {}", e.motivo))?,
                     Ok(a) => {
                         h.pon_foto(&jid, ahora(), a.as_deref())?;
                         self.cola.lista(&jid);
@@ -3488,9 +3738,18 @@ impl Nucleo {
                     if let Some(n) = n {
                         self.chats_sucios |= h.nombra(&j, &n, Origen::Guardado)?;
                     }
+                    // Uno al que se acaba de entrar sale en la lista aunque nadie
+                    // haya escrito. La comunidad misma no es un chat.
+                    if self.recien.remove(&j) && l != Some(Puesto::Padre) {
+                        h.toca(&j, ahora())?;
+                        self.chats_sucios = true;
+                    }
                     lugares.extend(l.map(|l| (j, l)));
                 }
-                self.chats_sucios |= h.pon_comunidades(&lugares)?;
+                if h.pon_comunidades(&lugares)? {
+                    self.chats_sucios = true;
+                    self.tx.manda(Evento::ComunidadCambio);
+                }
             }
             Interno::Cambiado { chat, cambio } => {
                 self.aplica(chat, cambio)?;
@@ -3600,6 +3859,16 @@ impl GrupoCrudo {
     }
 }
 
+/// Cómo salió entrar a un grupo.
+fn entro<E: std::fmt::Display>(r: Result<whatsapp_rust::JoinGroupResult, E>, nombre: String) -> Interno {
+    use whatsapp_rust::JoinGroupResult as R;
+    match r {
+        Ok(R::Joined(j)) => Interno::GrupoCreado { chat: j.to_non_ad_string(), nombre, faltan: 0 },
+        Ok(R::PendingApproval(_)) => Interno::Aviso("Pediste entrar. Falta que alguien que administra el grupo te acepte.".into()),
+        Err(e) => Interno::Aviso(format!("No se pudo entrar al grupo: {e}")),
+    }
+}
+
 /// Lo que hace quien administra un grupo.
 async fn administra(cli: &Arc<Client>, j: &Jid, chat: &str, c: CambioGrupo) -> Result<Interno, String> {
     let g = cli.groups();
@@ -3703,6 +3972,49 @@ fn limpia_vistas(v: &Path) -> PathBuf {
     v.to_owned()
 }
 
+fn de_privacidad(c: CambioPrivacidad) -> (PrivacyCategory, PrivacyValue) {
+    match c {
+        CambioPrivacidad::Ultima(v) => (
+            PrivacyCategory::Last,
+            match v {
+                Ve::Todos => PrivacyValue::All,
+                Ve::Contactos => PrivacyValue::Contacts,
+                Ve::Salvo => PrivacyValue::ContactBlacklist,
+                Ve::Nadie => PrivacyValue::None,
+            },
+        ),
+        CambioPrivacidad::EnLinea(si) => (PrivacyCategory::Online, if si { PrivacyValue::All } else { PrivacyValue::MatchLastSeen }),
+        CambioPrivacidad::Lectura(si) => (PrivacyCategory::ReadReceipts, if si { PrivacyValue::All } else { PrivacyValue::None }),
+    }
+}
+
+/// Nada si falta algo o no se entiende: mejor no decir que decir mal.
+fn lee_privacidad(r: &PrivacySettingsResponse) -> Option<Privacidad> {
+    let cual = |v: &[CambioPrivacidad]| {
+        v.iter().copied().find(|c| {
+            let (que, valor) = de_privacidad(*c);
+            r.get_value(&que) == Some(&valor)
+        })
+    };
+    let ultima = cual(&[Ve::Todos, Ve::Contactos, Ve::Salvo, Ve::Nadie].map(CambioPrivacidad::Ultima))?;
+    let en_linea = cual(&[true, false].map(CambioPrivacidad::EnLinea))?;
+    let lectura = cual(&[true, false].map(CambioPrivacidad::Lectura))?;
+    let (CambioPrivacidad::Ultima(ultima), CambioPrivacidad::EnLinea(en_linea), CambioPrivacidad::Lectura(lectura)) = (ultima, en_linea, lectura) else { return None };
+    Some(Privacidad { ultima, en_linea, lectura })
+}
+
+/// Mueve un archivo a donde vive lo que no se guarda.
+fn aparta(ruta: &Path, vistas: &Path) -> std::io::Result<PathBuf> {
+    crate::crear_privada(vistas)?;
+    // Un nombre que no se repita: el anterior puede estar subiéndose.
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let r = vistas.join(format!("{n}-{}", ruta.file_name().unwrap_or_default().to_string_lossy()));
+    // Esa carpeta suele estar en otro disco, y entre discos no se renombra.
+    std::fs::copy(ruta, &r)?;
+    std::fs::remove_file(ruta)?;
+    Ok(r)
+}
+
 /// Lo descargable de un mensaje reenviado, para poder bajarlo de nuevo.
 fn h_crudo(m: &wa::Message, t: Tipo) -> Vec<u8> {
     if t.tiene_archivo() || matches!(t, Tipo::Contacto | Tipo::Ubicacion) { m.encode_to_vec() } else { vec![] }
@@ -3725,6 +4037,31 @@ fn con_menciones(texto: String, menciones: Vec<String>) -> wa::Message {
     let mut x = wa::ContextInfo::default();
     x.mentioned_jid = menciones;
     wa::Message::text_with_context(texto, x)
+}
+
+/// La marca va en el mismo texto, como hace WhatsApp ahora con las fotos: un
+/// teléfono que todavía no la conozca lo enseña como un mensaje normal.
+fn de_una_vez(texto: String, menciones: Vec<String>) -> wa::Message {
+    let mut x = wa::ContextInfo::default();
+    x.mentioned_jid = menciones;
+    let mut m = wa::Message::text_with_context(texto, x);
+    if let Some(t) = m.extended_text_message.as_option_mut() {
+        t.view_once = Some(true);
+    }
+    m
+}
+
+/// Lo mismo para una foto, un video o una nota de voz ya subidos. Sin
+/// miniatura: enseñaría lo que es antes de abrirlo.
+fn marca_una_vez(m: &mut wa::Message) -> bool {
+    if let Some(x) = m.image_message.as_option_mut() {
+        (x.view_once, x.jpeg_thumbnail) = (Some(true), None);
+    } else if let Some(x) = m.video_message.as_option_mut() {
+        (x.view_once, x.jpeg_thumbnail) = (Some(true), None);
+    } else if let Some(x) = m.audio_message.as_option_mut() {
+        x.view_once = Some(true);
+    }
+    m.is_view_once()
 }
 
 /// Lo que dura el sonido de un sticker guardado; 0 si no trae.
@@ -3811,12 +4148,15 @@ mod pruebas {
             bajadas: Arc::new(Semaphore::new(1)),
             fotos: Arc::new(Semaphore::new(1)),
             en_curso: HashSet::new(),
+            por_salir: HashMap::new(),
+            foto_pedida: String::new(),
             hojas: Default::default(),
             hojas_sucias: false,
             por_leer: VecDeque::new(),
             sin_nombre: Default::default(),
             preguntados: Default::default(),
             pidiendo: HashMap::new(),
+            recien: HashSet::new(),
         a_todos: vec![],
             turno: Arc::new(Semaphore::new(1)),
             proximo: None,
@@ -4380,6 +4720,117 @@ mod pruebas {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn un_texto_de_una_sola_vista_sale_y_no_queda() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, mut erx) = nucleo(d.path()).await;
+        n.recibe(&llega(ANA, ANA, None, false, "A", wa::Message::text("hola"))).await.unwrap();
+        n.orden(Orden::TextoUnaVez { chat: ANA.into(), texto: " la clave es 123 ".into(), cita: Some("A".into()), menciones: vec![] }).unwrap();
+        let e = erx.try_recv().unwrap();
+        let sale = |que| {
+            let Que::Listo(m) = que else { panic!() };
+            assert!(m.is_view_once());
+            assert_eq!(m.text_content(), Some("la clave es 123"));
+        };
+        assert!(e.cita.is_some());
+        sale(e.que);
+        let h = |n: &Nucleo| n.h.as_ref().unwrap().mensaje(ANA, &e.id).unwrap().unwrap();
+        assert_eq!((h(&n).tipo, h(&n).texto.as_str()), (Tipo::UnaVez, ""));
+        assert_eq!((n.h.as_ref().unwrap().crudo(ANA, &e.id).unwrap(), n.h.as_ref().unwrap().reserva(ANA, &e.id).unwrap()), (None, None), "nada en la base");
+        // Lo mío no se abre.
+        n.orden(Orden::AbrirUnaVez { chat: ANA.into(), id: e.id.clone() }).unwrap();
+        assert!(n.en_curso.is_empty());
+        // Si falla se puede repetir; cuando sale, se olvida.
+        n.interno(Interno::Enviado { chat: ANA.into(), id: e.id.clone(), res: Err("sin red".into()) }).unwrap();
+        n.orden(Orden::Reintentar { chat: ANA.into(), id: e.id.clone() }).unwrap();
+        sale(erx.try_recv().unwrap().que);
+        n.interno(Interno::Enviado { chat: ANA.into(), id: e.id.clone(), res: Ok(None) }).unwrap();
+        assert!(n.por_salir.is_empty());
+        // Sin el texto no se manda otra cosa en su lugar: se dice.
+        n.h.as_ref().unwrap().fallo(ANA, &e.id).unwrap();
+        rx.try_iter().count();
+        n.orden(Orden::Reintentar { chat: ANA.into(), id: e.id.clone() }).unwrap();
+        assert!(erx.try_recv().is_err());
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::Aviso(_))));
+        // Y el que llega se lee una vez.
+        n.recibe(&llega(ANA, ANA, None, false, "B", de_una_vez("no le digas".into(), vec![]))).await.unwrap();
+        let que = |n: &Nucleo| n.h.as_ref().unwrap().mensaje(ANA, "B").unwrap().unwrap();
+        assert_eq!((que(&n).texto.as_str(), que(&n).extra), ("", Extra::UnaVez { que: Tipo::Texto, estado: UnaVez::Aqui }));
+        n.interno(Interno::UnaVez { chat: ANA.into(), id: "B".into(), res: Ok(PathBuf::new()) }).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::TextoUnaVez { texto, .. } if texto == "no le digas")));
+        assert_eq!(que(&n).extra, Extra::UnaVez { que: Tipo::Texto, estado: UnaVez::Abierta });
+        assert!(n.h.as_ref().unwrap().por_abrir(ANA, "B").is_none());
+    }
+
+    #[test]
+    fn la_privacidad_se_lee_como_se_cambia() {
+        use whatsapp_rust::wacore::iq::privacy::PrivacySetting;
+        let con = |v: &[CambioPrivacidad]| PrivacySettingsResponse { settings: v.iter().map(|c| de_privacidad(*c)).map(|(category, value)| PrivacySetting { category, value }).collect() };
+        for ultima in [Ve::Todos, Ve::Contactos, Ve::Salvo, Ve::Nadie] {
+            for (en_linea, lectura) in [(true, false), (false, true)] {
+                let v = [CambioPrivacidad::Ultima(ultima), CambioPrivacidad::EnLinea(en_linea), CambioPrivacidad::Lectura(lectura)];
+                assert!(v.iter().all(|c| { let (q, x) = de_privacidad(*c); q.is_valid_value(&x) }));
+                assert_eq!(lee_privacidad(&con(&v)), Some(Privacidad { ultima, en_linea, lectura }));
+                assert_eq!(lee_privacidad(&con(&v[..2])), None);
+            }
+        }
+    }
+
+    #[test]
+    fn la_marca_de_una_sola_vista_va_sin_miniatura() {
+        let mut m = wa::Message::default();
+        let mut x = wa::message::ImageMessage::default();
+        x.jpeg_thumbnail = Some(vec![1]);
+        m.image_message = MessageField::some(x);
+        assert!(marca_una_vez(&mut m) && m.image_message.as_option().unwrap().jpeg_thumbnail.is_none());
+        let mut m = wa::Message::default();
+        m.audio_message = MessageField::some(Default::default());
+        assert!(marca_una_vez(&mut m));
+        // Lo que acabó siendo un documento no sale sin la marca.
+        let mut m = wa::Message::default();
+        m.document_message = MessageField::some(Default::default());
+        assert!(!marca_una_vez(&mut m));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn una_foto_y_una_voz_de_una_sola_vista_no_dejan_copia() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, mut erx) = nucleo(d.path()).await;
+        let envios = d.path().join("medios/enviados");
+        std::fs::create_dir_all(&envios).unwrap();
+        let pon = |r: PathBuf| std::fs::write(&r, b"algo").map(|_| r).unwrap();
+        let manda = |ruta: PathBuf, voz| Orden::ArchivoUnaVez { chat: ANA.into(), ruta, texto: "mira".into(), cita: None, menciones: vec![], voz };
+        // Grabada aquí: se aparta, se puede repetir y se borra al salir.
+        let voz = pon(envios.join("voz.ogg"));
+        n.orden(manda(voz.clone(), Some((3, vec![5])))).unwrap();
+        let e = erx.try_recv().unwrap();
+        let Que::SubirUnaVez { ruta, como: Como::Voz { segundos: 3, .. }, .. } = &e.que else { panic!() };
+        assert!(!voz.exists() && ruta.exists() && ruta.starts_with(&n.vistas));
+        let m = n.h.as_ref().unwrap().mensaje(ANA, &e.id).unwrap().unwrap();
+        assert_eq!((m.tipo, m.texto.as_str(), m.archivo, m.extra), (Tipo::UnaVez, "", None, Extra::UnaVez { que: Tipo::Voz, estado: UnaVez::Telefono }));
+        n.interno(Interno::Enviado { chat: ANA.into(), id: e.id.clone(), res: Err("sin red".into()) }).unwrap();
+        assert!(ruta.exists());
+        n.orden(Orden::Reintentar { chat: ANA.into(), id: e.id.clone() }).unwrap();
+        assert!(matches!(erx.try_recv().unwrap().que, Que::SubirUnaVez { .. }));
+        n.interno(Interno::Enviado { chat: ANA.into(), id: e.id.clone(), res: Ok(None) }).unwrap();
+        assert!(!ruta.exists() && n.por_salir.is_empty());
+        // La de tus carpetas, y la que ya es de otro mensaje, no se tocan.
+        let mia = pon(d.path().join("mia.jpg"));
+        let otra = pon(envios.join("otra.jpg"));
+        n.orden(Orden::Archivo { chat: ANA.into(), ruta: otra.clone(), texto: String::new(), cita: None, menciones: vec![] }).unwrap();
+        erx.try_recv().unwrap();
+        for r in [&mia, &otra] {
+            n.orden(manda(r.clone(), None)).unwrap();
+            let e = erx.try_recv().unwrap();
+            n.interno(Interno::Enviado { chat: ANA.into(), id: e.id, res: Ok(None) }).unwrap();
+            assert!(r.exists());
+        }
+        // Un documento no se manda, ni así ni de la forma normal.
+        rx.try_iter().count();
+        n.orden(manda(pon(d.path().join("a.pdf")), None)).unwrap();
+        assert!(erx.try_recv().is_err() && rx.try_iter().any(|e| matches!(e, Evento::Aviso(_))));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn una_sola_vista_se_abre_una_vez_y_no_se_guarda() {
         let d = tempfile::tempdir().unwrap();
         let (mut n, rx, _i, _e) = nucleo(d.path()).await;
@@ -4561,6 +5012,33 @@ mod pruebas {
         n.conectado.send_replace(true);
         n.orden(Orden::Foto { jid: ANA.into() }).unwrap();
         assert_eq!(n.en_curso.len(), 1, "vieja: se muestra y se vuelve a pedir");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn la_foto_en_grande_llega_con_la_identidad_que_se_pidio() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, _e) = nucleo(d.path()).await;
+        n.h.as_ref().unwrap().une(ANA_LID, ANA).unwrap();
+        let (chica, f) = (d.path().join("chica.jpg"), d.path().join("ana.jpg"));
+        std::fs::write(&f, "x").unwrap();
+        std::fs::write(&chica, "x").unwrap();
+        let ve = || rx.try_iter().filter_map(|e| if let Evento::FotoGrande { jid, archivo } = e { Some((jid, archivo)) } else { None }).collect::<Vec<_>>();
+        for pide in [ANA_LID, ANA] {
+            n.orden(Orden::FotoGrande { jid: pide.into() }).unwrap();
+            assert!(n.en_curso.contains(&format!("foto|true|{ANA}")));
+            n.interno(Interno::Foto { jid: ANA.into(), grande: true, res: Ok(Some(f.clone())) }).unwrap();
+            assert_eq!(ve(), [(pide.to_owned(), f.clone())]);
+        }
+        // Sin la grande vale la chica; sin ninguna, se dice.
+        n.orden(Orden::FotoGrande { jid: ANA_LID.into() }).unwrap();
+        n.interno(Interno::Foto { jid: ANA.into(), grande: true, res: Ok(None) }).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::Aviso(_))));
+        n.h.as_ref().unwrap().pon_foto(ANA, ahora(), Some(&chica)).unwrap();
+        n.interno(Interno::Foto { jid: ANA.into(), grande: true, res: Ok(None) }).unwrap();
+        assert_eq!(ve(), [(ANA_LID.to_owned(), chica.clone())]);
+        n.conectado.send_replace(false);
+        n.orden(Orden::FotoGrande { jid: ANA_LID.into() }).unwrap();
+        assert_eq!(ve(), [(ANA_LID.to_owned(), chica)]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4826,6 +5304,69 @@ mod pruebas {
         n.orden(Orden::Entrar { chat: ANA.into(), id: "G".into(), boton: 0 }).unwrap();
         n.orden(Orden::Entrar { chat: ANA.into(), id: "G".into(), boton: 4 }).unwrap();
         assert_eq!(rx.try_iter().filter(|e| matches!(e, Evento::Aviso(t) if t.contains("venció"))).count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn una_comunidad_dice_tambien_donde_no_estoy() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, _e) = nucleo(d.path()).await;
+        let (padre, nuevo, ajeno, oculto) = ("20@g.us", "21@g.us", "22@g.us", "23@g.us");
+        let asuntos = |mios: &[&str]| {
+            let suyo = |j: &&str| ((*j).to_owned(), Some(format!("grupo {j}")), Some(Puesto::Grupo { de: padre.into() }));
+            Interno::Asuntos([(padre.to_owned(), Some("El barrio".into()), Some(Puesto::Padre))].into_iter().chain(mios.iter().map(suyo)).collect())
+        };
+        let cambio = |rx: &std::sync::mpsc::Receiver<Evento>| rx.try_iter().any(|e| matches!(e, Evento::ComunidadCambio));
+        let lista = |n: &mut Nucleo, rx: &std::sync::mpsc::Receiver<Evento>| {
+            let g = |j: &str| Subgrupo { jid: j.into(), nombre: j.into(), cuantos: Some(4), estoy: false };
+            n.interno(Interno::Subgrupos { jid: padre.into(), v: Some(vec![(g(GRUPO), false), (g(nuevo), false), (g(ajeno), false), (g(oculto), true)]) }).unwrap();
+            rx.try_iter().find_map(|e| if let Evento::Comunidad { grupos, .. } = e { Some(grupos.unwrap().into_iter().map(|g| (g.jid, g.estoy)).collect::<Vec<_>>()) } else { None }).unwrap()
+        };
+        n.interno(asuntos(&[GRUPO])).unwrap();
+        assert!(cambio(&rx));
+        n.interno(asuntos(&[GRUPO])).unwrap();
+        assert!(!cambio(&rx), "sin cambios no se vuelve a preguntar");
+        let si = |j: &str, si: bool| (j.to_owned(), si);
+        assert_eq!(lista(&mut n, &rx), [si(GRUPO, true), si(nuevo, false), si(ajeno, false)], "el escondido no se enseña");
+        // Entré a otro, aquí o desde el teléfono: sale en la lista de una vez.
+        n.recien.extend([padre.to_owned(), nuevo.to_owned()]);
+        n.interno(asuntos(&[GRUPO, nuevo])).unwrap();
+        assert!(cambio(&rx));
+        let v = n.h.as_ref().unwrap().chats().unwrap();
+        assert!(v.iter().any(|c| c.jid == nuevo && c.comunidad.as_ref().is_some_and(|k| k.jid == padre)) && v.iter().all(|c| c.jid != padre));
+        assert_eq!(lista(&mut n, &rx), [si(GRUPO, true), si(nuevo, true), si(ajeno, false)]);
+        // Salí: deja de ser de los míos.
+        n.interno(Interno::Fuera(nuevo.into())).unwrap();
+        n.interno(asuntos(&[GRUPO])).unwrap();
+        assert!(cambio(&rx));
+        assert_eq!(lista(&mut n, &rx)[1], si(nuevo, false));
+        // Si WhatsApp no contesta se dice, no se da por vacía.
+        n.conectado.send_replace(false);
+        n.orden(Orden::Comunidad { jid: padre.into() }).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::Comunidad { grupos: None, .. })));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_enlace_pregunta_o_abre_el_grupo() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut n, rx, _i, _e) = nucleo(d.path()).await;
+        let inv = || Interno::Invitacion { chat: GRUPO.into(), inv: Box::new(Invitacion { codigo: "K".into(), cuantos: 3, ..Default::default() }) };
+        n.interno(inv()).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::Invitacion(i) if i.cuantos == 3)), "no estoy: se pregunta");
+        // Entrar lo deja en la lista y lo abre.
+        use whatsapp_rust::JoinGroupResult as R;
+        n.interno(entro::<String>(Ok(R::Joined(GRUPO.parse().unwrap())), "Vecinos".into())).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::ChatListo { jid } if jid == GRUPO)));
+        n.interno(inv()).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::ChatListo { jid } if jid == GRUPO)), "ya estoy: se abre");
+        // De uno del que salí, otra vez se pregunta.
+        n.interno(Interno::Fuera(GRUPO.into())).unwrap();
+        n.interno(inv()).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::Invitacion(_))));
+        assert!(matches!(entro::<String>(Ok(R::PendingApproval(GRUPO.parse().unwrap())), String::new()), Interno::Aviso(t) if t.contains("te acepte")));
+        // Sin conexión lo dice, no se queda callado.
+        n.conectado.send_replace(false);
+        n.orden(Orden::Invitacion { codigo: "K".into() }).unwrap();
+        assert!(rx.try_iter().any(|e| matches!(e, Evento::Aviso(t) if t.contains("Sin conexión"))));
     }
 
     fn foto(texto: &str) -> wa::Message {

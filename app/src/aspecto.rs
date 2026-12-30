@@ -33,11 +33,11 @@ elige! {
 }
 elige! {
     /// Lo que hay detrás de los mensajes.
-    Tapiz { Puntos "puntos" "Puntos", Rayas "rayas" "Rayas", Liso "liso" "Liso", Foto "foto" "Foto o GIF…" }
+    Tapiz { Puntos "puntos" "Puntos", Rayas "rayas" "Rayas", Liso "liso" "Liso", Foto "foto" "Foto o GIF" }
 }
 elige! {
     /// Quién saluda cuando no hay un chat abierto.
-    Personaje { Idk "idk" "IDK", Nadie "nadie" "Nadie", Propio "propio" "Otro…" }
+    Personaje { Idk "idk" "IDK", Nadie "nadie" "Nadie", Propio "propio" "Tu imagen" }
 }
 
 /// Un tema propio son cuatro colores; los demás salen de estos.

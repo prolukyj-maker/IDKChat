@@ -78,6 +78,7 @@ cosas! {
     Avisar "avisar" "Activar o apagar las notificaciones" General [];
     Muestra "aviso_muestra" "Lo que enseñan las notificaciones" General [];
     Avisos "avisos" "Notificaciones: pausa, horario y contenido" General [];
+    Privacidad "privacidad" "Privacidad: en línea, última vez y leído" General [];
     Callar "callar" "Callar las notificaciones una hora" General ["Ctrl+Shift+D"];
     Bloquear "bloquear" "Bloquear ahora con contraseña" General ["Ctrl+Shift+L"];
     Clave "clave" "Contraseña: ponerla, cambiarla o quitarla" General [];
@@ -85,10 +86,11 @@ cosas! {
     Destacados "destacados" "Mensajes destacados" General ["Ctrl+Shift+S"];
     Programados "programados" "Mensajes programados" General [];
     Dictado "dictado" "Notas de voz a texto: programa y modelo" General [];
-    Desvincular "desvincular" "Desvincular este equipo" General [];
+    Desvincular "desvincular" "Cerrar sesión y desvincular este equipo" General [];
     SegundoPlano "segundo_plano" "Seguir recibiendo al cerrar la ventana" General [];
     UnaVez "una_vez" "Abrir aquí lo de una sola vista" General [];
     InicioSolo "inicio_solo" "Iniciar con el sistema" General [];
+    Enlaces "enlaces" "Abrir aquí los enlaces de WhatsApp" General [];
     CerrarVentana "cerrar_ventana" "Cerrar la ventana" General ["Ctrl+Shift+W"];
     Salir "salir" "Salir de IDKChat" General ["Ctrl+Q"];
     BuscarChats "buscar_chats" "Buscar chats, contactos y mensajes" Chats ["Ctrl+Shift+F"];
@@ -115,6 +117,7 @@ cosas! {
     Emojis "emojis" "Emojis" Escribir ["Ctrl+E"];
     Stickers "stickers" "Stickers" Escribir ["Ctrl+Shift+E"];
     Programar "programar" "Programar el mensaje para más tarde" Escribir ["Ctrl+Shift+P"];
+    EnviarUnaVez "enviar_una_vez" "Enviar para ver una sola vez" Escribir ["Ctrl+Shift+U"];
     Grabar "grabar" "Grabar una nota de voz" Escribir ["Ctrl+R"];
     Abrir "m_abrir" "Abrir, ver u oír" Mensaje ["Enter" "Space"];
     Acciones "m_acciones" "Todo lo que se puede hacer con él" Mensaje ["M" "Menu" "Shift+F10"];

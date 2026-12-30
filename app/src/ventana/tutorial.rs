@@ -24,7 +24,9 @@ struct Paso {
     teclas: &'static [(Cosa, &'static str)],
     donde: Option<Rect>,
 }
-pub(super) const PASOS: usize = 7;
+pub(super) const PASOS: usize = 9;
+/// El paso en el que se elige el tema ahí mismo.
+pub(super) const TEMA: usize = 5;
 
 impl Ventana {
     fn paso(&self, i: usize) -> Paso {
@@ -38,7 +40,7 @@ impl Ventana {
             ),
             1 => (
                 "Tus chats",
-                "Están todos aquí, con sus filtros arriba. Con clic derecho en uno lo fijas, lo silencias, lo archivas o le pones una imagen detrás.".into(),
+                "Están todos aquí, con sus filtros arriba. Con clic derecho en uno lo fijas, lo silencias, lo archivas o le cambias el fondo.".into(),
                 &[(Cosa::SiguienteChat, "chat siguiente"), (Cosa::SinLeer, "el que no has leído")],
                 p.lista,
             ),
@@ -49,8 +51,20 @@ impl Ventana {
                 &[(Cosa::Adjuntar, "adjuntar"), (Cosa::Emojis, "emojis")],
                 p.chat,
             ),
-            4 => ("Hazlo tuyo", "Empieza por el tema. En «Personalizar» están los colores, la letra, los fondos, la música… y hasta me puedes cambiar a mí.".into(), &[(Cosa::Aspecto, "personalizar")], p.menu),
-            5 => ("El ratón es opcional", "Todo se puede hacer con el teclado. Con estas dos llegas a lo demás.".into(), &[(Cosa::Comandos, "hacer cualquier cosa"), (Cosa::Ayuda, "ver las teclas y cambiarlas")], None),
+            4 => (
+                "Escribe un punto",
+                "Si empiezas con un punto salen los comandos: «.s» hace un sticker, «.brat» hace uno con tu texto y «.pfp» enseña una foto de perfil en grande.".into(),
+                &[],
+                p.chat,
+            ),
+            TEMA => ("Hazlo tuyo", "Empieza por el tema. En este menú, «Personalizar» tiene además la letra, la música y el personaje: hasta me puedes cambiar a mí.".into(), &[(Cosa::Aspecto, "personalizar")], p.menu),
+            6 => (
+                "Ponle un fondo",
+                "En «Personalizar», entra en «Fondos». Elige una imagen, un GIF o un video de tu equipo, o búscalo en internet. Con «Opacidad» decides cuánto se ve, y puede ser para todos los chats o solo para uno.".into(),
+                &[(Cosa::Aspecto, "personalizar")],
+                p.menu,
+            ),
+            7 => ("El ratón es opcional", "Todo se puede hacer con el teclado. Con estas dos llegas a lo demás.".into(), &[(Cosa::Comandos, "hacer cualquier cosa"), (Cosa::Ayuda, "ver las teclas y cambiarlas")], None),
             _ => (
                 "Eso es todo",
                 if crate::fondo::SE_PUEDE && self.aj.segundo_plano {
@@ -132,7 +146,7 @@ impl Ventana {
                 ui.label(egui::RichText::new(paso.titulo).font(tema::titulo(25.0)));
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(&paso.texto).font(tema::normal(14.5)));
-                if i == 4 {
+                if i == TEMA {
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         let propio = self.aj.aspecto.propio.is_some().then_some((Modo::Propio, "Mi tema"));
@@ -160,9 +174,9 @@ impl Ventana {
                         acaba = true;
                     }
                     // Por dónde va.
-                    let (g, _) = ui.allocate_exact_size(vec2(PASOS as f32 * 12.0, 31.0), Sense::hover());
+                    let (g, _) = ui.allocate_exact_size(vec2(PASOS as f32 * 10.0, 31.0), Sense::hover());
                     for k in 0..PASOS {
-                        let c = pos2(g.left() + 8.0 + k as f32 * 12.0, g.center().y);
+                        let c = pos2(g.left() + 5.0 + k as f32 * 10.0, g.center().y);
                         if k == i { ui.painter().circle_filled(c, 4.0, pal.texto) } else { ui.painter().circle_stroke(c, 3.0, Stroke::new(1.2, pal.tenue)) };
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

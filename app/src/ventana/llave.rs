@@ -49,7 +49,7 @@ impl Ventana {
         self.cierra_gusto();
         self.cierra_comodo();
         (self.foto_grande, self.comandos, self.teclado, self.pregunta, self.reenvio, self.panel, self.quien) = Default::default();
-        (self.hechura, self.solicitudes) = Default::default();
+        (self.hechura, self.solicitudes, self.privacidad) = Default::default();
         self.confirma_desvincular = false;
         self.llave = Llave { puerta: Puerta::nueva(), ..Default::default() };
         egui::Popup::close_all(ctx);
@@ -155,6 +155,7 @@ impl Ventana {
         self.fotos.clear();
         self.fotos_pedidas.clear();
         self.hojas_pedidas.clear();
+        self.subgrupos.clear();
         self.contactos.clear();
         self.borradores.clear();
         self.escribiendo.clear();
