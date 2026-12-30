@@ -38,6 +38,7 @@ mod gusto;
 mod hechura;
 mod llave;
 mod novedades;
+mod privacidad;
 mod punto;
 mod solicitudes;
 mod teclado;
@@ -222,6 +223,9 @@ pub struct Ventana {
     caras: punto::Caras,
     /// A quién avisar con lo que se va a enviar, y si ya dijo que sí.
     van_todos: Vec<String>,
+    privacidad: Option<privacidad::Panel>,
+    /// Lo próximo que se envíe se abre una sola vez. Se apaga al salir.
+    una_vez: bool,
     seguro: bool,
     /// Cuánto se ven los mensajes, de 0 a 1.
     velo: f32,
@@ -397,6 +401,8 @@ impl Ventana {
             para_escribir: None,
             caras: Default::default(),
             van_todos: vec![],
+            privacidad: None,
+            una_vez: false,
             seguro: false,
             velo: 1.0,
             audio: None,
@@ -604,6 +610,11 @@ impl Ventana {
                         self.imagenes.olvida(&archivo);
                         self.visor = Some(Visor::foto(archivo));
                         self.caras.abre = None;
+                    }
+                }
+                Evento::Privacidad(x) => {
+                    if let Some(p) = &mut self.privacidad {
+                        *p = privacidad::Panel { sabe: Some(x), guarda: false };
                     }
                 }
                 Evento::Destacados(v) => self.comodo.destacados = v,
@@ -997,6 +1008,8 @@ impl Ventana {
         self.comunidad = None;
         self.hechura = None;
         self.seguro = false;
+        self.una_vez = false;
+        self.van_todos.clear();
         if let Some(g) = self.grabacion.take() {
             g.descarta();
         }
@@ -1102,6 +1115,7 @@ impl Ventana {
                 }
                 pon(ui, "Pausa, horario y contenido", Cosa::Avisos);
             });
+            pon(ui, "Privacidad", Cosa::Privacidad);
             grupo(ui, "Seguridad y arranque", &mut |ui| {
                 pon(ui, if self.cerrojo.puesto() { "Cambiar la contraseña" } else { "Poner contraseña" }, Cosa::Clave);
                 if let Some(si) = crate::instancia::inicia_solo() {
@@ -1996,7 +2010,7 @@ impl Ventana {
         if self.no_se_escribe().is_some() && self.editando.is_none() {
             return 56.0;
         }
-        let g = ui.fonts_mut(|f| f.layout(if self.texto.is_empty() { "x".into() } else { self.texto.clone() }, tema::normal(self.aj.aspecto.tam), Color32::WHITE, (ancho - 200.0).max(80.0)));
+        let g = ui.fonts_mut(|f| f.layout(if self.texto.is_empty() { "x".into() } else { self.texto.clone() }, tema::normal(self.aj.aspecto.tam), Color32::WHITE, (ancho - 236.0).max(80.0)));
         let texto = g.size().y.min(150.0);
         texto + 40.0 + if self.cita.is_some() { 54.0 } else { 0.0 } + if self.editando.is_some() { 40.0 } else { 0.0 } + if self.adjuntos.is_empty() { 0.0 } else { 88.0 }
     }
@@ -2076,7 +2090,7 @@ impl Ventana {
         }
 
         // Texto.
-        let caja = Rect::from_min_max(pos2(r.left() + 98.0, y + 11.0), pos2(r.right() - 66.0, r.bottom() - 11.0));
+        let caja = Rect::from_min_max(pos2(r.left() + 98.0, y + 11.0), pos2(r.right() - 102.0, r.bottom() - 11.0));
         let id = egui::Id::unique("redactor");
         let con_foco = ui.memory(|m| m.has_focus(id));
         ui.painter().rect(caja, 6, pal.fondo, Stroke::new(if con_foco { 1.5 } else { 1.0 }, if con_foco { pal.texto } else { pal.linea }), StrokeKind::Inside);
@@ -2117,7 +2131,7 @@ impl Ventana {
             .id_salt("texto")
             .auto_shrink(false)
             .show(&mut u, |ui| {
-                let e = egui::TextEdit::multiline(&mut self.texto).id(id).font(tema::normal(tam)).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_rows(1).desired_width(ancho).return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)).hint_text(egui::RichText::new("Escribe un mensaje").color(pal.tenue));
+                let e = egui::TextEdit::multiline(&mut self.texto).id(id).font(tema::normal(tam)).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_rows(1).desired_width(ancho).return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)).hint_text(egui::RichText::new(if self.una_vez { "Escribe algo para una sola vez" } else { "Escribe un mensaje" }).color(pal.tenue));
                 let r = ui.add(e);
                 if std::mem::take(&mut self.enfocar) {
                     r.request_focus();
@@ -2137,10 +2151,14 @@ impl Ventana {
             }
         }
 
+        if self.editando.is_none() {
+            self.boton_una_vez(ui, pos2(r.right() - 76.0, r.bottom() - 30.0));
+        }
+
         // Enviar, o grabar si no hay nada escrito.
         let puede = !self.texto.trim().is_empty() || !self.adjuntos.is_empty();
         let k = pos2(r.right() - 34.0, r.bottom() - 30.0);
-        let rb = ui.interact(Rect::from_center_size(k, vec2(38.0, 38.0)), ui.scope_id().with("enviar"), Sense::click()).on_hover_text(if puede { "Enviar. Con clic derecho, para ver una sola vez o programar" } else { "Grabar una nota de voz" }).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let rb = ui.interact(Rect::from_center_size(k, vec2(38.0, 38.0)), ui.scope_id().with("enviar"), Sense::click()).on_hover_text(if puede { "Enviar. Con clic derecho, programar" } else { "Grabar una nota de voz" }).on_hover_cursor(egui::CursorIcon::PointingHand);
         let (f, t) = if puede { (pal.realce, pal.sobre_realce) } else { (if rb.hovered() { pal.linea } else { Color32::TRANSPARENT }, pal.texto) };
         ui.painter().circle(k, 18.0, f, Stroke::new(1.5, if puede { pal.realce } else { pal.linea }));
         if puede {
@@ -2157,21 +2175,28 @@ impl Ventana {
             self.graba(ui.ctx());
         }
         if puede {
-            let atajo = |c| self.aj.atajos.visto(c);
-            let (una, prog) = (atajo(crate::atajos::Cosa::EnviarUnaVez), atajo(crate::atajos::Cosa::Programar));
-            let (mut una_vez, mut programar) = (false, false);
-            egui::Popup::context_menu(&rb).show(|ui| {
-                una_vez = ui.add(egui::Button::new("Enviar para ver una sola vez").shortcut_text(una)).clicked();
-                programar = ui.add(egui::Button::new("Programar").shortcut_text(prog)).clicked();
-                ui.separator();
-                ui.set_max_width(300.0);
-                ui.label(egui::RichText::new("Lo de una sola vez es nuevo en WhatsApp: en un teléfono que aún no lo tenga puede quedar como un mensaje normal.").color(pal.tenue).size(12.0));
-            });
-            if una_vez {
-                self.envia_una_vez();
-            } else if programar {
+            let prog = self.aj.atajos.visto(crate::atajos::Cosa::Programar);
+            let mut programar = false;
+            egui::Popup::context_menu(&rb).show(|ui| programar = ui.add(egui::Button::new("Programar").shortcut_text(prog)).clicked());
+            if programar {
                 self.pide_programar();
             }
+        }
+    }
+
+    /// El ① de WhatsApp: encendido, lo que se envíe se abre una sola vez.
+    fn boton_una_vez(&mut self, ui: &Ui, c: egui::Pos2) {
+        let pal = self.pal();
+        let si = self.una_vez;
+        let dice = if si { "Sale para una sola vez. Toca para enviar normal." } else { "Enviar para una sola vez: fotos, videos, voz o texto. El texto es nuevo en WhatsApp: en un teléfono que aún no lo tenga puede quedar como un mensaje normal." };
+        let rb = ui.interact(Rect::from_center_size(c, vec2(36.0, 38.0)), ui.scope_id().with("una vez"), Sense::click()).on_hover_text(dice).on_hover_cursor(egui::CursorIcon::PointingHand);
+        rb.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, si, "Una sola vez"));
+        let color = if si { pal.sobre_realce } else if rb.hovered() { pal.texto } else { pal.tenue };
+        ui.painter().circle(c, 11.0, if si { pal.realce } else { Color32::TRANSPARENT }, Stroke::new(1.8, if si { pal.realce } else { color }));
+        ui.painter().text(c, Align2::CENTER_CENTER, "1", tema::fuerte(13.5), color);
+        if rb.clicked() {
+            self.una_vez = !si;
+            self.enfocar = true;
         }
     }
 
@@ -2502,6 +2527,7 @@ impl eframe::App for Ventana {
         self.pregunta_desvincular(&ctx);
         self.pregunta_reenvio(&ctx);
         self.pinta_solicitudes(&ctx);
+        self.pinta_privacidad(&ctx);
         self.pinta_pregunta(&ctx);
         self.pinta_formulario(&ctx);
         self.pinta_respuesta(&ctx);

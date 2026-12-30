@@ -360,6 +360,8 @@ impl Ventana {
             m
         } else if self.editando.is_some() {
             "Termina antes de corregir ese mensaje"
+        } else if self.una_vez {
+            "Lo de una sola vez no se puede programar"
         } else if !self.adjuntos.is_empty() {
             "Los archivos no se pueden programar, solo texto"
         } else if self.texto.trim().is_empty() {
@@ -387,7 +389,7 @@ impl Ventana {
     /// El atrasado por el que falta preguntar. De a una cosa: si hay otra
     /// encima, espera, y las teclas siguen siendo de esa.
     pub(super) fn atrasado(&self) -> Option<&Programado> {
-        if self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.mirando.is_some() || self.grabacion.is_some() || self.llave.formulario.is_some() || self.comodo.abierto() {
+        if self.privacidad.is_some() || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.mirando.is_some() || self.grabacion.is_some() || self.llave.formulario.is_some() || self.comodo.abierto() {
             return None;
         }
         self.comodo.programados.iter().find(|p| p.tarde && !self.comodo.dichos.contains(&p.n))

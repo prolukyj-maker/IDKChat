@@ -618,6 +618,9 @@ impl Ventana {
                     ui.horizontal(|ui| {
                         let pista = match g.busca.sitio {
                             Sitio::Wallhaven => "En inglés sale más: forest, city night, minimal…",
+                            Sitio::Anime => "Una serie o personaje: naruto, one piece, gojo…",
+                            Sitio::MotionBgs => "Una serie o personaje: naruto, demon slayer, gojo…",
+                            Sitio::Safebooru => "Etiquetas en inglés: scenery, city, uzumaki_naruto…",
                             Sitio::Konachan => "Etiquetas en inglés: scenic, landscape, night…",
                             Sitio::Pixabay => "mar, lluvia, espacio…",
                         };

@@ -200,7 +200,7 @@ impl Comandos {
 impl Ventana {
     /// Hay algo encima que se queda con las teclas.
     pub(super) fn tapado(&self) -> bool {
-        self.habia_menu || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.galeria.is_some() || self.novedades.abierta || self.tutorial.is_some() || self.llave.formulario.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.mirando.is_some() || self.panel.is_some() || self.comunidad.is_some() || self.solicitudes.is_some() || self.hechura.is_some() || self.grabacion.is_some() || self.comodo.abierto() || self.atrasado().is_some()
+        self.habia_menu || self.privacidad.is_some() || self.comandos.is_some() || self.teclado.is_some() || self.gusto.is_some() || self.galeria.is_some() || self.novedades.abierta || self.tutorial.is_some() || self.llave.formulario.is_some() || self.pregunta.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.visor.is_some() || self.mirando.is_some() || self.panel.is_some() || self.comunidad.is_some() || self.solicitudes.is_some() || self.hechura.is_some() || self.grabacion.is_some() || self.comodo.abierto() || self.atrasado().is_some()
     }
 
     pub(super) fn a_zona(&mut self, ctx: &egui::Context, z: Zona) {
@@ -259,7 +259,7 @@ impl Ventana {
         }
         // Con una ventanita encima, los atajos de siempre esperan. La paleta y
         // la ayuda sí se cierran con la misma tecla que las abre.
-        if self.tutorial.is_some() || self.galeria.is_some() || self.novedades.abierta || self.solicitudes.is_some() || self.hechura.is_some() || self.pregunta.is_some() || self.llave.formulario.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.grabacion.is_some() || self.habia_menu || self.comodo.abierto() || self.atrasado().is_some() {
+        if self.privacidad.is_some() || self.tutorial.is_some() || self.galeria.is_some() || self.novedades.abierta || self.solicitudes.is_some() || self.hechura.is_some() || self.pregunta.is_some() || self.llave.formulario.is_some() || self.confirma_desvincular || self.reenvio.is_some() || self.grabacion.is_some() || self.habia_menu || self.comodo.abierto() || self.atrasado().is_some() {
             return;
         }
         if let Some(c) = self.aj.atajos.pulsado(ctx, &Grupo::SIEMPRE) {
@@ -545,6 +545,7 @@ impl Ventana {
             Cosa::Bloquear => self.bloquea(),
             Cosa::Clave => self.llave.formulario = Some(crate::puerta::Formulario::nuevo(&self.cerrojo)),
             Cosa::Avisos => self.abre_pagina(Pagina::Avisos),
+            Cosa::Privacidad => self.abre_privacidad(),
             Cosa::NuevoGrupo => self.abre_pagina(Pagina::NuevoGrupo(vec![])),
             Cosa::Respuestas => self.abre_pagina(Pagina::Respuestas),
             Cosa::Destacados => self.abre_pagina(Pagina::Destacados),

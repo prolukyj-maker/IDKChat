@@ -850,29 +850,45 @@ fn un_texto_sale_para_ver_una_sola_vez() {
     let mut h = abre([1080.0, 860.0], Modo::Papel);
     con_chat(&mut h, MORA);
     let una_vez = |v: &Ventana| v.charla.filas.iter().filter(|f| f.m.mio && f.m.tipo == Tipo::UnaVez).count();
-    // Con el menú del botón de enviar.
+    // Con el ① encendido, enviar como siempre.
     h.state_mut().texto = "la clave es 1234".into();
     h.run_steps(3);
-    let p = h.ctx.content_rect().right_bottom() - egui::vec2(34.0, 30.0);
-    h.hover_at(p);
-    for pressed in [true, false] {
-        h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
-        h.run_steps(2);
-    }
-    captura(&mut h, "una-vez-menu-papel");
-    h.get_by_label_contains("Enviar para ver una sola vez").click();
+    h.get_by_label("Una sola vez").click();
+    h.run_steps(3);
+    assert!(h.state().una_vez);
+    captura(&mut h, "una-vez-boton-papel");
+    t(&mut h, Key::Enter);
     hasta(&mut h, "sale", |v| una_vez(v) == 1);
+    assert!(!h.state().una_vez, "solo vale para uno");
     assert!(h.state().texto.is_empty());
     assert!(!h.state().charla.filas.iter().any(|f| f.m.texto.contains("1234")), "aquí no queda lo que decía");
     // Con el atajo, y sin perder lo escrito cuando no se puede.
     h.state_mut().texto = "otra".into();
-    h.state_mut().adjuntos = vec!["/tmp/a.jpg".into()];
+    h.state_mut().adjuntos = vec!["/tmp/a.pdf".into()];
     tecla(&mut h, CTRL | Modifiers::SHIFT, Key::U);
     assert_eq!((h.state().texto.as_str(), una_vez(h.state())), ("otra", 1));
     h.state_mut().adjuntos.clear();
     tecla(&mut h, CTRL | Modifiers::SHIFT, Key::U);
     hasta(&mut h, "sale otra", |v| una_vez(v) == 2);
+    // Dos fotos: cada una se abre por su lado, y aquí no quedan.
+    let d = h.state().motor.carpeta_envios();
+    let fotos = ["a.jpg", "b.jpg"].map(|n| d.join(n));
+    for f in &fotos {
+        std::fs::write(f, foto_prueba()).unwrap();
+    }
+    h.state_mut().adjuntos = fotos.to_vec();
+    tecla(&mut h, CTRL | Modifiers::SHIFT, Key::U);
+    hasta(&mut h, "salen las fotos", |v| una_vez(v) == 4);
+    assert!(h.state().adjuntos.is_empty());
+    assert_eq!(h.state().charla.filas.iter().filter(|f| f.m.extra == Extra::UnaVez { que: Tipo::Imagen, estado: idkchat_motor::especial::UnaVez::Telefono } && f.m.archivo.is_none() && f.m.mio).count(), 2);
     captura(&mut h, "una-vez-enviado-papel");
+    // Encendido no se programa, y no pasa a otro chat.
+    h.state_mut().una_vez = true;
+    h.state_mut().texto = "luego".into();
+    tecla(&mut h, CTRL | Modifiers::SHIFT, Key::P);
+    assert!(h.state().comandos.is_none());
+    con_chat(&mut h, GRUPO);
+    assert!(!h.state().una_vez);
 }
 
 #[test]
@@ -2271,7 +2287,7 @@ fn la_galeria_de_internet() {
         h.state_mut().pide(&c, Cosa::Galeria);
         h.run_steps(3);
         toca(&mut h, "En internet");
-        toca(&mut h, "Videos");
+        toca(&mut h, "Otros videos");
         assert!(h.query_by_label("Usar esta clave").is_some() && !h.state().galeria.as_ref().unwrap().buscando);
         captura(&mut h, &format!("galeria-clave-{k}"));
     }
@@ -3059,4 +3075,28 @@ fn brat_hace_un_sticker_con_el_texto() {
     manda(&mut h, ".brat");
     hasta(&mut h, "sale el otro", |v| ultimo(v).tipo == Tipo::Sticker && ultimo(v).id != id);
     assert!(h.state().cita.is_none());
+}
+
+#[test]
+fn la_privacidad_se_cambia_sin_salir_de_ahi() {
+    use idkchat_motor::Ve;
+    let mut h = abre([1080.0, 860.0], Modo::Papel);
+    let c = h.ctx.clone();
+    h.state_mut().pide(&c, Cosa::Privacidad);
+    let sabe = |v: &Ventana| v.privacidad.as_ref().filter(|p| !p.guarda).and_then(|p| p.sabe.flatten());
+    hasta(&mut h, "WhatsApp la dice", |v| sabe(v).is_some());
+    toca(&mut h, "Nadie");
+    hasta(&mut h, "nadie ve la última vez", |v| sabe(v).is_some_and(|p| p.ultima == Ve::Nadie && p.en_linea && p.lectura));
+    toca(&mut h, "Los mismos de arriba");
+    hasta(&mut h, "ni en línea", |v| sabe(v).is_some_and(|p| !p.en_linea));
+    assert!(h.query_by_label("Ahora: nadie te ve en línea.").is_some());
+    toca(&mut h, "No");
+    hasta(&mut h, "ni leído", |v| sabe(v).is_some_and(|p| !p.lectura));
+    captura(&mut h, "privacidad-papel");
+    h.state_mut().privacidad.as_mut().unwrap().sabe = Some(None);
+    h.run_steps(3);
+    toca(&mut h, "Probar otra vez");
+    hasta(&mut h, "contesta", |v| sabe(v).is_some());
+    t(&mut h, Key::Escape);
+    assert!(h.state().privacidad.is_none());
 }

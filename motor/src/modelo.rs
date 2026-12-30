@@ -340,6 +340,33 @@ pub enum Conexion {
     Desconectado(String),
 }
 
+/// A quién le enseña WhatsApp mi última vez.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ve {
+    Todos,
+    Contactos,
+    /// Mis contactos menos algunos, que se eligen en el teléfono.
+    Salvo,
+    Nadie,
+}
+
+/// Es de la cuenta: vale también en el teléfono.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Privacidad {
+    pub ultima: Ve,
+    /// «En línea» lo ven todos; si no, los mismos que mi última vez.
+    pub en_linea: bool,
+    /// Se avisa cuando leo.
+    pub lectura: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CambioPrivacidad {
+    Ultima(Ve),
+    EnLinea(bool),
+    Lectura(bool),
+}
+
 /// De qué avisa un chat. Es de este equipo: WhatsApp no se entera.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Interes {
@@ -476,6 +503,8 @@ pub enum Orden {
     Texto { chat: String, texto: String, cita: Option<String>, menciones: Vec<String> },
     /// Un texto que solo se puede abrir una vez. Aquí no queda lo que decía.
     TextoUnaVez { chat: String, texto: String, cita: Option<String>, menciones: Vec<String> },
+    /// Una foto o un video así. Con `voz` (segundos y onda), una grabación.
+    ArchivoUnaVez { chat: String, ruta: PathBuf, texto: String, cita: Option<String>, menciones: Vec<String>, voz: Option<(u32, Vec<u8>)> },
     Archivo { chat: String, ruta: PathBuf, texto: String, cita: Option<String>, menciones: Vec<String> },
     /// Varias fotos o videos juntos; el texto va con el primero. Cuáles sirven
     /// lo dice `va_en_album`.
@@ -561,6 +590,10 @@ pub enum Orden {
     /// Entrar como Android, para que WhatsApp entregue lo de una sola vista.
     /// Se conecta otra vez.
     ComoAndroid(bool),
+    /// Responde `Evento::Privacidad`.
+    Privacidad,
+    /// Igual, con lo que quedó.
+    PonPrivacidad(CambioPrivacidad),
     /// Responde `Evento::Estados`.
     Estados,
     /// Se vio: aquí y, según la privacidad de la cuenta, para quien lo puso.
@@ -645,6 +678,8 @@ pub enum Evento {
     Comprimiendo { ruta: PathBuf, por: u32 },
     /// Terminó: el archivo más liviano, o por qué no se pudo.
     Comprimido { ruta: PathBuf, res: Result<PathBuf, String> },
+    /// `None`: no se pudo saber.
+    Privacidad(Option<Privacidad>),
     Aviso(String),
 }
 

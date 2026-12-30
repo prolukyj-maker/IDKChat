@@ -19,6 +19,7 @@ struct Demo {
     dir: PathBuf,
     n: u32,
     grupos: std::collections::HashMap<String, Grupo>,
+    privacidad: Privacidad,
 }
 
 fn persona(i: u32) -> String {
@@ -396,7 +397,7 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
         }
         return;
     }
-    let mut d = Demo { h: Historial::en_memoria().expect("base en memoria"), tx: tx.clone(), dir: dir.clone(), n: 0, grupos: Default::default() };
+    let mut d = Demo { h: Historial::en_memoria().expect("base en memoria"), tx: tx.clone(), dir: dir.clone(), n: 0, grupos: Default::default(), privacidad: Privacidad { ultima: Ve::Todos, en_linea: true, lectura: true } };
     d.h.hojas = dir.join("tarjetas");
     let gente = [(3, true), (1, false), (4, false), (7, false)].map(|(i, admin)| Persona { jid: persona(i), nombre: NOMBRES[i as usize].into(), admin, creador: i == 3, yo: false });
     let tu = |admin| Persona { jid: YO.into(), nombre: "Tú".into(), admin, creador: false, yo: true };
@@ -578,10 +579,16 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                     luego.push_back((en(ms), o));
                 }
             }
-            Orden::TextoUnaVez { chat, .. } => {
+            o @ (Orden::TextoUnaVez { .. } | Orden::ArchivoUnaVez { .. }) => {
+                let (chat, que) = match o {
+                    Orden::ArchivoUnaVez { chat, voz: None, ruta, .. } => (chat, if image::image_dimensions(ruta).is_ok() { Tipo::Imagen } else { Tipo::Video }),
+                    Orden::ArchivoUnaVez { chat, .. } => (chat, Tipo::Voz),
+                    Orden::TextoUnaVez { chat, .. } => (chat, Tipo::Texto),
+                    _ => continue,
+                };
                 d.n += 1;
                 let id = format!("DEMO{:06}", d.n);
-                let extra = Extra::UnaVez { que: Tipo::Texto, estado: UnaVez::Telefono };
+                let extra = Extra::UnaVez { que, estado: UnaVez::Telefono };
                 let _ = d.h.guarda(&Nuevo { chat: chat.clone(), id: id.clone(), autor: YO.into(), mio: true, hora: ahora(), entrega: Entrega::Pendiente, contenido: Contenido { tipo: Tipo::UnaVez, extra, ..Default::default() } });
                 d.mensaje(&chat, &id);
                 luego.extend([180, 500, 900].map(|ms| (en(ms), Orden::Leido { chat: chat.clone() })));
@@ -884,6 +891,15 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                     tx.manda(Evento::Foto { jid: jid.clone(), archivo: archivo.clone() });
                     tx.manda(Evento::FotoGrande { jid, archivo });
                 }
+            }
+            o @ (Orden::Privacidad | Orden::PonPrivacidad(_)) => {
+                match o {
+                    Orden::PonPrivacidad(CambioPrivacidad::Ultima(v)) => d.privacidad.ultima = v,
+                    Orden::PonPrivacidad(CambioPrivacidad::EnLinea(si)) => d.privacidad.en_linea = si,
+                    Orden::PonPrivacidad(CambioPrivacidad::Lectura(si)) => d.privacidad.lectura = si,
+                    _ => {}
+                }
+                tx.manda(Evento::Privacidad(Some(d.privacidad)));
             }
             // Aquí no hay a dónde conectarse: solo se ve el ir y venir.
             Orden::ComoAndroid(_) => {

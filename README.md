@@ -149,6 +149,9 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   de uno a otro, Espacio pausa el video, R responde en el chat y Esc sale. Se
   descargan al abrirlos y se borran a las 24 horas. Al verlos se le avisa a su
   autor, salvo que tengas quitadas las confirmaciones de lectura en WhatsApp.
+- **Privacidad** (en el menú): quién ve tu última vez, si estás en línea y si
+  leíste. Es de la cuenta, así que cambia también en el teléfono. Para que nadie
+  te vea en línea, pon «Nadie» en la última vez y «Los mismos de arriba» en línea.
 - **Menciones:** con el nombre del contacto, el de su perfil o su teléfono; de
   quien no se sabe nada dice «Participante» hasta averiguarlo. Tócalas para ver
   la foto o escribirle. Si te nombran a ti, el mensaje lleva una banda al lado.
@@ -190,10 +193,10 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
 - **Una sola vista:** se abre una vez, le avisa a quien lo mandó y no se guarda.
   WhatsApp solo entrega esas fotos, videos y audios a un teléfono, así que
   IDKChat se conecta como un Android. En «Seguridad y arranque» se puede apagar,
-  y entonces dice que lo veas en el teléfono. Para mandar un texto así, clic
-  derecho en enviar o Ctrl+Mayús+U: en tu chat no queda lo que decía. WhatsApp lo
-  está estrenando, y en un teléfono que aún no lo tenga puede salir como un
-  mensaje normal.
+  y entonces dice que lo veas en el teléfono. Para mandar así fotos, videos, una
+  nota de voz o un texto, enciende el ① junto a enviar, o Ctrl+Mayús+U: en tu chat no
+  queda lo que era. Con el texto, WhatsApp lo está estrenando, y en un teléfono
+  que aún no lo tenga puede salir como un mensaje normal.
 - **Segundo plano:** al cerrar la ventana sigue recibiendo, con su icono en la
   bandeja. Abrirlo otra vez muestra el que ya estaba. En el menú se cambia eso y
   se elige si inicia con el sistema. Ctrl+Q lo cierra del todo.
@@ -225,8 +228,8 @@ todos, mensajes temporales, confirmaciones de lectura y «escribiendo».
   de 24 MB no van.
 - **Galería de fondos:** para elegir lo que va detrás de los mensajes, de un chat en
   la lista o en lugar de IDK. Enseña una carpeta tuya, la que quieras, o busca en
-  internet: fotos y arte de Wallhaven, anime de Konachan y videos de Pixabay, que
-  pide una clave gratis. Solo contenido apto para todo público, y lo que bajas queda
+  internet: fotos y arte de Wallhaven, anime de Wallhaven, Konachan y Safebooru,
+  videos de anime de MotionBGs y otros videos de Pixabay, que pide una clave gratis. Solo contenido apto para todo público, y lo que bajas queda
   en esa misma carpeta. Sale a internet solo si entras a buscar, y a esos sitios no
   les dice qué programa es. Viene de Nébula, el buscador de fondos para Serpantinum.
 - **Personaje:** en ese panel, IDK se cambia por una imagen, un GIF o nadie, con
