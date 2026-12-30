@@ -22,10 +22,10 @@ use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{ToastActivatedEventArgs, ToastDismissalReason, ToastDismissedEventArgs, ToastNotification, ToastNotificationManager};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW};
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW};
+use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, Shell_NotifyIconW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, IInspectable, Interface, PCWSTR, w};
 
@@ -442,9 +442,84 @@ pub fn pon_inicio(nombre: &str, si: bool, programa: &Path) -> std::io::Result<()
     if anotado(ARRANQUE, nombre) { Err(std::io::ErrorKind::PermissionDenied.into()) } else { Ok(()) }
 }
 
+fn lee_nota(clave: &str, nombre: &str) -> Option<String> {
+    let mut b = [0u16; 1024];
+    let mut n = size_of_val(&b) as u32;
+    // SAFETY: la medida es la del arreglo, y Windows deja en ella lo que escribió.
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(clave), &HSTRING::from(nombre), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr().cast()), Some(&mut n)) }.ok().ok()?;
+    let t = &b[..(n as usize / 2).min(b.len())];
+    Some(String::from_utf16_lossy(t.split(|c| *c == 0).next()?))
+}
+fn poda(clave: &str) {
+    // SAFETY: si no está, no pasa nada.
+    let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(clave)) };
+}
+
+/// Quien abre los enlaces, como lo conoce Windows.
+const DE_ENLACES: &str = "IDKChat.whatsapp";
+const ENLACES: &str = "Software\\Classes\\whatsapp";
+const PROPIA: &str = "Software\\IDKChat";
+const REGISTRADAS: &str = "Software\\RegisteredApplications";
+/// Lo que la persona eligió en Configuración manda, y una app no lo cambia.
+const ELEGIDA: &str = "Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\whatsapp\\UserChoice";
+
+fn son_mios() -> bool {
+    lee_nota(&format!("{ENLACES}\\shell\\open\\command"), "").is_some_and(|c| c.contains("\" --enlace \""))
+}
+pub fn abre_enlaces() -> bool {
+    lee_nota(ELEGIDA, "ProgId").map_or_else(son_mios, |p| p == DE_ENLACES)
+}
+/// `None` lo quita todo; `Some(false)` recuerda que no se quiso.
+pub fn pon_enlaces(si: Option<bool>, programa: &Path) -> std::io::Result<()> {
+    if si == Some(true) {
+        let p = programa.display();
+        let clase = format!("Software\\Classes\\{DE_ENLACES}");
+        for c in [&clase, ENLACES] {
+            anota(c, "", "URL:WhatsApp")?;
+            anota(c, "URL Protocol", "")?;
+            anota(&format!("{c}\\DefaultIcon"), "", &format!("\"{p}\",0"))?;
+            anota(&format!("{c}\\shell\\open\\command"), "", &format!("\"{p}\" --enlace \"%1\""))?;
+        }
+        let puede = format!("{PROPIA}\\Capabilities");
+        anota(&puede, "ApplicationName", "IDKChat")?;
+        anota(&puede, "ApplicationDescription", "WhatsApp de escritorio")?;
+        anota(&format!("{puede}\\URLAssociations"), "whatsapp", DE_ENLACES)?;
+        anota(REGISTRADAS, "IDKChat", &puede)?;
+    } else {
+        // Si ahora son de otra app, se quedan.
+        if son_mios() {
+            poda(ENLACES);
+        }
+        poda(&format!("Software\\Classes\\{DE_ENLACES}"));
+        poda(PROPIA);
+        borra(REGISTRADAS, "IDKChat");
+    }
+    if let Some(si) = si {
+        anota(PROPIA, "Enlaces", if si { "si" } else { "no" })?;
+    }
+    // SAFETY: así se entera el explorador; no recibe punteros.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    Ok(())
+}
+
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn los_enlaces_se_abren_aqui() {
+        // En el equipo de alguien no se toca lo que ya tenga.
+        if std::env::var_os("CI").is_none() {
+            return;
+        }
+        pon_enlaces(Some(true), Path::new("C:\\mis cosas\\IDKChat.exe")).unwrap();
+        assert!(abre_enlaces());
+        assert_eq!(lee_nota(&format!("{ENLACES}\\shell\\open\\command"), "").as_deref(), Some("\"C:\\mis cosas\\IDKChat.exe\" --enlace \"%1\""));
+        pon_enlaces(Some(false), Path::new("x")).unwrap();
+        assert!(!abre_enlaces() && lee_nota(PROPIA, "Enlaces").as_deref() == Some("no"));
+        pon_enlaces(None, Path::new("x")).unwrap();
+        assert!(!abre_enlaces() && lee_nota(PROPIA, "Enlaces").is_none() && !anotado(REGISTRADAS, "IDKChat"));
+    }
 
     #[test]
     fn iniciar_con_windows() {

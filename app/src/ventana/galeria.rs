@@ -162,7 +162,7 @@ pub(super) enum Llega {
 }
 pub(super) struct Galeria {
     para: Para,
-    internet: bool,
+    pub(super) internet: bool,
     minis: Miniaturas,
     pub(super) dir: PathBuf,
     /// `None`: leyéndose.
@@ -266,7 +266,7 @@ fn rejilla<'a>(ui: &mut Ui, pal: Paleta, minis: &mut Miniaturas, n: usize, mas: 
                         p.galley(c.min + vec2(6.0, 3.0), g, pal.texto);
                     };
                     if x.se_mueve {
-                        esquina(Align2::LEFT_BOTTOM, "Se mueve");
+                        esquina(Align2::LEFT_BOTTOM, "Animado");
                     }
                     if x.guardado {
                         esquina(Align2::RIGHT_TOP, "Lo tienes");
@@ -306,7 +306,7 @@ fn corta(r: &std::path::Path) -> String {
 }
 
 impl Ventana {
-    pub(super) fn abre_galeria(&mut self, ctx: &egui::Context, para: Para) {
+    pub(super) fn abre_galeria(&mut self, ctx: &egui::Context, para: Para, internet: bool) {
         let (tx, rx) = channel();
         // Las pruebas no miran las fotos de nadie.
         let dir = self.aj.fondos.carpeta.clone().unwrap_or_else(|| if cfg!(test) { "/no/existe".into() } else { carpeta_fondos() });
@@ -335,6 +335,9 @@ impl Ventana {
             rx,
         });
         self.lee_carpeta(ctx);
+        if internet {
+            self.haz_galeria(ctx, Hace::Pestana(true));
+        }
     }
     fn lee_carpeta(&mut self, ctx: &egui::Context) {
         let Some(g) = &self.galeria else { return };
@@ -535,8 +538,8 @@ impl Ventana {
         let pal = self.pal();
         let titulo = match self.galeria.as_ref().map(|g| &g.para) {
             None => return,
-            Some(Para::Figura) => "Quién te recibe".to_owned(),
-            Some(Para::Franja(j)) => format!("Detrás de {}", self.chats.iter().find(|c| c.jid == *j).map_or("este chat", |c| c.nombre.as_str())),
+            Some(Para::Figura) => "Personaje de la bienvenida".to_owned(),
+            Some(Para::Franja(j)) => format!("Imagen en la lista: {}", self.chats.iter().find(|c| c.jid == *j).map_or("este chat", |c| c.nombre.as_str())),
             Some(Para::FondoDe(j)) => format!("Fondo de {}", self.nombre_de(j)),
             Some(Para::Fondo) if self.gusto.as_ref().is_some_and(|g| g.solo_chat) => "Fondo de este chat".into(),
             Some(Para::Fondo) => "Fondo de los chats".into(),
@@ -558,19 +561,19 @@ impl Ventana {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     cierra = ui.button("Cerrar").clicked();
-                    if puesta && ui.add_enabled(!ocupada, egui::Button::new("Quitar la que tiene")).clicked() {
+                    if puesta && ui.add_enabled(!ocupada, egui::Button::new("Quitar la imagen")).clicked() {
                         hace = Some(Hace::Quita);
                     }
-                    if puesta && boton(ui, "Ajustar…").on_hover_text("Cuánto se nota y cómo se ve").clicked() {
+                    if puesta && boton(ui, "Ajustar").on_hover_text("Su opacidad y cómo se ve").clicked() {
                         hace = Some(Hace::Ajusta);
-                    } else if matches!(suelta, Some(Para::FondoDe(_))) && !puesta && boton(ui, "Puntos o rayas…").on_hover_text("Sin imagen").clicked() {
+                    } else if matches!(suelta, Some(Para::FondoDe(_))) && !puesta && boton(ui, "Puntos o rayas").on_hover_text("Sin imagen").clicked() {
                         hace = Some(Hace::Ajusta);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(egui::RichText::new(&titulo).font(tema::titulo(22.0))).truncate()));
                 });
             });
             ui.horizontal(|ui| {
-                for (i, t) in [(false, "Tu carpeta"), (true, "Buscar en internet")] {
+                for (i, t) in [(false, "En tu equipo"), (true, "En internet")] {
                     if opcion(ui, pal, g.internet == i, t).clicked() && g.internet != i {
                         hace = Some(Hace::Pestana(i));
                     }
@@ -579,10 +582,10 @@ impl Ventana {
             // La carpeta vale para las dos: de ahí se sacan y ahí se guardan.
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!ocupada, egui::Button::new("Cambiar carpeta…")).clicked() {
+                    if ui.add_enabled(!ocupada, egui::Button::new("Cambiar carpeta")).clicked() {
                         hace = Some(Hace::Carpeta);
                     }
-                    if boton(ui, "Abrirla").on_hover_text("En el explorador de archivos").clicked() {
+                    if boton(ui, "Abrir carpeta").on_hover_text("En el explorador de archivos").clicked() {
                         hace = Some(Hace::AbreCarpeta);
                     }
                     let t = format!("{} {}", if g.internet { "Se guardan en" } else { "Carpeta:" }, corta(&g.dir));
@@ -638,12 +641,12 @@ impl Ventana {
                         g.nueva = !e.has_focus();
                         e.request_focus();
                     }
-                    for (c, t) in [(Cuales::Todos, "Todos"), (Cuales::Fotos, "Fotos"), (Cuales::SeMueven, "Se mueven")] {
+                    for (c, t) in [(Cuales::Todos, "Todos"), (Cuales::Fotos, "Fotos"), (Cuales::SeMueven, "GIF y videos")] {
                         if opcion(ui, pal, g.cuales == c, t).clicked() {
                             g.cuales = c;
                         }
                     }
-                    if ui.add_enabled(!ocupada, egui::Button::new("Un archivo suelto…")).on_hover_text("De cualquier otra carpeta").clicked() {
+                    if ui.add_enabled(!ocupada, egui::Button::new("Abrir otro archivo")).on_hover_text("De cualquier otra carpeta").clicked() {
                         hace = Some(Hace::Archivo);
                     }
                 });
@@ -776,7 +779,7 @@ impl Ventana {
                     }
                     if g.internet {
                         let ya = de.as_ref().is_some_and(|d| d.2);
-                        if ui.add_enabled(libre && !ya, egui::Button::new("Solo guardar")).clicked() {
+                        if ui.add_enabled(libre && !ya, egui::Button::new("Solo descargar")).clicked() {
                             hace = Some(Hace::Guarda);
                         }
                         if ui.add_enabled(de.is_some(), egui::Button::new("Ver su página")).on_hover_text("Su autor y su licencia").clicked() {
@@ -793,9 +796,9 @@ impl Ventana {
                                 ui.add(egui::Label::new(suave(n.as_deref().unwrap_or(x))).truncate());
                             }
                             (None, Some(n)) => drop(ui.add(egui::Label::new(suave(&n)))),
-                            (None, None) if g.internet => drop(ui.add(egui::Label::new(suave("Toca uno para elegirlo.")))),
+                            (None, None) if g.internet => drop(ui.add(egui::Label::new(suave("Toca uno y luego «Usar».")))),
                             (None, None) if suelta.is_some() => drop(ui.add(egui::Label::new(suave("Toca una y queda puesta.")))),
-                            (None, None) => drop(ui.add(egui::Label::new(suave("Toca uno para elegirlo, y otra vez para ponerlo.")))),
+                            (None, None) => drop(ui.add(egui::Label::new(suave("Toca uno y luego «Usar».")))),
                         }
                     });
                 });

@@ -76,7 +76,7 @@ impl Ventana {
         match &c.pagina {
             Pagina::Respuestas => {
                 let v = self.aj.respuestas.iter().map(|(k, t)| e(&format!("/{k}  {}", recorta_a(&en_una(t), 60)), "", Haz::Respuesta(Some(k.clone()))));
-                std::iter::once(e("Nueva respuesta…", "", Haz::Respuesta(None))).chain(v).collect()
+                std::iter::once(e("Nueva respuesta", "", Haz::Respuesta(None))).chain(v).collect()
             }
             Pagina::Destacados => self
                 .comodo
@@ -104,7 +104,7 @@ impl Ventana {
                     return vec![];
                 }
                 vec![
-                    e("Cambiar la hora…", "", Haz::Pagina(Pagina::Programar(Some(*n)))),
+                    e("Cambiar la hora", "", Haz::Pagina(Pagina::Programar(Some(*n)))),
                     e("Enviar ahora", "", Haz::Programado(*n, ConProgramado::EnviaYa)),
                     e("Volver a escribirlo", "se quita de la lista", Haz::Retoma(*n)),
                     e("Cancelar el envío", "", Haz::Programado(*n, ConProgramado::Cancela)),
@@ -125,7 +125,7 @@ impl Ventana {
                     (None, None) => "no está instalado".into(),
                 };
                 let modelo = self.aj.modelo.as_ref().map_or("falta elegirlo".into(), |r| if r.is_file() { nombre(r) } else { "ya no está ahí".into() });
-                let mut v = vec![e("Programa: whisper-cli…", &programa, Haz::Dictado(false)), e("Modelo…", &modelo, Haz::Dictado(true))];
+                let mut v = vec![e("Programa: whisper-cli", &programa, Haz::Dictado(false)), e("Modelo", &modelo, Haz::Dictado(true))];
                 if self.aj.whisper.is_some() || self.aj.modelo.is_some() {
                     v.push(e("Olvidar lo elegido", "", Haz::SinDictado));
                 }

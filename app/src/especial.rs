@@ -119,6 +119,7 @@ fn sitio(u: &str) -> String {
 
 fn que_es(t: Tipo) -> &'static str {
     match t {
+        Tipo::Texto => "Texto",
         Tipo::Imagen => "Foto",
         Tipo::Video | Tipo::Gif => "Video",
         Tipo::Voz | Tipo::Audio => "Nota de voz",

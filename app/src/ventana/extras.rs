@@ -58,6 +58,8 @@ pub(super) struct Visor {
     pub(super) pide: Pedido,
     /// Es de una sola vista: no se guarda, y al cerrar se borra.
     pub(super) una_vez: bool,
+    /// Un texto en vez de un archivo.
+    pub(super) texto: Option<String>,
 }
 impl Visor {
     /// Al cerrarla puede desvanecerse: de un video ya no hay cuadro, y lo de una
@@ -76,7 +78,9 @@ impl Drop for Visor {
     fn drop(&mut self) {
         if self.una_vez {
             self.video = None;
-            let _ = std::fs::remove_file(&self.ruta);
+            if self.texto.is_none() {
+                let _ = std::fs::remove_file(&self.ruta);
+            }
         }
     }
 }
@@ -89,7 +93,7 @@ pub(super) struct Pedido {
 }
 impl Visor {
     pub(super) fn foto(ruta: PathBuf) -> Self {
-        Visor { ruta, video: None, zoom: 1.0, corre: egui::Vec2::ZERO, pide: Pedido::default(), una_vez: false }
+        Visor { ruta, video: None, zoom: 1.0, corre: egui::Vec2::ZERO, pide: Pedido::default(), una_vez: false, texto: None }
     }
     pub(super) fn pausa(&mut self) {
         if let Some(x) = &mut self.video {
@@ -256,6 +260,34 @@ impl Ventana {
                 Suceso::Texto(_) => {}
             }
         }
+    }
+
+    /// Lo escrito, para que solo se pueda abrir una vez.
+    pub(super) fn envia_una_vez(&mut self) {
+        let meta = idkchat_motor::META;
+        let (texto, menciones) = traduce(self.texto.trim(), &self.menciones);
+        let no = if let Some(m) = self.no_se_escribe() {
+            m
+        } else if self.editando.is_some() {
+            "Termina antes de corregir ese mensaje"
+        } else if !self.adjuntos.is_empty() {
+            "Por ahora solo se puede con texto, sin archivos"
+        } else if texto.is_empty() {
+            "Escribe antes el mensaje"
+        } else if self.charla.jid == meta || menciones.iter().any(|j| j == meta) || self.cita.as_ref().is_some_and(|m| m.autor == meta) {
+            "Meta AI no recibe mensajes de una sola vista"
+        } else {
+            let chat = self.charla.jid.clone();
+            let gente = std::mem::take(&mut self.van_todos);
+            self.texto.clear();
+            self.menciones.clear();
+            self.ultimo_tecleo = None;
+            self.enfocar = true;
+            let o = Orden::TextoUnaVez { chat, texto, cita: self.cita.take().map(|m| m.id), menciones };
+            return self.motor.manda(if gente.is_empty() { o } else { Orden::ATodos { que: Box::new(o), gente } });
+        };
+        self.avisa(no);
+        self.enfocar = true;
     }
 
     pub(super) fn envia(&mut self) {
@@ -1013,6 +1045,14 @@ impl Ventana {
         }
     }
 
+    pub(super) fn lee_una_vez(&mut self, chat: &str, id: &str, texto: &str) {
+        let nombra = self.charla.filas.iter().find(|f| f.m.chat == chat && f.m.id == id).map(|f| f.m.nombra.clone()).unwrap_or_default();
+        let texto = crate::formato::plano(texto, &|n| Nombres(&self.nombres).mencion(n, &nombra));
+        self.ve(PathBuf::new(), None);
+        let v = self.visor.as_mut().expect("recién puesto");
+        (v.una_vez, v.texto) = (true, Some(texto));
+    }
+
     pub(super) fn visor(&mut self, ui: &mut Ui, r: Rect) {
         let Some(mut v) = self.visor.take() else { return };
         let fondo = ui.interact(r, ui.scope_id().with("visor"), Sense::click_and_drag());
@@ -1025,11 +1065,20 @@ impl Ventana {
         }
         let foto = match &mut v.video {
             Some(x) => x.cuadro(),
-            None if voz => None,
+            None if voz || v.texto.is_some() => None,
             None => self.imagenes.archivo(&v.ruta, zona.width().max(zona.height()) * ui.ctx().pixels_per_point() * v.zoom.min(3.0)).map(|i| (i.cuadro(ui.ctx()), i.tam)),
         };
         let mut caja = Rect::NOTHING;
-        if let Some((t, tam)) = foto {
+        if let Some(t) = v.texto.clone() {
+            let g = ui.painter().layout(t, tema::normal(20.0), Color32::WHITE, zona.width().min(620.0));
+            // Si no cabe, se corre con la rueda, las flechas o arrastrando.
+            let sobra = (g.size().y - zona.height()).max(0.0);
+            let flechas = ui.input_mut(|i| i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp) as f32 - i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown) as f32);
+            v.corre.y = (v.corre.y + ui.input(|i| i.smooth_scroll_delta().y) + fondo.drag_delta().y + flechas * 60.0).clamp(-sobra, 0.0);
+            let y = if sobra > 0.0 { zona.top() } else { zona.center().y - g.size().y / 2.0 };
+            caja = Rect::from_min_size(pos2(zona.center().x - g.size().x / 2.0, y + v.corre.y), g.size());
+            ui.painter().with_clip_rect(zona).galley(caja.min, g, Color32::WHITE);
+        } else if let Some((t, tam)) = foto {
             let k = (zona.width() / tam.x).min(zona.height() / tam.y);
             let k = if v.video.is_some() { k } else { k.min(2.0) };
             // Rueda para acercar hacia el cursor; arrastrar para moverla.

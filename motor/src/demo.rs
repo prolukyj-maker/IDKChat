@@ -31,6 +31,9 @@ const CLIENTES: &str = "1200000000000014@g.us";
 const AVISOS: &str = "1200000000000011@g.us";
 const MASCOTAS: &str = "1200000000000012@g.us";
 const PARQUEO: &str = "1200000000000013@g.us";
+/// De la misma comunidad, pero no estoy.
+const BICIS: &str = "1200000000000016@g.us";
+const TRASTEOS: &str = "1200000000000017@g.us";
 const ADMIN: &str = "573000000900@s.whatsapp.net";
 /// De un grupo donde casi nadie se conoce: nombrada con su `@lid`.
 fn lid(i: u32) -> String {
@@ -318,6 +321,7 @@ impl Demo {
         pon(self, false, Tipo::Interactivo, "Aquí está animado:\nVideo", Extra::Rico(Rico { bloques, pagina: None }), &[], vec![]);
         pon(self, false, Tipo::UnaVez, "", Extra::UnaVez { que: Tipo::Imagen, estado: UnaVez::Telefono }, &[1], vec![]);
         pon(self, false, Tipo::UnaVez, "", Extra::UnaVez { que: Tipo::Video, estado: UnaVez::Telefono }, &[], vec![]);
+        pon(self, false, Tipo::UnaVez, "", Extra::UnaVez { que: Tipo::Texto, estado: UnaVez::Telefono }, &[1], vec![]);
         // Stickers que responden a un enlace con foto.
         for (k, mio) in [(0, false), (1, true)] {
             let cita = Some(Cita { id: "ENLACE".into(), autor: j.clone(), texto: "https://tienda.ejemplo.com/catalogo/oficial".into(), mini: Self::mini(600, 600), ..Default::default() });
@@ -574,6 +578,14 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                     luego.push_back((en(ms), o));
                 }
             }
+            Orden::TextoUnaVez { chat, .. } => {
+                d.n += 1;
+                let id = format!("DEMO{:06}", d.n);
+                let extra = Extra::UnaVez { que: Tipo::Texto, estado: UnaVez::Telefono };
+                let _ = d.h.guarda(&Nuevo { chat: chat.clone(), id: id.clone(), autor: YO.into(), mio: true, hora: ahora(), entrega: Entrega::Pendiente, contenido: Contenido { tipo: Tipo::UnaVez, extra, ..Default::default() } });
+                d.mensaje(&chat, &id);
+                luego.extend([180, 500, 900].map(|ms| (en(ms), Orden::Leido { chat: chat.clone() })));
+            }
             Orden::Archivo { chat, ruta, texto, mut menciones, .. } => {
                 menciones.extend_from_slice(&a_todos);
                 let (a, b) = image::image_dimensions(&ruta).unwrap_or((0, 0));
@@ -787,7 +799,30 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                     tx.manda(Evento::Mensaje(Box::new(m)));
                 }
             }
-            Orden::Entrar { .. } => {
+            Orden::Comunidad { jid } => {
+                let g = |j: &str, nombre: &str, n| Subgrupo { jid: j.into(), nombre: nombre.into(), cuantos: Some(n), estoy: d.h.comunidad(j).ok().flatten().is_some() };
+                let v = vec![g(AVISOS, "Vecinos del 14", 16), g(MASCOTAS, "Mascotas del edificio", 8), g(PARQUEO, "Parqueaderos", 11), g(BICIS, "Bicicletas", 23), g(TRASTEOS, "Trasteos y objetos perdidos en el sótano", 5)];
+                tx.manda(Evento::Comunidad { grupos: (jid == COMUNIDAD).then_some(v), jid });
+            }
+            Orden::EntraEnComunidad { grupo, nombre, .. } => {
+                let _ = d.h.nombra(&grupo, &nombre, Origen::Guardado);
+                let _ = d.h.toca(&grupo, ahora());
+                let mut v = vec![(COMUNIDAD.to_owned(), Puesto::Padre), (AVISOS.into(), Puesto::Avisos { de: COMUNIDAD.into() })];
+                v.extend([MASCOTAS, PARQUEO, BICIS, TRASTEOS].into_iter().filter(|j| *j == grupo || d.h.comunidad(j).ok().flatten().is_some()).map(|j| (j.to_owned(), Puesto::Grupo { de: COMUNIDAD.into() })));
+                let _ = d.h.pon_comunidades(&v);
+                d.chats();
+                tx.manda(Evento::ComunidadCambio);
+                tx.manda(Evento::ChatListo { jid: grupo });
+            }
+            Orden::Invitacion { codigo } if codigo.starts_with("DEMO") => tx.manda(Evento::ChatListo { jid: GRUPO.into() }),
+            Orden::Invitacion { codigo } => tx.manda(Evento::Invitacion(Box::new(Invitacion {
+                codigo,
+                nombre: "Clientes de La 14".into(),
+                descripcion: "Promociones y pedidos.\nSin cadenas, por favor.".into(),
+                cuantos: 214,
+                aprobar: false,
+            }))),
+            Orden::Entrar { .. } | Orden::EntraConEnlace { .. } => {
                 let _ = d.h.nombra(CLIENTES, "Clientes de La 14", Origen::Guardado);
                 let _ = d.h.toca(CLIENTES, ahora());
                 d.chats();
@@ -815,11 +850,17 @@ pub(crate) fn corre(dir: PathBuf, tx: Emisor, mut ordenes: cola::UnboundedReceiv
                 }
             }
             Orden::AbrirUnaVez { chat, id } => {
+                let que = d.h.mensaje(&chat, &id).ok().flatten().map(|m| m.extra);
                 if d.h.abierto(&chat, &id) == Ok(true) {
-                    let archivo = dir.join("vistas").join(format!("{id}.jpg"));
-                    let _ = std::fs::write(&archivo, Demo::paisaje(800, 1000));
-                    d.mensaje(&chat, &id);
-                    tx.manda(Evento::UnaVez { chat, id, tipo: Tipo::Imagen, archivo });
+                    if matches!(que, Some(Extra::UnaVez { que: Tipo::Texto, .. })) {
+                        d.mensaje(&chat, &id);
+                        tx.manda(Evento::TextoUnaVez { chat, id, texto: "El regalo de Vale está en el clóset, detrás de las cobijas.\n\n¡No le digas nada!".into() });
+                    } else {
+                        let archivo = dir.join("vistas").join(format!("{id}.jpg"));
+                        let _ = std::fs::write(&archivo, Demo::paisaje(800, 1000));
+                        d.mensaje(&chat, &id);
+                        tx.manda(Evento::UnaVez { chat, id, tipo: Tipo::Imagen, archivo });
+                    }
                 }
             }
             Orden::ChatDe { jid } => tx.manda(Evento::ChatListo { jid }),

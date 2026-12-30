@@ -156,7 +156,7 @@ fn que_dijo(t: &str) -> String {
 pub fn reabre() -> std::io::Error {
     use std::os::unix::process::CommandExt;
     let Some(d) = destino() else { return std::io::Error::other("sin carpeta personal") };
-    crate::grafica::limpia(&mut Command::new(d)).args(std::env::args_os().skip(1).filter(|a| a != "--oculto")).exec()
+    crate::grafica::limpia(&mut Command::new(d)).args(std::env::args_os().skip(1).take_while(|a| a != "--enlace").filter(|a| a != "--oculto")).exec()
 }
 
 #[cfg(test)]

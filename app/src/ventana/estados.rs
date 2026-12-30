@@ -280,7 +280,7 @@ impl Ventana {
     fn abre_enlace_estado(&mut self) {
         let u = self.mirando.as_ref().and_then(|x| self.un_estado(x.id())).and_then(|m| crate::formato::enlaces(&m.texto).into_iter().next());
         if let Some(u) = u {
-            abre_fuera(std::ffi::OsStr::new(&u.1));
+            self.abre_enlace(&u.1);
         }
     }
 

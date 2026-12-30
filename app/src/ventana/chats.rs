@@ -84,16 +84,16 @@ impl Ventana {
         }
         // Callado del todo ya no hay de qué elegir.
         if !c.silenciado {
-            v.push(Entrada { al_lado: dice_interes(c.interes).into(), ..e("De qué avisa…", Haz::Pagina(Pagina::Interes(jid.to_owned()))) });
+            v.push(Entrada { al_lado: dice_interes(c.interes).into(), ..e("De qué avisa", Haz::Pagina(Pagina::Interes(jid.to_owned()))) });
         }
         v.push(if c.archivado { cambio("Sacar del archivo", Cambio::Archivado(false)) } else { cambio("Archivar", Cambio::Archivado(true)) });
         let suyo = crate::aspecto::DelChat::lee(c.fondo.as_deref());
-        v.push(Entrada { al_lado: if suyo.franja.is_some() { "propia" } else { "ninguna" }.into(), ..e("Imagen en la lista…", Haz::Elige(Para::Franja(jid.to_owned()))) });
-        v.push(Entrada { al_lado: if suyo.fondo.is_some() { "propio" } else { "como los demás" }.into(), ..e("Fondo del chat…", Haz::Elige(Para::FondoDe(jid.to_owned()))) });
+        v.push(Entrada { al_lado: if suyo.franja.is_some() { "propia" } else { "ninguna" }.into(), ..e("Imagen en la lista", Haz::Elige(Para::Franja(jid.to_owned()))) });
+        v.push(Entrada { al_lado: if suyo.fondo.is_some() { "propio" } else { "como los demás" }.into(), ..e("Fondo del chat", Haz::Elige(Para::FondoDe(jid.to_owned()))) });
         v.push(Entrada { al_lado: if self.con_puntos(jid) { "los hace IDKChat" } else { "se envían" }.into(), ..e(if self.con_puntos(jid) { "Dejarle los comandos con punto al bot" } else { "Usar aquí los comandos con punto" }, Haz::Puntos(jid.to_owned())) });
         let chat = jid.to_owned();
         v.push(e(
-            "Vaciar el chat…",
+            "Vaciar el chat",
             Haz::Pregunta(Pregunta {
                 titulo: "¿Vaciar el chat?".into(),
                 texto: format!("Se borran los mensajes de «{}» aquí, en tu teléfono y en tus otros dispositivos. La otra parte conserva los suyos. No se puede deshacer.", c.nombre),
@@ -105,7 +105,7 @@ impl Ventana {
             v.push(self.salir_del_grupo(jid, &c.nombre));
         } else {
             v.push(e(
-                "Eliminar el chat…",
+                "Eliminar el chat",
                 Haz::Pregunta(Pregunta {
                     titulo: "¿Eliminar el chat?".into(),
                     texto: format!("«{}» y sus mensajes desaparecen de aquí, de tu teléfono y de tus otros dispositivos. No se puede deshacer.", c.nombre),
@@ -119,7 +119,7 @@ impl Ventana {
 
     fn salir_del_grupo(&self, jid: &str, nombre: &str) -> Entrada {
         e(
-            "Salir del grupo…",
+            "Salir del grupo",
             Haz::Pregunta(Pregunta {
                 titulo: "¿Salir del grupo?".into(),
                 texto: format!("Los demás verán que saliste de «{nombre}». Para volver, alguien tendrá que agregarte."),
@@ -355,7 +355,7 @@ impl Ventana {
         let c = || chat.to_owned();
         let mut v = vec![];
         if !g.esperan.is_empty() {
-            v.push(Entrada { titulo: "Quieren entrar…".into(), al_lado: cuantas(g.esperan.len()), haz: Haz::Solicitudes(c()) });
+            v.push(Entrada { titulo: "Quieren entrar".into(), al_lado: cuantas(g.esperan.len()), haz: Haz::Solicitudes(c()) });
         }
         if g.puedo_agregar {
             v.push(e("Agregar a alguien", Haz::Pagina(Pagina::Agregar(c()))));
@@ -363,16 +363,16 @@ impl Ventana {
         if g.puedo_editar {
             v.push(e("Cambiar el nombre", Haz::Pagina(Pagina::Renombrar(c()))));
             v.push(e("Cambiar la foto", Haz::FotoGrupo(c())));
-            v.push(e(if g.descripcion.trim().is_empty() { "Escribir una descripción…" } else { "Cambiar la descripción…" }, Haz::Describir(c())));
+            v.push(e(if g.descripcion.trim().is_empty() { "Escribir una descripción" } else { "Cambiar la descripción" }, Haz::Describir(c())));
         }
         if self.fotos.contains_key(chat) {
             v.push(e("Ver la foto", Haz::VerFoto(c())));
         }
         if g.soy_admin {
-            v.push(e("Quién puede qué…", Haz::Pagina(Pagina::AjustesGrupo(c()))));
+            v.push(e("Quién puede qué", Haz::Pagina(Pagina::AjustesGrupo(c()))));
             v.push(e("Copiar el enlace para entrar", Haz::Grupo(c(), CambioGrupo::Enlace { nuevo: false })));
             v.push(e(
-                "Anular el enlace y hacer otro…",
+                "Anular el enlace y hacer otro",
                 Haz::Pregunta(Pregunta {
                     titulo: "¿Anular el enlace?".into(),
                     texto: "El que ya compartiste deja de servir y se copia uno nuevo.".into(),
@@ -397,7 +397,7 @@ impl Ventana {
         if g.soy_admin && !p.creador {
             v.push(e(if p.admin { "Que deje de administrar" } else { "Que también administre" }, Haz::Grupo(chat.to_owned(), CambioGrupo::Admin(q.to_owned(), !p.admin))));
             v.push(e(
-                "Sacar del grupo…",
+                "Sacar del grupo",
                 Haz::Pregunta(Pregunta {
                     titulo: "¿Sacar del grupo?".into(),
                     texto: format!("Los demás verán que sacaste a {} de «{}».", p.nombre, g.nombre),

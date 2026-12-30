@@ -354,6 +354,7 @@ principal() {
       empieza "Quitar IDKChat"
       DICE='¿Fue algo que dije?'
       paso
+      "$bin" --enlaces quita >/dev/null 2>&1 </dev/null || true
       rm -f -- "$bin" "$acceso" "$icono" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/idkchat.desktop"
       ESTADO[0]=hecho DICE='Bueno. Aquí estaré, durmiendo.'
       pinta duerme
@@ -435,23 +436,35 @@ principal() {
   # Entre comillas, estos signos van escapados; y «%» se escribe doble.
   local ruta
   ruta=$(printf '%s' "$bin" | sed 's/%/%%/g; s/["`$\\]/\\\\&/g')
+  # Los enlaces de WhatsApp. Una versión vieja no sabe abrirlos: no contesta.
+  local enlace='' tipos='' primera=''
+  if [[ "$("$bin" --enlaces 2>/dev/null </dev/null)" == @(si|no) ]]; then
+    enlace=' --enlace %u' tipos=$'\nMimeType=x-scheme-handler/whatsapp;'
+    grep -qs '^MimeType=.*x-scheme-handler/whatsapp' "$acceso" || primera=1
+  fi
   cat > "$acceso" <<ACCESO
 [Desktop Entry]
 Type=Application
 Name=IDKChat
 Comment=WhatsApp de escritorio
-Exec="$ruta"
+Exec="$ruta"$enlace
 Icon=idkchat
 Terminal=false
 Categories=Network;InstantMessaging;
-StartupWMClass=idkchat
+StartupWMClass=idkchat$tipos
 ACCESO
+  if command -v update-desktop-database >/dev/null; then
+    update-desktop-database "$(dirname "$acceso")" >/dev/null 2>&1 || true
+  fi
+  # Solo la primera vez: después manda lo que se elija en el menú.
+  if [[ -n "$primera" ]]; then "$bin" --enlaces si </dev/null || true; fi
 
   p=$("$bin" --version 2>/dev/null </dev/null) || p=IDKChat
   DETALLE[ACTUAL]=$p
   celebra 'Listo. No sé cómo, pero funcionó.'
   echo "  ✓ $p quedó instalado."
   echo "  Ábrelo desde el menú o con: ${bin/#"$HOME"/\~}"
+  if [[ -n "$primera" ]]; then echo "  Los enlaces de WhatsApp se abren aquí. Se cambia en el menú."; fi
   echo "  Si ya estaba abierto, elige Salir y ábrelo otra vez."
   completa
 }

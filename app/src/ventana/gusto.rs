@@ -46,19 +46,19 @@ const PLEGADOS: [Bloque; 3] = [Bloque::Colores, Bloque::Tuyo, Bloque::Imagen];
 const BLOQUES: [(Bloque, Seccion, &str, &str); 16] = [
     (Bloque::Temas, Seccion::Tema, "Elige un tema", "nuevo crear guardar temas listos tus temas colores tinta papel oscuro claro noche modo muestras periodico cianotipo riso pizarra brasa lluvia sakura"),
     (Bloque::Colores, Seccion::Tema, "Cambiar los colores", "editar guardar nombre colores a mano fondo panel letra resalte hexadecimal propio"),
-    (Bloque::Tuyo, Seccion::Tema, "Cambiarle el nombre o borrarlo", "renombrar nombre propio borrar quitar mi tema tus temas"),
-    (Bloque::Imagen, Seccion::Tema, "Sacar los colores de una imagen", "fondo de pantalla escritorio foto wallpaper"),
-    (Bloque::Fondo, Seccion::Fondos, "Detrás de los mensajes", "fondo del chat foto imagen gif video animado puntos rayas liso trama solo este galeria carpeta internet bajar descargar wallpaper"),
-    (Bloque::Franja, Seccion::Fondos, "Detrás de un chat en la lista", "imagen foto gif video fila franja banner lista chats"),
+    (Bloque::Tuyo, Seccion::Tema, "Renombrar o borrar tu tema", "renombrar nombre propio borrar quitar mi tema tus temas"),
+    (Bloque::Imagen, Seccion::Tema, "Colores a partir de una imagen", "fondo de pantalla escritorio foto wallpaper"),
+    (Bloque::Fondo, Seccion::Fondos, "Fondo del chat", "detras de los mensajes opacidad transparencia foto imagen gif video animado puntos rayas liso trama solo este galeria carpeta internet bajar descargar wallpaper"),
+    (Bloque::Franja, Seccion::Fondos, "Imagen en la lista de chats", "detras de un chat opacidad transparencia posicion foto gif video fila franja banner lista chats"),
     (Bloque::Tamano, Seccion::Mensajes, "Tamaño", "grande pequeño zoom letra mensajes ventana agrandar"),
     (Bloque::Letra, Seccion::Mensajes, "Tipo de letra", "fuente tipografia inter"),
     (Bloque::Densidad, Seccion::Mensajes, "Espacio entre mensajes", "densidad aire compacta normal amplia"),
     (Bloque::Globos, Seccion::Mensajes, "Forma de los globos", "esquinas manga redondos rectos mensajes"),
-    (Bloque::Personaje, Seccion::Bienvenida, "Quién te recibe", "personaje idk gif imagen figura dibujo muñeco tamaño bienvenida"),
-    (Bloque::Saludo, Seccion::Bienvenida, "Lo que dice", "texto frase titulo bienvenida elige un chat saludo quitar esconder ocultar sin"),
+    (Bloque::Personaje, Seccion::Bienvenida, "Personaje", "quien te recibe idk gif imagen figura dibujo muñeco tamaño bienvenida"),
+    (Bloque::Saludo, Seccion::Bienvenida, "Texto de bienvenida", "lo que dice frase titulo bienvenida elige un chat saludo quitar esconder ocultar sin"),
     (Bloque::Musica, Seccion::Musica, "Música de fondo", "cancion audio sonido volumen mp3 ambiente"),
     (Bloque::Icono, Seccion::Mas, "Icono de la app", "logo imagen foto idk bandeja reloj menu avisos cambiar programa"),
-    (Bloque::Mas, Seccion::Mas, "Llevarlo a otro equipo", "atajos exportar importar archivo copia"),
+    (Bloque::Mas, Seccion::Mas, "Copiar tu aspecto a otro equipo", "llevar atajos exportar importar archivo copia"),
     (Bloque::Fabrica, Seccion::Mas, "Otros", "atajos teclado como venia fabrica restaurar empezar de nuevo"),
 ];
 
@@ -173,6 +173,16 @@ fn pasos(ui: &mut Ui, que: &str, visto: &str) -> i32 {
         });
     });
     d
+}
+/// De dónde sale una imagen: cada sitio con su botón.
+fn de_donde(ui: &mut Ui, para: Para, pide: &mut Option<Pide>) {
+    ui.horizontal_wrapped(|ui| {
+        for (t, que, internet) in [("Elegir de tu equipo", "Una foto, un GIF o un video que ya tengas", false), ("Buscar en internet", "Fotos, anime y videos para bajar", true)] {
+            if boton(ui, t).on_hover_text(que).clicked() {
+                *pide = Some(Pide::Galeria(para.clone(), internet));
+            }
+        }
+    });
 }
 /// La muestra de un tema: un chat en miniatura con sus colores.
 fn tarjeta(ui: &mut Ui, pal: Paleta, nombre: &str, q: Paleta, puesto: bool) -> egui::Response {
@@ -398,7 +408,7 @@ impl Ventana {
         if let Para::Franja(j) | Para::FondoDe(j) = &para {
             self.fila_de.clone_from(j);
         }
-        self.abre_galeria(ctx, para);
+        self.abre_galeria(ctx, para, false);
     }
     /// Si ese chat ya tiene una puesta.
     pub(super) fn tiene_puesta(&self, para: &Para) -> bool {
@@ -421,7 +431,7 @@ impl Ventana {
         self.limpia_fotos(antes.fotos().collect());
         self.asienta(ctx, antes);
     }
-    /// Cuánto se nota, qué parte se ve, puntos o rayas: eso sí va en el panel.
+    /// La opacidad, la posición, puntos o rayas: eso sí va en el panel.
     pub(super) fn ajusta_puesta(&mut self, para: Para) {
         match para {
             Para::Franja(j) => self.abre_franja(j),
@@ -713,7 +723,7 @@ impl Ventana {
         }
         if a.letra != self.aj.aspecto.letra {
             if let Some(l) = a.letra.take() {
-                nota = format!("Usaba la letra «{l}», que no viene en el archivo. Si la tienes, elígela en «Otra…».");
+                nota = format!("Usaba la letra «{l}», que no viene en el archivo. Si la tienes, elígela en «Otra».");
             }
             self.quita_letra(ctx);
         }
@@ -913,7 +923,7 @@ impl Ventana {
             Pide::ComoVenia => return self.como_venia(ctx),
             Pide::Zoom(d) => return self.agranda(ctx, d),
             Pide::Letra => return self.pide_letra(ctx),
-            Pide::Galeria(p) => return self.abre_galeria(ctx, p),
+            Pide::Galeria(p, internet) => return self.abre_galeria(ctx, p, internet),
             Pide::Cancion => return self.pide_cancion(ctx),
             Pide::Icono => return self.pide_icono(ctx),
             Pide::DeImagen => return self.pide_colores(ctx),
@@ -1049,7 +1059,7 @@ impl Ventana {
                     if a_mano(ui.add(lleno("Guardar"))).on_hover_text(format!("«{n}» queda con estos colores")).clicked() {
                         *pide = Some(Pide::Guarda(n.clone(), false));
                     }
-                    if boton(ui, "Guardar como otro…").on_hover_text(format!("«{n}» se queda como estaba")).clicked() {
+                    if boton(ui, "Guardar como otro").on_hover_text(format!("«{n}» se queda como estaba")).clicked() {
                         (g.como_otro, g.a_nombrar) = (true, true);
                     }
                     if boton(ui, "Descartar").on_hover_text(format!("Volver a «{n}» como estaba")).clicked() {
@@ -1121,10 +1131,10 @@ impl Ventana {
                     if boton(ui, "Del fondo de pantalla").clicked() {
                         *pide = Some(Pide::DePantalla);
                     }
-                    if boton(ui, "De una imagen…").clicked() {
+                    if boton(ui, "De una imagen").clicked() {
                         *pide = Some(Pide::DeImagen);
                     }
-                    if self.fondo_ya().tapiz == Tapiz::Foto && boton(ui, "De la foto de este fondo").clicked() {
+                    if self.fondo_ya().tapiz == Tapiz::Foto && boton(ui, "Del fondo del chat").clicked() {
                         *pide = Some(Pide::DeFoto);
                     }
                 });
@@ -1144,14 +1154,14 @@ impl Ventana {
                     if let Some(l) = letra {
                         opcion(ui, pal, true, l);
                     }
-                    if opcion(ui, pal, false, "Otra…").on_hover_text("Un archivo de letra: ttf u otf").clicked() {
+                    if opcion(ui, pal, false, "Otra").on_hover_text("Un archivo de letra: ttf u otf").clicked() {
                         *pide = Some(Pide::Letra);
                     }
                 });
             }
             Bloque::Tamano => {
                 let a = &mut self.aj.aspecto;
-                let d = pasos(ui, "Mensajes", &format!("{:.1}", a.tam).replace('.', ",").replace(",0", ""));
+                let d = pasos(ui, "Texto de los mensajes", &format!("{:.1}", a.tam).replace('.', ",").replace(",0", ""));
                 a.tam = (a.tam + d as f32 * 0.5).clamp(LETRA.0, LETRA.1);
                 match pasos(ui, "Toda la ventana", &format!("{} %", a.zoom)) {
                     0 => {}
@@ -1194,7 +1204,7 @@ impl Ventana {
                 }
                 let propio = self.fondo_propio().and_then(Fondo::lee);
                 if !g.solo_chat && propio.is_some() {
-                    ui.label(suave("El chat abierto tiene su propio fondo: ahí este cambio no se nota."));
+                    ui.label(suave("El chat abierto tiene su propio fondo: ahí este cambio no se ve."));
                 }
                 let de_todos = self.aj.aspecto.fondo();
                 let ya = if g.solo_chat { propio.clone() } else { Some(de_todos.clone()) };
@@ -1205,67 +1215,56 @@ impl Ventana {
                         *pide = Some(Pide::Fondo(None));
                     }
                     for x in Tapiz::TODOS {
-                        // Sin ninguna elegida todavía, se elige con el botón de abajo.
+                        // Sin ninguna elegida todavía, se elige con los botones de abajo.
                         if *x == Tapiz::Foto && !hay_foto {
                             continue;
                         }
                         let si = ya.as_ref().is_some_and(|y| y.tapiz == *x);
                         if opcion(ui, pal, si, x.nombre()).clicked() {
-                            *pide = Some(if *x == Tapiz::Foto && si { Pide::Galeria(Para::Fondo) } else { Pide::Fondo(Some(Fondo { tapiz: *x, ..f.clone() })) });
+                            *pide = Some(Pide::Fondo(Some(Fondo { tapiz: *x, ..f.clone() })));
                         }
                     }
                 });
-                if ya.as_ref().is_some_and(|y| y.tapiz == Tapiz::Foto) {
-                    let d = pasos(ui, "Se nota", &format!("{} %", f.nota));
+                let foto = ya.as_ref().is_some_and(|y| y.tapiz == Tapiz::Foto);
+                if foto {
+                    let d = pasos(ui, "Opacidad", &format!("{} %", f.nota));
                     let nota = (i32::from(f.nota) + d * 5).clamp(i32::from(NOTA.0), i32::from(NOTA.1)) as u8;
                     if nota != f.nota {
                         *pide = Some(Pide::Fondo(Some(Fondo { nota, ..f })));
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        if boton(ui, "Elegir otro…").on_hover_text("De tu carpeta o de internet").clicked() {
-                            *pide = Some(Pide::Galeria(Para::Fondo));
-                        }
-                        if boton(ui, "Sacar sus colores").clicked() {
-                            *pide = Some(Pide::DeFoto);
-                        }
-                    });
-                } else if boton(ui, "Elegir una imagen…").on_hover_text("De tu carpeta o de internet").clicked() {
-                    *pide = Some(Pide::Galeria(Para::Fondo));
+                }
+                de_donde(ui, Para::Fondo, pide);
+                if foto && boton(ui, "Usar sus colores en el tema").clicked() {
+                    *pide = Some(Pide::DeFoto);
                 }
             }
             Bloque::Franja => {
                 let jid = self.fila_de.clone();
                 let Some(nombre) = self.chats.iter().find(|c| c.jid == jid).map(|c| c.nombre.clone()) else {
-                    ui.label(suave("Dale clic derecho a un chat de la lista y elige «Imagen en la lista…», o abre uno y vuelve aquí."));
+                    ui.label(suave("Dale clic derecho a un chat de la lista y elige «Imagen en la lista», o abre uno y vuelve aquí."));
                     return;
                 };
                 ui.add(egui::Label::new(egui::RichText::new(&nombre).font(tema::fuerte(14.5))).truncate());
                 let Some(f) = self.del_chat(&jid).franja else {
-                    if boton(ui, "Elegir una para este chat…").on_hover_text("De tu carpeta o de internet").clicked() {
-                        *pide = Some(Pide::Galeria(Para::Franja(jid)));
-                    }
+                    de_donde(ui, Para::Franja(jid), pide);
                     ui.label(suave("Va detrás de este chat en la lista. Solo la ves tú. Para otro, clic derecho en él."));
                     return;
                 };
                 let mover = |x: u8, d: i32, (a, b): (u8, u8)| (i32::from(x) + d).clamp(i32::from(a), i32::from(b)) as u8;
-                let nota = mover(f.nota, pasos(ui, "Se nota", &format!("{} %", f.nota)) * 5, (NOTA_FRANJA.0, NOTA_FRANJA.1));
+                let nota = mover(f.nota, pasos(ui, "Opacidad", &format!("{} %", f.nota)) * 5, (NOTA_FRANJA.0, NOTA_FRANJA.1));
                 let visto = match f.alto {
                     0 => "arriba".into(),
                     50 => "centro".into(),
                     100 => "abajo".into(),
                     x => format!("{x} %"),
                 };
-                let alto = mover(f.alto, pasos(ui, "Parte que se ve", &visto) * 10, (0, 100));
-                ui.horizontal_wrapped(|ui| {
-                    if boton(ui, "Elegir otra…").clicked() {
-                        *pide = Some(Pide::Galeria(Para::Franja(jid.clone())));
-                    }
-                    if boton(ui, "Quitar").clicked() {
-                        self.pon_franja(&jid, None);
-                    } else if (nota, alto) != (f.nota, f.alto) {
-                        self.pon_franja(&jid, Some(Franja { nota, alto, ..f.clone() }));
-                    }
-                });
+                let alto = mover(f.alto, pasos(ui, "Posición", &visto) * 10, (0, 100));
+                de_donde(ui, Para::Franja(jid.clone()), pide);
+                if boton(ui, "Quitar la imagen").clicked() {
+                    self.pon_franja(&jid, None);
+                } else if (nota, alto) != (f.nota, f.alto) {
+                    self.pon_franja(&jid, Some(Franja { nota, alto, ..f.clone() }));
+                }
                 ui.label(suave("Solo la ves tú. De un GIF o un video se ven los primeros 10 segundos. Para otro chat, clic derecho en él."));
             }
             Bloque::Personaje => {
@@ -1273,13 +1272,9 @@ impl Ventana {
                 let (ya, hay) = (a.personaje, !a.figura.is_empty() && self.foto_fondo(&a.figura).is_some_and(|r| r.is_file()));
                 ui.horizontal_wrapped(|ui| {
                     for x in Personaje::TODOS {
-                        let nombre = if *x == Personaje::Propio && hay { "El tuyo" } else { x.nombre() };
-                        if opcion(ui, pal, ya == *x, nombre).clicked() {
-                            if *x == Personaje::Propio && (ya == *x || !hay) {
-                                *pide = Some(Pide::Galeria(Para::Figura));
-                            } else {
-                                self.aj.aspecto.personaje = *x;
-                            }
+                        // Sin ninguna elegida todavía, se elige con los botones de abajo.
+                        if (*x != Personaje::Propio || hay) && opcion(ui, pal, ya == *x, x.nombre()).clicked() {
+                            self.aj.aspecto.personaje = *x;
                         }
                     }
                 });
@@ -1288,9 +1283,7 @@ impl Ventana {
                     let d = pasos(ui, "Tamaño", &format!("{} %", a.figura_tam));
                     a.figura_tam = (i32::from(a.figura_tam) + d * 10).clamp(i32::from(FIGURA.0), i32::from(FIGURA.1)) as u8;
                 }
-                if ya == Personaje::Propio && boton(ui, "Elegir otro…").clicked() {
-                    *pide = Some(Pide::Galeria(Para::Figura));
-                }
+                de_donde(ui, Para::Figura, pide);
                 ui.label(suave("Una imagen, un GIF o un video corto. Sale cuando no hay un chat abierto; al vincular y con la ventana bloqueada sigue IDK."));
             }
             Bloque::Saludo => {
@@ -1325,7 +1318,7 @@ impl Ventana {
                         ui.add(egui::Image::new((t.id(), vec2(64.0, 64.0))).alt_text(if ya.is_empty() { "El icono es IDK" } else { "El icono es el tuyo" }));
                     }
                     ui.vertical(|ui| {
-                        if boton(ui, if ya.is_empty() { "Elegir una imagen…" } else { "Elegir otra…" }).clicked() {
+                        if boton(ui, if ya.is_empty() { "Elegir una imagen" } else { "Elegir otra" }).clicked() {
                             *pide = Some(Pide::Icono);
                         }
                         if !ya.is_empty() && boton(ui, "Volver a IDK").clicked() {
@@ -1341,7 +1334,7 @@ impl Ventana {
             }
             Bloque::Mas => {
                 ui.horizontal_wrapped(|ui| {
-                    for (t, p) in [("Exportar…", Pide::Exportar), ("Importar…", Pide::Importar)] {
+                    for (t, p) in [("Exportar", Pide::Exportar), ("Importar", Pide::Importar)] {
                         if boton(ui, t).clicked() {
                             *pide = Some(p);
                         }
@@ -1351,7 +1344,7 @@ impl Ventana {
             }
             Bloque::Fabrica => {
                 ui.horizontal_wrapped(|ui| {
-                    for (t, p) in [("Atajos del teclado…", Pide::Atajos), ("Dejar todo como venía…", Pide::Fabrica)] {
+                    for (t, p) in [("Atajos del teclado", Pide::Atajos), ("Dejar todo como venía", Pide::Fabrica)] {
                         if boton(ui, t).clicked() {
                             *pide = Some(p);
                         }
@@ -1364,7 +1357,7 @@ impl Ventana {
     fn pinta_musica(&mut self, ui: &mut Ui, pal: Paleta, pide: &mut Option<Pide>) {
         let suave = |t: &str| egui::RichText::new(t).color(pal.tenue);
         let Some(ruta) = self.aj.musica.ruta.clone() else {
-            if boton(ui, "Elegir una canción…").clicked() {
+            if boton(ui, "Elegir una canción").clicked() {
                 *pide = Some(Pide::Cancion);
             }
             ui.label(suave("Se repite mientras la ventana está abierta. Se calla sola con las notas de voz, los videos y al grabar."));
@@ -1375,10 +1368,10 @@ impl Ventana {
         let m = &mut self.aj.musica;
         let mut guarda = false;
         ui.horizontal_wrapped(|ui| {
-            if boton(ui, if m.si { "Pausar" } else { "Poner" }).clicked() {
+            if boton(ui, if m.si { "Pausar" } else { "Reproducir" }).clicked() {
                 (m.si, guarda) = (!m.si, true);
             }
-            if boton(ui, "Cambiar…").clicked() {
+            if boton(ui, "Cambiar canción").clicked() {
                 *pide = Some(Pide::Cancion);
             }
             if boton(ui, "Quitar").clicked() {
@@ -1481,8 +1474,8 @@ enum Pide {
     /// De la foto que hay de fondo.
     DeFoto,
     Fondo(Option<Fondo>),
-    /// Elegir una imagen para eso.
-    Galeria(Para),
+    /// Elegir una imagen para eso; `true`, de internet.
+    Galeria(Para, bool),
     Cancion,
     Icono,
     Atajos,

@@ -155,6 +155,7 @@ impl Ventana {
         self.fotos.clear();
         self.fotos_pedidas.clear();
         self.hojas_pedidas.clear();
+        self.subgrupos.clear();
         self.contactos.clear();
         self.borradores.clear();
         self.escribiendo.clear();
